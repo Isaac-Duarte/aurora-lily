@@ -68,6 +68,7 @@ pub struct AudioTower {
     pub inp_proj: QWeight,
     pub pos_emb_f32: Tensor,
     pub pos_emb_bf16: Tensor,
+    pub rpe_k: Vec<Tensor>,
     pub layers: Vec<AudioLayerW>,
     pub out_proj: QWeight,
     pub out_bias: Tensor,
@@ -93,7 +94,6 @@ pub struct AudioScratch {
     q_f32: Tensor,
     k_f32: Tensor,
     v_f32: Tensor,
-    rpe_k_f32: Tensor,
     heads_bf16: Tensor,
     heads_f32: Tensor,
     glu_in_f32: Tensor,
@@ -115,7 +115,6 @@ impl AudioScratch {
         let f1 = (cfg.n_mel - 1) / 2 + 1;
         let mp = sscp_output_frames(mf).max(32);
         let h = cfg.hidden;
-        let rpe_len = cfg.max_past + 1;
 
         Ok(Self {
             max_frames: mf,
@@ -134,7 +133,6 @@ impl AudioScratch {
             q_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             k_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             v_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
-            rpe_k_f32: Tensor::uninit(ctx, &[rpe_len, h], DType::F32)?,
             heads_bf16: Tensor::uninit(ctx, &[mp, h], DType::BF16)?,
             heads_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             glu_in_f32: Tensor::uninit(ctx, &[mp, 2 * h], DType::F32)?,
@@ -188,6 +186,36 @@ fn build_rpe_tables(ctx: &MetalContext, cfg: &AudioConfig) -> Result<(Tensor, Te
         DType::BF16,
     )?;
     Ok((t_f32, t_bf16))
+}
+
+fn precompute_layer_rpe_k(
+    ctx: &MetalContext,
+    cfg: &AudioConfig,
+    pos_emb_f32: &Tensor,
+    pos_emb_bf16: &Tensor,
+    layers: &[AudioLayerW],
+) -> Result<Vec<Tensor>> {
+    let rpe_len = cfg.max_past + 1;
+    let h = cfg.hidden;
+    let mut out = Vec::with_capacity(layers.len());
+    for _ in layers {
+        out.push(Tensor::uninit(ctx, &[rpe_len, h], DType::F32)?);
+    }
+    if !layers.is_empty() {
+        let pass = ctx.begin()?;
+        for (l, dst) in layers.iter().zip(out.iter()) {
+            k::proj_sets(
+                ctx,
+                &pass,
+                pos_emb_f32,
+                pos_emb_bf16,
+                &[(&l.attn_k_rel, dst)],
+                rpe_len,
+            )?;
+        }
+        pass.commit_wait()?;
+    }
+    Ok(out)
 }
 
 impl AudioTower {
@@ -255,6 +283,9 @@ impl AudioTower {
             });
         }
 
+        let rpe_k =
+            precompute_layer_rpe_k(ctx, &cfg, &pos_emb_f32, &pos_emb_bf16, &layers)?;
+
         let tower = Self {
             conv0_w: mapped.f32("a.conv1d.0.weight")?,
             conv0_norm_w: mapped.f32("a.conv1d.0.norm.weight")?,
@@ -263,6 +294,7 @@ impl AudioTower {
             inp_proj,
             pos_emb_f32,
             pos_emb_bf16,
+            rpe_k,
             layers,
             out_proj: mapped.q("a.pre_encode.out.weight")?,
             out_bias: mapped.f32("a.pre_encode.out.bias")?,
@@ -290,6 +322,8 @@ impl AudioTower {
         mm_proj: QWeight,
     ) -> Result<Self> {
         let (pos_emb_f32, pos_emb_bf16) = build_rpe_tables(ctx, &cfg)?;
+        let rpe_k =
+            precompute_layer_rpe_k(ctx, &cfg, &pos_emb_f32, &pos_emb_bf16, &layers)?;
         Ok(Self {
             cfg,
             conv0_w,
@@ -299,6 +333,7 @@ impl AudioTower {
             inp_proj,
             pos_emb_f32,
             pos_emb_bf16,
+            rpe_k,
             layers,
             out_proj,
             out_bias,
@@ -310,6 +345,7 @@ impl AudioTower {
     pub fn prewarm(&self, ctx: &MetalContext) -> Result<()> {
         for name in [
             "eg2_a_sscp_conv2d",
+            "eg2_a_sscp_conv2d_g32",
             "eg2_a_rmsnorm_clamp",
             "eg2_a_clamp_silu_clamp",
             "eg2_a_post_res",
@@ -522,7 +558,6 @@ impl AudioTower {
 
         let q_scale = (1.0f32 / (cfg.head_dim as f32).sqrt()) / 2.0f32.ln();
         let k_scale = (1.0f32 + 1.0f32.exp()).ln() / 2.0f32.ln();
-        let rpe_len = cfg.max_past + 1;
 
         let h_bf16 = sc.h_bf16.view(0, &[n_pos * h])?;
         let h_f32 = sc.h_f32.view(0, &[n_pos * h])?;
@@ -530,7 +565,6 @@ impl AudioTower {
         let q_v = sc.q_f32.view(0, &[n_pos * h])?;
         let k_v = sc.k_f32.view(0, &[n_pos * h])?;
         let v_v = sc.v_f32.view(0, &[n_pos * h])?;
-        let rpe_v = sc.rpe_k_f32.view(0, &[rpe_len * h])?;
         let heads_bf16 = sc.heads_bf16.view(0, &[n_pos * h])?;
         let heads_f32 = sc.heads_f32.view(0, &[n_pos * h])?;
         let glu_in = sc.glu_in_f32.view(0, &[n_pos * 2 * h])?;
@@ -554,15 +588,7 @@ impl AudioTower {
                 n_pos,
             )?;
 
-            // Self-attention with sinusoidal RPE.
-            k::proj_sets(
-                ctx,
-                &pass,
-                &self.pos_emb_f32,
-                &self.pos_emb_bf16,
-                &[(&l.attn_k_rel, &rpe_v)],
-                rpe_len,
-            )?;
+            // Self-attention with precomputed sinusoidal RPE projections.
             if l.c_q.same_inp(&l.c_k) && l.c_q.same_inp(&l.c_v) {
                 let need_f32 = k::needs_f32(&l.attn_q, n_pos, mu)
                     || k::needs_f32(&l.attn_k, n_pos, mu)
@@ -622,7 +648,7 @@ impl AudioTower {
                 &q_v,
                 &k_v,
                 &v_v,
-                &rpe_v,
+                &self.rpe_k[il],
                 &l.per_dim_scale,
                 &heads_bf16,
                 ao_f32.then_some(&heads_f32),

@@ -294,13 +294,14 @@ pub fn attention(
         };
         let g = n_head / kvh;
         let rows = m * g;
+        let bq = if head_dim == 64 { 32 } else { 16 };
         let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
         pass.dispatch_at(
             &p,
             &bindings,
             &params,
             Grid::Threadgroups {
-                groups: (rows.div_ceil(16), kvh, 1),
+                groups: (rows.div_ceil(bq), kvh, 1),
                 threadgroup: (128, 1, 1),
             },
         )

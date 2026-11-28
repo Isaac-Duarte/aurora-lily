@@ -259,7 +259,12 @@ pub fn audio_sscp_conv2d(
     }
     let want_bf16 = u32::from(out_bf16.is_some());
     let bf16_ref = out_bf16.unwrap_or(out_f32);
-    let p = ctx.pipeline("eg2_a_sscp_conv2d", SOURCE, MslVersion::V3_1)?;
+    let (name, groups) = if c_out == 32 && c_in <= 128 && c_in.is_multiple_of(4) {
+        ("eg2_a_sscp_conv2d_g32", (f_out.div_ceil(4), t_out, 1))
+    } else {
+        ("eg2_a_sscp_conv2d", (f_out, t_out, 1))
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -277,7 +282,7 @@ pub fn audio_sscp_conv2d(
             &f32_bytes(eps),
             &want_bf16.to_le_bytes(),
         ],
-        Grid::Threadgroups { groups: (f_out, t_out, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups, threadgroup: (128, 1, 1) },
     )
 }
 

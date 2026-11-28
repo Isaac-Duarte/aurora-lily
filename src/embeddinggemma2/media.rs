@@ -10,9 +10,8 @@
 //!   `EmbeddingGemma2VideoProcessor` (`fps=1`, `max_frames=32`, uniform/truncate
 //!   overflow, `max_soft_tokens=140`, optional `mm:ss` timestamps).
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -791,11 +790,14 @@ pub fn decode_video(
             Some(opts.max_frames),
             opts.overflow,
         )?;
-        let select_expr = target_indices
-            .iter()
-            .map(|i| format!("eq(n,{i})"))
-            .collect::<Vec<_>>()
-            .join("+");
+        let select_expr = format!(
+            "select='{}'",
+            target_indices
+                .iter()
+                .map(|i| format!("eq(n,{i})"))
+                .collect::<Vec<_>>()
+                .join("+")
+        );
         let raw = run_ffmpeg_raw_frames(
             &tmp.path,
             &["-vf", &select_expr, "-vsync", "0"],
@@ -952,31 +954,10 @@ fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbIma
 }
 
 fn decode_audio_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning ffmpeg for audio decode")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(bytes);
-    }
-    let out = child.wait_with_output().context("waiting on ffmpeg audio decode")?;
-    if !out.status.success() {
-        // Retry with a temp file in case container format requires seeking.
-        let tmp = TempMediaFile::write_new(bytes, "aud")?;
-        return run_ffmpeg_audio_path(&tmp.path);
-    }
-    ensure!(out.stdout.len().is_multiple_of(4), "odd f32le byte count");
-    Ok(out
-        .stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect())
+    // Always pass audio through a seekable temp file so ffmpeg parses container/gapless
+    // headers (e.g., MP3 Xing/Info LAME delay) identically to offline decoders.
+    let tmp = TempMediaFile::write_new(bytes, "aud")?;
+    run_ffmpeg_audio_path(&tmp.path)
 }
 
 fn run_ffmpeg_audio_path(path: &std::path::Path) -> Result<Vec<f32>> {

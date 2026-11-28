@@ -33,6 +33,7 @@ impl Default for MultimodalTokens {
     }
 }
 
+#[derive(Clone)]
 pub struct EmbeddingTokenizer {
     inner: tokenizers::Tokenizer,
     bos: u32,
@@ -133,5 +134,74 @@ impl EmbeddingTokenizer {
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("building GGUF tokenizer")?;
         crate::tokenizer::Tokenizer::from_parts_plain(inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_parts(inner: tokenizers::Tokenizer, cfg: &Config) -> Self {
+        let d = MultimodalTokens::default();
+        let mm = MultimodalTokens {
+            boi: inner.token_to_id("<|image>").unwrap_or(d.boi),
+            eoi: inner.token_to_id("<image|>").unwrap_or(d.eoi),
+            boa: inner.token_to_id("<|audio>").unwrap_or(d.boa),
+            eoa: inner.token_to_id("<audio|>").unwrap_or(d.eoa),
+            image: inner.token_to_id("<|image|>").unwrap_or(d.image),
+            audio: inner.token_to_id("<|audio|>").unwrap_or(d.audio),
+            video: inner.token_to_id("<|video|>").unwrap_or(d.video),
+        };
+        Self {
+            inner,
+            bos: cfg.bos,
+            eos: cfg.eos,
+            add_bos: cfg.add_bos,
+            add_eos: cfg.add_eos,
+            mm,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_vocab(cfg: &Config) -> Result<Self> {
+        // Minimal ByteLevel BPE tokenizer JSON covering ASCII printable chars +
+        // special multimodal tokens so multimodal unit tests run without a GGUF file.
+        let mut vocab_map = serde_json::Map::new();
+        vocab_map.insert("<pad>".into(), serde_json::json!(0));
+        vocab_map.insert("<eos>".into(), serde_json::json!(cfg.eos));
+        vocab_map.insert("<bos>".into(), serde_json::json!(cfg.bos));
+        let d = MultimodalTokens::default();
+        vocab_map.insert("<|image>".into(), serde_json::json!(d.boi));
+        vocab_map.insert("<image|>".into(), serde_json::json!(d.eoi));
+        vocab_map.insert("<|audio>".into(), serde_json::json!(d.boa));
+        vocab_map.insert("<audio|>".into(), serde_json::json!(d.eoa));
+        vocab_map.insert("<|image|>".into(), serde_json::json!(d.image));
+        vocab_map.insert("<|audio|>".into(), serde_json::json!(d.audio));
+        vocab_map.insert("<|video|>".into(), serde_json::json!(d.video));
+        for (idx, b) in (32u8..=126u8).enumerate() {
+            let id = 10 + idx as u32;
+            let ch = if b == b' ' { 'Ġ' } else { b as char };
+            vocab_map.entry(ch.to_string()).or_insert_with(|| serde_json::json!(id));
+        }
+        let spec = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "BPE",
+                "vocab": vocab_map,
+                "merges": []
+            },
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            }
+        });
+        let inner = tokenizers::Tokenizer::from_bytes(spec.to_string().as_bytes())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Self {
+            inner,
+            bos: cfg.bos,
+            eos: cfg.eos,
+            add_bos: cfg.add_bos,
+            add_eos: cfg.add_eos,
+            mm: d,
+        })
     }
 }

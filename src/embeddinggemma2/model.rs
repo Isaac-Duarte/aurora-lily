@@ -5,11 +5,15 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::config::Config;
+use super::multimodal::{
+    MmProj, MultimodalInput, MultimodalScratch, assemble_multimodal_sequences,
+};
 use super::schema;
 use super::tokenizer::EmbeddingTokenizer;
 use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::embeddinggemma2 as k;
+use crate::kernels::embeddinggemma2_mm as k_mm;
 use crate::kernels::glm53::QWeight;
 use crate::metal::{Buffer, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
@@ -42,10 +46,11 @@ pub struct LayerW {
     pub out_scale: Tensor,
 }
 
-/// EmbeddingGemma 2 weights and runtime tables on GPU.
+/// EmbeddingGemma 2 weights, optional multimodal projector, and runtime tables on GPU.
 pub struct EmbeddingGemma2Model {
     pub cfg: Config,
     pub tokenizer: Option<EmbeddingTokenizer>,
+    pub mmproj: Option<MmProj>,
     mapped: Option<Mapped>,
     pub layers: Vec<LayerW>,
     pub embed: QWeight,
@@ -117,6 +122,8 @@ pub struct Scratch {
     positions: Tensor,
     seq_bounds: Tensor,
     seq_starts: Tensor,
+    soft_tokens: Tensor,
+    soft_dst_rows: Tensor,
     x: Tensor,
     h_bf16: Tensor,
     h_f32: Tensor,
@@ -169,6 +176,8 @@ impl Scratch {
             positions: Tensor::uninit(ctx, &[mt], DType::U32)?,
             seq_bounds: Tensor::uninit(ctx, &[2 * mt], DType::U32)?,
             seq_starts: Tensor::uninit(ctx, &[mb + 1], DType::U32)?,
+            soft_tokens: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
+            soft_dst_rows: Tensor::uninit(ctx, &[mt], DType::U32)?,
             x: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             h_bf16: Tensor::uninit(ctx, &[mt, h], DType::BF16)?,
             h_f32: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
@@ -240,11 +249,25 @@ fn stage_u32(dst: &Tensor, words: &[u32]) -> Result<()> {
 impl EmbeddingGemma2Model {
     /// Loads and validates an EmbeddingGemma 2 GGUF onto the GPU and prewarms its kernels.
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
+        Self::load_with_mmproj(ctx, path, None)
+    }
+
+    /// Loads an EmbeddingGemma 2 GGUF and optionally attaches a validated `mmproj` GGUF
+    /// (Vision `gemma4v` and/or Audio `gemma4a`).
+    pub fn load_with_mmproj(
+        ctx: &MetalContext,
+        path: &Path,
+        mmproj_path: Option<&Path>,
+    ) -> Result<Self> {
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         schema::validate_gguf(&cfg, &gguf)?;
         let tokenizer = EmbeddingTokenizer::from_gguf(&gguf, &cfg)?;
         let mapped = Mapped::map(ctx, &gguf)?;
+        let mmproj = match mmproj_path {
+            Some(mp) => Some(MmProj::load(ctx, mp, cfg.hidden)?),
+            None => None,
+        };
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -281,6 +304,7 @@ impl EmbeddingGemma2Model {
             output: mapped.q("output.weight")?,
             cfg,
             tokenizer: Some(tokenizer),
+            mmproj,
             mapped: Some(mapped),
             layers,
         };
@@ -305,6 +329,37 @@ impl EmbeddingGemma2Model {
             inv_freq_full: inv_freq_tensor(ctx, cfg.head_dim, cfg.rope_base)?,
             cfg,
             tokenizer: None,
+            mmproj: None,
+            mapped: None,
+            layers,
+            embed,
+            per_layer_model_proj,
+            per_layer_proj_norm,
+            output_norm,
+            output,
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts_mm(
+        ctx: &MetalContext,
+        cfg: Config,
+        tokenizer: Option<EmbeddingTokenizer>,
+        mmproj: Option<MmProj>,
+        layers: Vec<LayerW>,
+        embed: QWeight,
+        per_layer_model_proj: QWeight,
+        per_layer_proj_norm: Tensor,
+        output_norm: Tensor,
+        output: QWeight,
+    ) -> Result<Self> {
+        Ok(Self {
+            inv_freq_swa: inv_freq_tensor(ctx, cfg.head_dim_swa, cfg.rope_base_swa)?,
+            inv_freq_full: inv_freq_tensor(ctx, cfg.head_dim, cfg.rope_base)?,
+            cfg,
+            tokenizer,
+            mmproj,
             mapped: None,
             layers,
             embed,
@@ -432,11 +487,23 @@ impl EmbeddingGemma2Model {
                 }
             }
         }
+        if let Some(mm) = &self.mmproj {
+            let _ = ctx.pipeline(
+                "eg2_scatter_soft_tokens",
+                k_mm::SOURCE,
+                MslVersion::V3_1,
+            )?;
+            mm.prewarm(ctx)?;
+        }
         Ok(())
     }
 
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        self.mapped.as_ref().map_or_else(Vec::new, |m| m.buffers.clone())
+        let mut out = self.mapped.as_ref().map_or_else(Vec::new, |m| m.buffers.clone());
+        if let Some(mm) = &self.mmproj {
+            out.extend(mm.weight_buffers());
+        }
+        out
     }
 
     pub fn new_scratch(
@@ -456,6 +523,16 @@ impl EmbeddingGemma2Model {
         sc: &mut Scratch,
         batch: &PackedBatch,
     ) -> Result<Vec<f32>> {
+        self.run_packed_impl(ctx, sc, batch, None)
+    }
+
+    fn run_packed_impl(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        batch: &PackedBatch,
+        soft: Option<(&[f32], &[u32])>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let m = batch.total_tokens();
         let b = batch.batch_size;
@@ -466,6 +543,24 @@ impl EmbeddingGemma2Model {
         stage_u32(&sc.positions, &batch.positions)?;
         stage_u32(&sc.seq_bounds, &batch.seq_bounds)?;
         stage_u32(&sc.seq_starts, &batch.seq_starts)?;
+        let n_soft = if let Some((vals, rows)) = soft {
+            ensure!(
+                vals.len() == rows.len() * cfg.hidden,
+                "soft token float count {} != {} * {}",
+                vals.len(),
+                rows.len(),
+                cfg.hidden
+            );
+            if !rows.is_empty() {
+                sc.soft_tokens
+                    .view(0, &[vals.len()])?
+                    .write_bytes(bytemuck::cast_slice(vals))?;
+                stage_u32(&sc.soft_dst_rows, rows)?;
+            }
+            rows.len()
+        } else {
+            0
+        };
 
         let pass = ctx.begin_concurrent()?;
         if m <= SHORT_PASS_MAX_TOKENS {
@@ -477,7 +572,22 @@ impl EmbeddingGemma2Model {
         k::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.x, &sc.h_bf16, m, sqrt_h)?;
         pass.memory_barrier()?;
 
-        // 2. Global PLE projection from scaled embedding (`sc.x` / `sc.h_bf16`).
+        // 1b. Overwrite multimodal placeholder rows with unscaled soft tokens.
+        if n_soft > 0 {
+            k_mm::scatter_soft_tokens(
+                ctx,
+                &pass,
+                &sc.soft_tokens,
+                &sc.soft_dst_rows,
+                &sc.x,
+                &sc.h_bf16,
+                cfg.hidden,
+                n_soft,
+            )?;
+            pass.memory_barrier()?;
+        }
+
+        // 2. Global PLE projection from combined embedding (`sc.x` / `sc.h_bf16`).
         k::proj_sets(
             ctx,
             &pass,
@@ -835,8 +945,107 @@ impl EmbeddingGemma2Model {
         let embs = self.embed_token_batches(ctx, sc, &slices, dimensions, normalize)?;
         Ok((embs, prompt_tokens))
     }
+
+    /// Encodes a batch of multimodal inputs (arbitrary combinations of text, images,
+    /// audio, and video) on GPU, returning `(embeddings, total_prompt_tokens)`.
+    pub fn embed_multimodal(
+        &self,
+        ctx: &MetalContext,
+        mm_sc: &mut MultimodalScratch,
+        inputs: &[MultimodalInput],
+        dimensions: Option<usize>,
+        normalize: bool,
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        let dim = match dimensions {
+            Some(d) => {
+                ensure!(
+                    (1..=self.cfg.embd_out).contains(&d),
+                    "dimensions {d} out of range 1..={}",
+                    self.cfg.embd_out
+                );
+                d
+            }
+            None => self.cfg.embd_out,
+        };
+        if inputs.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let tok = self
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("EmbeddingGemma2Model has no tokenizer"))?;
+
+        let assembled = assemble_multimodal_sequences(
+            ctx,
+            self.mmproj.as_ref(),
+            mm_sc,
+            tok,
+            self.cfg.hidden,
+            inputs,
+        )?;
+        let total_prompt_tokens: usize = assembled.iter().map(|s| s.tokens.len()).sum();
+        let mut all_embeddings = Vec::with_capacity(assembled.len());
+
+        let mut idx = 0usize;
+        while idx < assembled.len() {
+            let mut chunk_tokens = 0usize;
+            let mut end = idx;
+            while end < assembled.len() {
+                let len = assembled[end].tokens.len();
+                if end > idx && chunk_tokens + len > MAX_PACK_TOKENS {
+                    break;
+                }
+                chunk_tokens += len;
+                end += 1;
+                if chunk_tokens >= MAX_PACK_TOKENS {
+                    break;
+                }
+            }
+
+            let seq_slices: Vec<&[u32]> =
+                assembled[idx..end].iter().map(|s| s.tokens.as_slice()).collect();
+            let batch = PackedBatch::pack(
+                &seq_slices,
+                self.cfg.vocab,
+                self.cfg.context_length,
+            )?;
+
+            let mut chunk_soft = Vec::new();
+            let mut chunk_rows = Vec::new();
+            let mut token_offset = 0u32;
+            for seq in &assembled[idx..end] {
+                chunk_soft.extend_from_slice(&seq.soft_tokens);
+                for &rel in &seq.soft_rows {
+                    chunk_rows.push(token_offset + rel);
+                }
+                token_offset += u32::try_from(seq.tokens.len())?;
+            }
+            let soft = (!chunk_rows.is_empty())
+                .then_some((chunk_soft.as_slice(), chunk_rows.as_slice()));
+
+            let raw = self.run_packed_impl(ctx, &mut mm_sc.text, &batch, soft)?;
+            for bi in 0..batch.batch_size {
+                let row = &raw[bi * self.cfg.embd_out..bi * self.cfg.embd_out + dim];
+                let mut v = row.to_vec();
+                if normalize {
+                    let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-12);
+                    let inv = 1.0 / norm;
+                    for x in &mut v {
+                        *x *= inv;
+                    }
+                }
+                all_embeddings.push(v);
+            }
+            idx = end;
+        }
+        Ok((all_embeddings, total_prompt_tokens))
+    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/embeddinggemma2/model.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/embeddinggemma2/multimodal.rs"]
+mod mm_tests;

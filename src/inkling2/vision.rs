@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
+#[cfg(target_os = "linux")]
+use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
+#[cfg(target_os = "linux")]
+use crate::ane_ffn::{
+    AneLinear, AneQuant, DEFAULT_CHUNK_M, DEFAULT_PENDING_RING, PendingRing,
+    compile_weights_with_bias,
+};
 use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
 use crate::kernels::glm53::QWeight;
@@ -129,6 +136,531 @@ struct VitBlockW {
     ff_down_b: Vec<f32>,
 }
 
+#[cfg(target_os = "linux")]
+struct AneVisionBlock {
+    qkv: Option<AneLinear>,
+    wo: Option<AneLinear>,
+    ff_mlp: Option<(AneLinear, AneLinear)>,
+}
+
+#[cfg(target_os = "linux")]
+struct AneVisionAccel {
+    chunk_m: usize,
+    blocks: Vec<Option<std::cell::RefCell<AneVisionBlock>>>,
+    projector: Option<std::cell::RefCell<(AneLinear, AneLinear)>>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_vision_ane_env(val: Option<&str>, auto_enable: bool) -> Option<AneQuant> {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off" | "no") => None,
+        Some("1" | "true" | "on" | "yes" | "fp16" | "f16") => Some(AneQuant::Fp16),
+        Some("int8") => Some(AneQuant::Int8),
+        Some("int4") => Some(AneQuant::Int4),
+        _ => auto_enable.then_some(AneQuant::Fp16),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AneVisionAccel {
+    fn maybe_load(
+        ctx: &MetalContext,
+        g: &Gguf,
+        cfg: &VisionConfig,
+        blocks_w: &[VitBlockW],
+    ) -> Result<Option<Self>> {
+        let env_val = std::env::var("LILY_ANE_VISION").ok();
+        let force_no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
+        let caps = ctx.external_interop_caps();
+        let vk_dmabuf_sync =
+            caps.dma_buf && caps.sync_file_import && caps.sync_file_export;
+
+        let devs = match probe_devices() {
+            Ok(d) => d,
+            Err(_) => return Ok(None),
+        };
+        let Some(dev) = devs
+            .into_iter()
+            .find(|d| d.abi_version == DRM_ANE_ABI_V3 && d.wedged != Some(true))
+        else {
+            return Ok(None);
+        };
+
+        // Hardware-selected default: auto-enable on non-matrix-unit GPUs when
+        // both accel/ane (drm_minor >= 2: dma-buf + SYNC_FD + raised program
+        // limits) and Borealis support zero-copy dma-buf + SYNC_FD interop.
+        let dmabuf_sync =
+            !force_no_dmabuf && dev.supports_h16_dmabuf_sync() && vk_dmabuf_sync;
+        let auto_enable = !ctx.matrix_units() && dmabuf_sync;
+        let Some(quant) = parse_vision_ane_env(env_val.as_deref(), auto_enable) else {
+            return Ok(None);
+        };
+
+        let chunk_m = std::env::var("LILY_ANE_VISION_M")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 16 && v <= 1024)
+            .unwrap_or(DEFAULT_CHUNK_M);
+
+        let t0 = std::time::Instant::now();
+        let h = cfg.hidden;
+        let ff = cfg.ff;
+        let merged_dim = h * cfg.merge_size * cfg.merge_size;
+        let proj_dim = cfg.proj_dim;
+        let chip = dev.chip_family;
+
+        let mut ane_blocks: Vec<Option<std::cell::RefCell<AneVisionBlock>>> =
+            (0..cfg.n_layer).map(|_| None).collect();
+        let mut loaded_projs = 0usize;
+        let mut loaded_blocks = 0usize;
+        let mut stopped = false;
+
+        for (i, blk) in blocks_w.iter().enumerate() {
+            let n = |s: &str| format!("v.blk.{i}.{s}");
+            let mut b = AneVisionBlock { qkv: None, wo: None, ff_mlp: None };
+
+            // Fused QKV [3*h, h] with bias [bq; bk; bv]
+            let wq = read_f32(g, &n("attn_q.weight"))?;
+            let wk = read_f32(g, &n("attn_k.weight"))?;
+            let wv = read_f32(g, &n("attn_v.weight"))?;
+            let mut w_qkv = Vec::with_capacity(3 * h * h);
+            w_qkv.extend_from_slice(&wq);
+            w_qkv.extend_from_slice(&wk);
+            w_qkv.extend_from_slice(&wv);
+            let mut b_qkv = Vec::with_capacity(3 * h);
+            b_qkv.extend_from_slice(&blk.bq);
+            b_qkv.extend_from_slice(&blk.bk);
+            b_qkv.extend_from_slice(&blk.bv);
+            if let Ok(hwx) = compile_weights_with_bias(
+                chip,
+                quant,
+                chunk_m,
+                h,
+                3 * h,
+                &w_qkv,
+                Some(&b_qkv),
+            ) {
+                match AneLinear::load_hwx(
+                    ctx,
+                    &dev.path,
+                    &hwx,
+                    chunk_m,
+                    h,
+                    3 * h,
+                    dmabuf_sync,
+                ) {
+                    Ok(lin) => {
+                        b.qkv = Some(lin);
+                        loaded_projs += 1;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ane_vision: stopped loading at block {i} (qkv): {e:#}"
+                        );
+                        stopped = true;
+                    }
+                }
+            }
+
+            if !stopped {
+                let wo = read_f32(g, &n("attn_out.weight"))?;
+                if let Ok(hwx) = compile_weights_with_bias(
+                    chip,
+                    quant,
+                    chunk_m,
+                    h,
+                    h,
+                    &wo,
+                    Some(&blk.bo),
+                ) {
+                    match AneLinear::load_hwx(
+                        ctx,
+                        &dev.path,
+                        &hwx,
+                        chunk_m,
+                        h,
+                        h,
+                        dmabuf_sync,
+                    ) {
+                        Ok(lin) => {
+                            b.wo = Some(lin);
+                            loaded_projs += 1;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "ane_vision: stopped loading at block {i} (wo): {e:#}"
+                            );
+                            stopped = true;
+                        }
+                    }
+                }
+            }
+
+            if !stopped {
+                let up_w = read_f32(g, &n("ffn_up.weight"))?;
+                let down_w = read_f32(g, &n("ffn_down.weight"))?;
+                if let (Ok(up_hwx), Ok(down_hwx)) = (
+                    compile_weights_with_bias(
+                        chip,
+                        quant,
+                        chunk_m,
+                        h,
+                        ff,
+                        &up_w,
+                        Some(&blk.ff_up_b),
+                    ),
+                    compile_weights_with_bias(
+                        chip,
+                        quant,
+                        chunk_m,
+                        ff,
+                        h,
+                        &down_w,
+                        Some(&blk.ff_down_b),
+                    ),
+                ) {
+                    match (
+                        AneLinear::load_hwx(
+                            ctx,
+                            &dev.path,
+                            &up_hwx,
+                            chunk_m,
+                            h,
+                            ff,
+                            dmabuf_sync,
+                        ),
+                        AneLinear::load_hwx(
+                            ctx,
+                            &dev.path,
+                            &down_hwx,
+                            chunk_m,
+                            ff,
+                            h,
+                            dmabuf_sync,
+                        ),
+                    ) {
+                        (Ok(up_lin), Ok(down_lin)) => {
+                            b.ff_mlp = Some((up_lin, down_lin));
+                            loaded_projs += 2;
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            eprintln!(
+                                "ane_vision: stopped loading at block {i} (ffn): {e:#}"
+                            );
+                            stopped = true;
+                        }
+                    }
+                }
+            }
+
+            if b.qkv.is_some() || b.wo.is_some() || b.ff_mlp.is_some() {
+                loaded_blocks += 1;
+                ane_blocks[i] = Some(std::cell::RefCell::new(b));
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        let mut projector = None;
+        if !stopped {
+            let mm1_w = read_f32(g, "mm.1.weight")
+                .or_else(|_| read_f32(g, "mm.0.weight"))?;
+            let mm2_w = read_f32(g, "mm.2.weight")?;
+            if let (Ok(mm1_hwx), Ok(mm2_hwx)) = (
+                compile_weights_with_bias(
+                    chip,
+                    quant,
+                    chunk_m,
+                    merged_dim,
+                    merged_dim,
+                    &mm1_w,
+                    None,
+                ),
+                compile_weights_with_bias(
+                    chip,
+                    quant,
+                    chunk_m,
+                    merged_dim,
+                    proj_dim,
+                    &mm2_w,
+                    None,
+                ),
+            ) && let (Ok(mm1_lin), Ok(mm2_lin)) = (
+                AneLinear::load_hwx(
+                    ctx,
+                    &dev.path,
+                    &mm1_hwx,
+                    chunk_m,
+                    merged_dim,
+                    merged_dim,
+                    dmabuf_sync,
+                ),
+                AneLinear::load_hwx(
+                    ctx,
+                    &dev.path,
+                    &mm2_hwx,
+                    chunk_m,
+                    merged_dim,
+                    proj_dim,
+                    dmabuf_sync,
+                ),
+            ) {
+                projector = Some(std::cell::RefCell::new((mm1_lin, mm2_lin)));
+                loaded_projs += 2;
+            }
+        }
+
+        if loaded_projs == 0 {
+            return Ok(None);
+        }
+
+        let mode = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
+        eprintln!(
+            "ane_vision: loaded {loaded_blocks}/{} ViT blocks + projector={} ({loaded_projs} projs) \
+             on {} ({}, {}, {mode}, chunk_m={chunk_m}) in {:.2}s",
+            cfg.n_layer,
+            projector.is_some(),
+            dev.path.display(),
+            dev.chip_name(),
+            quant.name(),
+            t0.elapsed().as_secs_f64(),
+        );
+        Ok(Some(Self { chunk_m, blocks: ane_blocks, projector }))
+    }
+
+    fn run_qkv(
+        &self,
+        ctx: &MetalContext,
+        block_idx: usize,
+        x: &[f32],
+        rows: usize,
+        h: usize,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+        let Some(cell) = self.blocks.get(block_idx).and_then(|o| o.as_ref()) else {
+            return Ok(None);
+        };
+        let mut blk = cell.borrow_mut();
+        let Some(qkv) = blk.qkv.as_mut() else {
+            return Ok(None);
+        };
+        let mut q = vec![0.0f32; rows * h];
+        let mut k = vec![0.0f32; rows * h];
+        let mut v = vec![0.0f32; rows * h];
+        let tx = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let tq = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let tk = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let tv = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let mut start = 0usize;
+        while start < rows {
+            let m = (rows - start).min(self.chunk_m);
+            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let pass = ctx.begin()?;
+            pass.set_short();
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let next = qkv.run(
+                ctx,
+                pass,
+                &mut ring,
+                |c| {
+                    let p = c.begin()?;
+                    p.set_short();
+                    Ok(p)
+                },
+                &tx,
+                m,
+                &[(&tq, 0, h), (&tk, h, h), (&tv, 2 * h, h)],
+                |_| Ok(()),
+            )?;
+            next.commit_wait()?;
+            ring.wait_all()?;
+            let q_chunk = tq.to_f32()?;
+            let k_chunk = tk.to_f32()?;
+            let v_chunk = tv.to_f32()?;
+            q[start * h..(start + m) * h].copy_from_slice(&q_chunk[..m * h]);
+            k[start * h..(start + m) * h].copy_from_slice(&k_chunk[..m * h]);
+            v[start * h..(start + m) * h].copy_from_slice(&v_chunk[..m * h]);
+            start += m;
+        }
+        Ok(Some((q, k, v)))
+    }
+
+    fn run_wo(
+        &self,
+        ctx: &MetalContext,
+        block_idx: usize,
+        x: &[f32],
+        rows: usize,
+        h: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        let Some(cell) = self.blocks.get(block_idx).and_then(|o| o.as_ref()) else {
+            return Ok(None);
+        };
+        let mut blk = cell.borrow_mut();
+        let Some(wo) = blk.wo.as_mut() else {
+            return Ok(None);
+        };
+        let mut out = vec![0.0f32; rows * h];
+        let tx = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let ty = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let mut start = 0usize;
+        while start < rows {
+            let m = (rows - start).min(self.chunk_m);
+            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let pass = ctx.begin()?;
+            pass.set_short();
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let next = wo.run(
+                ctx,
+                pass,
+                &mut ring,
+                |c| {
+                    let p = c.begin()?;
+                    p.set_short();
+                    Ok(p)
+                },
+                &tx,
+                m,
+                &[(&ty, 0, h)],
+                |_| Ok(()),
+            )?;
+            next.commit_wait()?;
+            ring.wait_all()?;
+            let y_chunk = ty.to_f32()?;
+            out[start * h..(start + m) * h].copy_from_slice(&y_chunk[..m * h]);
+            start += m;
+        }
+        Ok(Some(out))
+    }
+
+    fn run_ff_mlp(
+        &self,
+        ctx: &MetalContext,
+        block_idx: usize,
+        x: &[f32],
+        rows: usize,
+        h: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        let Some(cell) = self.blocks.get(block_idx).and_then(|o| o.as_ref()) else {
+            return Ok(None);
+        };
+        let mut blk = cell.borrow_mut();
+        let Some((ff_up, ff_down)) = blk.ff_mlp.as_mut() else {
+            return Ok(None);
+        };
+        let mut out = vec![0.0f32; rows * h];
+        let tx = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let ty = Tensor::zeros(ctx, &[self.chunk_m, h], DType::F32)?;
+        let mut start = 0usize;
+        while start < rows {
+            let m = (rows - start).min(self.chunk_m);
+            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let pass = ctx.begin()?;
+            pass.set_short();
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let next = AneLinear::run_gelu_erf_pair(
+                ff_up,
+                ff_down,
+                ctx,
+                pass,
+                &mut ring,
+                |c| {
+                    let p = c.begin()?;
+                    p.set_short();
+                    Ok(p)
+                },
+                &tx,
+                &ty,
+                m,
+            )?;
+            next.commit_wait()?;
+            ring.wait_all()?;
+            let y_chunk = ty.to_f32()?;
+            out[start * h..(start + m) * h].copy_from_slice(&y_chunk[..m * h]);
+            start += m;
+        }
+        Ok(Some(out))
+    }
+
+    fn run_projector(
+        &self,
+        ctx: &MetalContext,
+        merged: &[f32],
+        n_merged: usize,
+        merged_dim: usize,
+        proj_dim: usize,
+    ) -> Result<Option<Tensor>> {
+        let Some(cell) = self.projector.as_ref() else {
+            return Ok(None);
+        };
+        let mut pair = cell.borrow_mut();
+        let (mm1, mm2) = &mut *pair;
+        if n_merged <= self.chunk_m {
+            let tx = Tensor::from_f32(ctx, merged, &[n_merged, merged_dim])?;
+            let ty = Tensor::zeros(ctx, &[n_merged, proj_dim], DType::F32)?;
+            let pass = ctx.begin()?;
+            pass.set_short();
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let next = AneLinear::run_gelu_erf_pair(
+                mm1,
+                mm2,
+                ctx,
+                pass,
+                &mut ring,
+                |c| {
+                    let p = c.begin()?;
+                    p.set_short();
+                    Ok(p)
+                },
+                &tx,
+                &ty,
+                n_merged,
+            )?;
+            next.commit_wait()?;
+            ring.wait_all()?;
+            return Ok(Some(ty));
+        }
+
+        let mut out = vec![0.0f32; n_merged * proj_dim];
+        let tx = Tensor::zeros(ctx, &[self.chunk_m, merged_dim], DType::F32)?;
+        let ty = Tensor::zeros(ctx, &[self.chunk_m, proj_dim], DType::F32)?;
+        let mut start = 0usize;
+        while start < n_merged {
+            let m = (n_merged - start).min(self.chunk_m);
+            tx.write_bytes(bytemuck::cast_slice(
+                &merged[start * merged_dim..(start + m) * merged_dim],
+            ))?;
+            let pass = ctx.begin()?;
+            pass.set_short();
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let next = AneLinear::run_gelu_erf_pair(
+                mm1,
+                mm2,
+                ctx,
+                pass,
+                &mut ring,
+                |c| {
+                    let p = c.begin()?;
+                    p.set_short();
+                    Ok(p)
+                },
+                &tx,
+                &ty,
+                m,
+            )?;
+            next.commit_wait()?;
+            ring.wait_all()?;
+            let y_chunk = ty.to_f32()?;
+            out[start * proj_dim..(start + m) * proj_dim]
+                .copy_from_slice(&y_chunk[..m * proj_dim]);
+            start += m;
+        }
+        Ok(Some(Tensor::from_f32(ctx, &out, &[n_merged, proj_dim])?))
+    }
+}
+
 pub struct Inkling2Vision {
     pub cfg: VisionConfig,
     pub bytes: usize,
@@ -142,6 +674,8 @@ pub struct Inkling2Vision {
     blocks: Vec<VitBlockW>,
     mm1: QWeight, // [4096, 4096]
     mm2: QWeight, // [4096, 2304]
+    #[cfg(target_os = "linux")]
+    ane: Option<AneVisionAccel>,
 }
 
 fn read_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -229,6 +763,9 @@ impl Inkling2Vision {
             });
         }
 
+        #[cfg(target_os = "linux")]
+        let ane = AneVisionAccel::maybe_load(ctx, &g, &cfg, &blocks)?;
+
         Ok(Self {
             cfg,
             bytes: g.file_len as usize,
@@ -242,6 +779,8 @@ impl Inkling2Vision {
             blocks,
             mm1,
             mm2,
+            #[cfg(target_os = "linux")]
+            ane,
         })
     }
 
@@ -386,7 +925,8 @@ impl Inkling2Vision {
             }
         };
 
-        for blk in &self.blocks {
+        for (blk_idx, blk) in self.blocks.iter().enumerate() {
+            let _ = blk_idx;
             let mut n1 = vec![0.0f32; n_pos * h];
             for p in 0..n_pos {
                 let nr = layer_norm(
@@ -397,9 +937,22 @@ impl Inkling2Vision {
                 );
                 n1[p * h..(p + 1) * h].copy_from_slice(&nr);
             }
-            let mut q = Self::gpu_linear(ctx, &blk.wq, &n1, Some(&blk.bq), n_pos)?;
-            let mut k = Self::gpu_linear(ctx, &blk.wk, &n1, Some(&blk.bk), n_pos)?;
-            let v = Self::gpu_linear(ctx, &blk.wv, &n1, Some(&blk.bv), n_pos)?;
+            #[cfg(target_os = "linux")]
+            let ane_qkv = match &self.ane {
+                Some(ane) => ane.run_qkv(ctx, blk_idx, &n1, n_pos, h)?,
+                None => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_qkv: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+
+            let (mut q, mut k, v) = match ane_qkv {
+                Some(qkv) => qkv,
+                None => (
+                    Self::gpu_linear(ctx, &blk.wq, &n1, Some(&blk.bq), n_pos)?,
+                    Self::gpu_linear(ctx, &blk.wk, &n1, Some(&blk.bk), n_pos)?,
+                    Self::gpu_linear(ctx, &blk.wv, &n1, Some(&blk.bv), n_pos)?,
+                ),
+            };
             apply_rope_2d(&mut q);
             apply_rope_2d(&mut k);
 
@@ -431,7 +984,17 @@ impl Inkling2Vision {
                     }
                 }
             }
-            let out_proj = Self::gpu_linear(ctx, &blk.wo, &attn, Some(&blk.bo), n_pos)?;
+            #[cfg(target_os = "linux")]
+            let ane_wo = match &self.ane {
+                Some(ane) => ane.run_wo(ctx, blk_idx, &attn, n_pos, h)?,
+                None => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_wo: Option<Vec<f32>> = None;
+            let out_proj = match ane_wo {
+                Some(o) => o,
+                None => Self::gpu_linear(ctx, &blk.wo, &attn, Some(&blk.bo), n_pos)?,
+            };
             for p in 0..n_pos {
                 for c in 0..h {
                     cur[p * h + c] += out_proj[p * h + c] * blk.ls1[c];
@@ -448,13 +1011,35 @@ impl Inkling2Vision {
                 );
                 n2[p * h..(p + 1) * h].copy_from_slice(&nr);
             }
-            let mut up =
-                Self::gpu_linear(ctx, &blk.ff_up, &n2, Some(&blk.ff_up_b), n_pos)?;
-            for v in &mut up {
-                *v = gelu_erf(*v);
-            }
-            let down =
-                Self::gpu_linear(ctx, &blk.ff_down, &up, Some(&blk.ff_down_b), n_pos)?;
+            #[cfg(target_os = "linux")]
+            let ane_ff = match &self.ane {
+                Some(ane) => ane.run_ff_mlp(ctx, blk_idx, &n2, n_pos, h)?,
+                None => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_ff: Option<Vec<f32>> = None;
+            let down = match ane_ff {
+                Some(d) => d,
+                None => {
+                    let mut up = Self::gpu_linear(
+                        ctx,
+                        &blk.ff_up,
+                        &n2,
+                        Some(&blk.ff_up_b),
+                        n_pos,
+                    )?;
+                    for v in &mut up {
+                        *v = gelu_erf(*v);
+                    }
+                    Self::gpu_linear(
+                        ctx,
+                        &blk.ff_down,
+                        &up,
+                        Some(&blk.ff_down_b),
+                        n_pos,
+                    )?
+                }
+            };
             for p in 0..n_pos {
                 for c in 0..h {
                     cur[p * h + c] += down[p * h + c] * blk.ls2[c];
@@ -481,6 +1066,14 @@ impl Inkling2Vision {
                     }
                 }
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &self.ane
+            && let Some(proj_tensor) =
+                ane.run_projector(ctx, &merged, n_merged, merged_dim, self.cfg.proj_dim)?
+        {
+            return Ok(proj_tensor);
         }
 
         let mut h1 = Self::gpu_linear(ctx, &self.mm1, &merged, None, n_merged)?;

@@ -116,6 +116,9 @@ pub struct Qwen36Model {
     pub(super) draft_depth: usize,
     /// Rows a prompt step takes (and its scratch holds).
     pub prefill_rows: usize,
+    /// Optional ANE-accelerated dense FFN layers for prefill (`LILY_ANE_PREFILL`).
+    #[cfg(target_os = "linux")]
+    ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
 }
 
 /// Cache rows a session needs past its request's tokens: a verify pass's
@@ -225,6 +228,16 @@ impl Qwen36Model {
         };
         let output_norm = mapped.f32("output_norm.weight")?;
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
+        #[cfg(target_os = "linux")]
+        let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
+            crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let prefill_rows = ane_ffn.as_ref().map_or(PREFILL_ROWS, |a| a.chunk_m);
+        #[cfg(not(target_os = "linux"))]
+        let prefill_rows = PREFILL_ROWS;
         Ok(Self {
             cfg,
             gguf,
@@ -239,7 +252,9 @@ impl Qwen36Model {
             context_cap,
             draft_min_prob: 0.0,
             draft_depth: 1,
-            prefill_rows: PREFILL_ROWS,
+            prefill_rows,
+            #[cfg(target_os = "linux")]
+            ane_ffn,
         })
     }
 
@@ -867,6 +882,13 @@ impl Qwen36Model {
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let n = self.cfg.n_layer;
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &self.ane_ffn
+            && m >= ane.min_rows
+            && m <= ane.chunk_m
+        {
+            return self.run_rows_ane_ffn(ctx, st, sc, ane, m, logits, snap, tail);
+        }
         let per_pass = if m <= MAX_ROWS { n } else { 4 };
         let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
             std::collections::VecDeque::new();
@@ -901,6 +923,396 @@ impl Qwen36Model {
             p.wait()?;
         }
         Ok(())
+    }
+
+    /// Prefill path offloading dense SwiGLU FFN layers and optional mixer dense
+    /// projections onto Linux `accel/ane` while Borealis runs embeddings, norms,
+    /// GDN/attention cores, residuals, and the LM head.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_ane_ffn(
+        &self,
+        ctx: &MetalContext,
+        st: &Qwen36State,
+        sc: &Scratch,
+        ane: &crate::ane_ffn::AneDenseFfn,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let n = cfg.n_layer;
+        let fuse = self.fuse_norm();
+        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
+
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = self.begin(ctx)?;
+        k::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.x, m)?;
+        pass.memory_barrier()?;
+
+        let mut normed_for_next = false;
+        for il in 0..n {
+            let l = &self.layers[il];
+            if !normed_for_next {
+                self.rmsnorm(ctx, &pass, &sc.x, &l.attn_norm, &sc.xn, m)?;
+                pass.memory_barrier()?;
+            }
+            let replay =
+                if snap.is_some() && m > 2 { sc.replay[il].as_ref() } else { None };
+            match (&l.mixer, &st.layers[il]) {
+                (Mixer::Gdn(w), LayerState::Gdn { conv, s, conv_alt, s_alt }) => {
+                    let snap =
+                        snap.map(|row| GdnSnapshot { row, conv: conv_alt, s: s_alt });
+                    pass = self.gdn_ane(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        sc,
+                        ane,
+                        il,
+                        replay.unwrap_or(&sc.gdn_input),
+                        w,
+                        &GdnState { conv, s },
+                        snap.as_ref(),
+                        m,
+                    )?;
+                }
+                (Mixer::Attn(w), LayerState::Attn { k: kc, v: vc }) => {
+                    pass = self.attention_ane(
+                        ctx, pass, &mut ring, sc, ane, il, w, kc, vc, st.pos, m,
+                    )?;
+                }
+                _ => anyhow::bail!("a block's state does not match its kind"),
+            }
+            if fuse {
+                k::residual_norm(
+                    ctx,
+                    &pass,
+                    &sc.x,
+                    &sc.mix,
+                    None,
+                    &l.post_norm,
+                    &sc.xn,
+                    m,
+                    cfg.hidden,
+                    cfg.rms_eps,
+                )?;
+            } else {
+                g::add(ctx, &pass, &sc.x, &sc.mix, &sc.x, m * cfg.hidden)?;
+                pass.memory_barrier()?;
+                self.rmsnorm(ctx, &pass, &sc.x, &l.post_norm, &sc.xn, m)?;
+            }
+            pass.memory_barrier()?;
+
+            let next_norm =
+                (fuse && il + 1 < n).then(|| &self.layers[il + 1].attn_norm);
+            if ane.has_layer(il) {
+                pass = ane.run_ffn_layer(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| self.begin(c),
+                    il,
+                    &sc.xn,
+                    &sc.sout,
+                    m,
+                )?;
+                match next_norm {
+                    Some(w) => {
+                        k::residual_norm(
+                            ctx,
+                            &pass,
+                            &sc.x,
+                            &sc.sout,
+                            None,
+                            w,
+                            &sc.xn,
+                            m,
+                            cfg.hidden,
+                            cfg.rms_eps,
+                        )?;
+                        normed_for_next = true;
+                    }
+                    None => {
+                        g::add(ctx, &pass, &sc.x, &sc.sout, &sc.x, m * cfg.hidden)?;
+                        normed_for_next = false;
+                    }
+                }
+                pass.memory_barrier()?;
+            } else {
+                self.ffn(ctx, &pass, sc, &l.ffn, m, next_norm)?;
+                normed_for_next = next_norm.is_some();
+            }
+        }
+
+        self.encode_head(ctx, &pass, sc, m, logits)?;
+        tail(&pass)?;
+        pass.commit_wait()?;
+        ring.wait_all()
+    }
+
+    /// GDN mixer with optional ANE offload of `[qkv; gate]` and `ssm_out` dense
+    /// projections (`LILY_ANE_PREFILL_MIXER=1` or `LILY_ANE_PREFILL=all`).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut crate::ane_ffn::PendingRing<'a>,
+        sc: &Scratch,
+        ane: &crate::ane_ffn::AneDenseFfn,
+        il: usize,
+        input: &GdnInputs,
+        w: &GdnW,
+        st: &GdnState<'_>,
+        snap: Option<&GdnSnapshot<'_>>,
+        m: usize,
+    ) -> Result<ComputePass<'a>> {
+        if !ane.has_mixer_layer(il) {
+            self.gdn(ctx, &pass, sc, input, w, st, snap, m)?;
+            return Ok(pass);
+        }
+        let cfg = &self.cfg;
+        if ane.has_mixer_in(il) {
+            let qkv_w = cfg.gdn_qkv();
+            let inner = cfg.gdn_inner();
+            pass = ane.run_mixer_in(
+                ctx,
+                pass,
+                ring,
+                |c| self.begin(c),
+                il,
+                &sc.xn,
+                m,
+                &[(&input.qkv, 0, qkv_w), (&input.z, qkv_w, inner)],
+                |p| {
+                    self.proj(
+                        ctx,
+                        p,
+                        &[(&w.alpha, &input.ga), (&w.beta, &input.gb)],
+                        &sc.xn,
+                        None,
+                        m,
+                    )
+                },
+            )?;
+        } else {
+            let xb = self.bf16_input(ctx, &pass, sc, &sc.xn, cfg.hidden, m)?;
+            self.proj(
+                ctx,
+                &pass,
+                &[
+                    (&w.qkv, &input.qkv),
+                    (&w.gate, &input.z),
+                    (&w.alpha, &input.ga),
+                    (&w.beta, &input.gb),
+                ],
+                &sc.xn,
+                xb,
+                m,
+            )?;
+            pass.memory_barrier()?;
+        }
+
+        let p = GdnParams {
+            conv_w: &w.conv,
+            ssm_a: &w.ssm_a,
+            dt_bias: &w.dt_bias,
+            norm: &w.norm,
+        };
+        if m <= MAX_ROWS {
+            k::gdn_step(
+                ctx,
+                &pass,
+                &p,
+                st,
+                snap,
+                &input.qkv,
+                &input.ga,
+                &input.gb,
+                &input.z,
+                &sc.y,
+                m,
+                cfg.gdn_k_heads,
+                cfg.rms_eps,
+            )?;
+        } else {
+            let chunk = sc.gchunk.as_ref().map(|[qkv, w, u, p, g]| k::GdnChunk {
+                qkv,
+                w,
+                u,
+                p,
+                g,
+            });
+            k::gdn(
+                ctx,
+                &pass,
+                &p,
+                st,
+                snap,
+                chunk.as_ref(),
+                &input.qkv,
+                &input.ga,
+                &input.gb,
+                &input.z,
+                &sc.c,
+                &sc.o,
+                &sc.y,
+                m,
+                cfg.gdn_k_heads,
+                cfg.rms_eps,
+            )?;
+        }
+        pass.memory_barrier()?;
+        if m <= MAX_ROWS {
+            k::gdn_conv_window(ctx, &pass, &p, st, snap, &input.qkv, m)?;
+        }
+
+        if ane.has_mixer_out(il) {
+            pass = ane.run_mixer_out(
+                ctx,
+                pass,
+                ring,
+                |c| self.begin(c),
+                il,
+                &sc.y,
+                &sc.mix,
+                m,
+            )?;
+        } else {
+            let xb = self.bf16_input(ctx, &pass, sc, &sc.y, cfg.gdn_inner(), m)?;
+            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m)?;
+            pass.memory_barrier()?;
+        }
+        Ok(pass)
+    }
+
+    /// Full-attention mixer with optional ANE offload of `[q; k; v]` and `o`
+    /// dense projections (`LILY_ANE_PREFILL_MIXER=1` or `LILY_ANE_PREFILL=all`).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn attention_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut crate::ane_ffn::PendingRing<'a>,
+        sc: &Scratch,
+        ane: &crate::ane_ffn::AneDenseFfn,
+        il: usize,
+        w: &AttnW,
+        kc: &KvCache,
+        vc: &KvCache,
+        pos0: usize,
+        m: usize,
+    ) -> Result<ComputePass<'a>> {
+        if !ane.has_mixer_layer(il) {
+            self.attention(ctx, &pass, sc, w, kc, vc, pos0, m)?;
+            return Ok(pass);
+        }
+        let cfg = &self.cfg;
+        let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        if ane.has_mixer_in(il) {
+            let qg_w = cfg.q_gate();
+            let kv_w = cfg.kv_width();
+            pass = ane.run_mixer_in(
+                ctx,
+                pass,
+                ring,
+                |c| self.begin(c),
+                il,
+                &sc.xn,
+                m,
+                &[(&sc.qg, 0, qg_w), (&sc.ak, qg_w, kv_w), (&sc.av, qg_w + kv_w, kv_w)],
+                |_| Ok(()),
+            )?;
+        } else {
+            let xb = self.bf16_input(ctx, &pass, sc, &sc.xn, cfg.hidden, m)?;
+            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m)?;
+            self.proj(ctx, &pass, &[(&w.k, &sc.ak), (&w.v, &sc.av)], &sc.xn, xb, m)?;
+            pass.memory_barrier()?;
+        }
+
+        k::attn_prep(
+            ctx,
+            &pass,
+            &sc.qg,
+            &sc.ak,
+            &sc.av,
+            &w.q_norm,
+            &w.k_norm,
+            &sc.qb,
+            &sc.kb,
+            &sc.vb,
+            m,
+            nq,
+            nkv,
+            pos0,
+            cfg.rope_dim,
+            cfg.rope_theta,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let kb = sc.kb.view(0, &[m, nkv, d])?;
+        let vb = sc.vb.view(0, &[m, nkv, d])?;
+        attn::scatter_kv(ctx, &pass, kc, &kb, pos0)?;
+        attn::scatter_kv(ctx, &pass, vc, &vb, pos0)?;
+        pass.memory_barrier()?;
+        let scale = 1.0 / (d as f32).sqrt();
+        let q = sc.qb.view(0, &[m, nq, d])?;
+        let out = sc.attn.view(0, &[m, nq, d])?;
+        if m <= MAX_ROWS {
+            for r in 0..m {
+                if r > 0 {
+                    pass.memory_barrier()?;
+                }
+                let qr = sc.qb.view(r * nq * d, &[nq, d])?;
+                let or = sc.attn.view(r * nq * d, &[nq, d])?;
+                attn::sdpa_decode_split64(
+                    ctx,
+                    &pass,
+                    &qr,
+                    kc,
+                    vc,
+                    &or,
+                    pos0 + r + 1,
+                    scale,
+                    (&sc.split_partials, &sc.split_stats),
+                )?;
+            }
+        } else {
+            ensure!(
+                self.kv_format == KvFormat::Bf16,
+                "prompt attention reads bf16 caches"
+            );
+            attn::sdpa_prefill(
+                ctx, &pass, &q, &kc.values, &vc.values, &out, pos0, scale,
+            )?;
+        }
+        pass.memory_barrier()?;
+        k::attn_gate(ctx, &pass, &sc.attn, &sc.qg, &sc.y, m, nq)?;
+        pass.memory_barrier()?;
+
+        if ane.has_mixer_out(il) {
+            pass = ane.run_mixer_out(
+                ctx,
+                pass,
+                ring,
+                |c| self.begin(c),
+                il,
+                &sc.y,
+                &sc.mix,
+                m,
+            )?;
+        } else {
+            let xb = self.bf16_input(ctx, &pass, sc, &sc.y, nq * d, m)?;
+            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m)?;
+            pass.memory_barrier()?;
+        }
+        Ok(pass)
     }
 
     /// Encodes layers `layers` of a step of `m` rows at the state's

@@ -269,6 +269,12 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     vision: VisionMode,
 
+    /// Multimodal projector GGUF (`mmproj`) for EmbeddingGemma 2 (`/v1/embeddings`
+    /// image, audio, and video). Auto-discovered beside the model when omitted
+    /// unless `--vision off`.
+    #[arg(long)]
+    mmproj: Option<PathBuf>,
+
     /// An image larger than this many pixels is scaled down to fit before
     /// it reaches the tower (32 x 32 pixels per prompt token: the default is
     /// 2 048 tokens; a 1920 x 1080 screenshot passes untouched).
@@ -496,6 +502,7 @@ fn run() -> Result<()> {
             cli.memory_gb,
         )?,
         vision: cli.vision,
+        mmproj: cli.mmproj,
         image_max_pixels: cli.image_max_pixels,
         image_min_pixels: cli.image_min_pixels,
         thinking: cli.thinking,

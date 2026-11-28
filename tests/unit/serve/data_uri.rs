@@ -93,3 +93,48 @@ fn image_data_uris_are_parsed_and_everything_else_is_refused() {
     assert!(err("data:image/png;base64,").contains("carries no data"));
     assert!(err("data:image/png;base64,***").contains("invalid character"));
 }
+
+#[test]
+fn multimodal_embedding_data_uris_and_audio_inputs_are_validated() {
+    let webp =
+        parse_embedding_image_data_uri("data:image/webp;base64,UklGRg==").unwrap();
+    assert_eq!(webp.media_type, "image/webp");
+    assert_eq!(webp.bytes, b"RIFF");
+    let jpg = parse_embedding_image_data_uri("data:IMAGE/JPG;base64,/9j/4A==").unwrap();
+    assert_eq!(jpg.media_type, "image/jpeg");
+    assert!(
+        parse_embedding_image_data_uri("http://example.com/a.webp")
+            .unwrap_err()
+            .to_string()
+            .contains("(http: refused)")
+    );
+    assert!(
+        parse_embedding_image_data_uri("file:///tmp/a.gif")
+            .unwrap_err()
+            .to_string()
+            .contains("(file: refused)")
+    );
+
+    let wav = parse_audio_data_uri("data:audio/x-wav;base64,UklGRg==").unwrap();
+    assert_eq!(wav.media_type, "audio/wav");
+    let mp3 = parse_audio_data_uri("data:audio/mp3;base64,SUQz").unwrap();
+    assert_eq!(mp3.media_type, "audio/mpeg");
+    assert!(parse_audio_data_uri("https://example.com/a.wav").is_err());
+    assert!(parse_audio_data_uri("data:audio/midi;base64,TVRo").is_err());
+
+    assert_eq!(decode_audio_input("UklGRg==", Some("wav")).unwrap(), b"RIFF");
+    assert_eq!(
+        decode_audio_input("data:audio/flac;base64,ZkxhQw==", None).unwrap(),
+        b"fLaC"
+    );
+    assert!(decode_audio_input("https://example.com/a.mp3", Some("mp3")).is_err());
+    assert!(decode_audio_input("http://example.com/a.wav", None).is_err());
+    assert!(decode_audio_input("file:///tmp/a.wav", None).is_err());
+    assert!(decode_audio_input("UklGRg==", Some("exe")).is_err());
+    assert!(decode_audio_input("", Some("wav")).is_err());
+
+    let mp4 = parse_video_data_uri("data:video/mp4;base64,AAAAIGZ0eXA=").unwrap();
+    assert_eq!(mp4.media_type, "video/mp4");
+    assert!(parse_video_data_uri("file:///tmp/v.mp4").is_err());
+    assert!(parse_video_data_uri("data:video/flv;base64,RkxW").is_err());
+}

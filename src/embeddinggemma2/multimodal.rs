@@ -7,7 +7,10 @@ use anyhow::{Context, Result, ensure};
 
 use super::audio::{AudioScratch, AudioTower, DEFAULT_AUDIO_MAX_FRAMES};
 use super::config::Config;
-use super::media::{AudioMelChunk, DecodedVideo, VisionInput, format_video_timestamp};
+use super::media::{
+    AudioMelChunk, DecodedVideo, VisionInput, format_video_timestamp,
+    sscp_output_frames,
+};
 use super::mmproj::MmProjConfig;
 use super::model::{MAX_PACK_TOKENS, Scratch};
 use super::tokenizer::EmbeddingTokenizer;
@@ -130,6 +133,82 @@ pub(crate) struct AssembledSequence {
     pub soft_tokens: Vec<f32>,
     /// Within-sequence token indices corresponding to each row in `soft_tokens`.
     pub soft_rows: Vec<u32>,
+}
+
+/// Returns the exact token count [`assemble_multimodal_sequences`] produces for
+/// `input` (including `bos`, multimodal start/end wrappers, soft-token placeholders,
+/// optional video timestamps, and `eos`) without touching the GPU.
+pub fn count_multimodal_tokens(
+    tok: &EmbeddingTokenizer,
+    input: &MultimodalInput,
+) -> Result<usize> {
+    let mut len = usize::from(tok.add_bos());
+    let mut last_tok = tok.add_bos().then_some(tok.bos());
+    let mmt = tok.mm_tokens();
+    let add_text =
+        |s: &str, len: &mut usize, last_tok: &mut Option<u32>| -> Result<()> {
+            let ids = tok.encode_raw(s)?;
+            if let Some(&last) = ids.last() {
+                *len += ids.len();
+                *last_tok = Some(last);
+            }
+            Ok(())
+        };
+    let add_audio = |chunk: &AudioMelChunk,
+                     len: &mut usize,
+                     last_tok: &mut Option<u32>|
+     -> Result<()> {
+        let n_soft = chunk.n_out_tokens.min(sscp_output_frames(chunk.n_frames));
+        ensure!(n_soft > 0, "audio chunk has 0 output tokens");
+        *len += 2 + n_soft;
+        *last_tok = Some(mmt.eoa);
+        Ok(())
+    };
+    for part in &input.parts {
+        match part {
+            MultimodalPart::Text(text) => add_text(text, &mut len, &mut last_tok)?,
+            MultimodalPart::Image(v) => {
+                len += 2 + v.soft_tokens;
+                last_tok = Some(mmt.eoi);
+            }
+            MultimodalPart::Audio(chunks) => {
+                ensure!(!chunks.is_empty(), "audio part has 0 chunks");
+                for chunk in chunks {
+                    add_audio(chunk, &mut len, &mut last_tok)?;
+                }
+            }
+            MultimodalPart::Video { decoded, add_timestamps } => {
+                ensure!(!decoded.frames.is_empty(), "video has 0 frames");
+                for (fi, f) in decoded.frames.iter().enumerate() {
+                    if *add_timestamps {
+                        if fi > 0 {
+                            add_text(" ", &mut len, &mut last_tok)?;
+                        }
+                        let ts =
+                            decoded.frame_timestamps_s.get(fi).copied().unwrap_or(0.0);
+                        add_text(
+                            &format!("{} ", format_video_timestamp(f64::from(ts))),
+                            &mut len,
+                            &mut last_tok,
+                        )?;
+                    }
+                    len += 2 + f.soft_tokens;
+                    last_tok = Some(mmt.eoi);
+                }
+                for ac in &decoded.audio {
+                    if *add_timestamps {
+                        add_text(" ", &mut len, &mut last_tok)?;
+                    }
+                    add_audio(ac, &mut len, &mut last_tok)?;
+                }
+            }
+        }
+    }
+    if tok.add_eos() && last_tok != Some(tok.eos()) {
+        len += 1;
+    }
+    ensure!(len > 0, "assembled multimodal sequence is empty");
+    Ok(len)
 }
 
 /// Encodes all vision and audio media across `inputs` on the GPU and assembles

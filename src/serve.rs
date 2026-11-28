@@ -309,6 +309,8 @@ pub struct ServeOptions {
     pub memory_limit: Option<u64>,
     /// Whether to load the vision tower when the checkpoint has one.
     pub vision: VisionMode,
+    /// Optional multimodal projector GGUF (`--mmproj`) for EmbeddingGemma 2.
+    pub mmproj: Option<std::path::PathBuf>,
     /// An image with more pixels is scaled down to fit before the tower.
     pub image_max_pixels: usize,
     /// An image with fewer pixels is scaled up to reach it.
@@ -2172,6 +2174,8 @@ struct EmbedJob {
 struct EmbedFront {
     tokenizer: crate::embeddinggemma2::tokenizer::EmbeddingTokenizer,
     cfg: crate::embeddinggemma2::config::Config,
+    mm: api::EmbeddingMmPolicy,
+    modalities: Vec<&'static str>,
     jobs: SyncSender<EmbedCmd>,
     queue: Arc<EngineQueue>,
     lifecycle: Arc<Lifecycle>,
@@ -2223,6 +2227,70 @@ fn run_embeddings(
         crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::from_gguf(&gguf, &cfg)?;
     drop(gguf);
 
+    ensure!(
+        options.image_min_pixels > 0
+            && options.image_min_pixels <= options.image_max_pixels,
+        "--image-min-pixels ({}) must be positive and at most --image-max-pixels ({})",
+        options.image_min_pixels,
+        options.image_max_pixels
+    );
+    let mmproj_path = if let Some(p) = options.mmproj.as_ref() {
+        ensure!(
+            options.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
+        Some(p.clone())
+    } else if options.vision != VisionMode::Off {
+        crate::embeddinggemma2::mmproj::find_mmproj_beside(model_path, cfg.hidden)?
+    } else {
+        None
+    };
+    let (mm_policy, modalities) = if let Some(ref p) = mmproj_path {
+        let g = crate::gguf::Gguf::open(p)
+            .with_context(|| format!("opening mmproj {}", p.display()))?;
+        let mm_cfg =
+            crate::embeddinggemma2::mmproj::MmProjConfig::from_gguf(&g, cfg.hidden)?;
+        mm_cfg.validate_gguf(&g)?;
+        let mut mods = vec!["text"];
+        let vision = match mm_cfg.vision {
+            Some(v) => {
+                mods.push("image");
+                Ok(v)
+            }
+            None => Err("loaded mmproj carries no vision encoder".to_owned()),
+        };
+        let audio = match mm_cfg.audio {
+            Some(a) => {
+                mods.push("audio");
+                Ok(a)
+            }
+            None => Err("loaded mmproj carries no audio encoder".to_owned()),
+        };
+        if vision.is_ok() {
+            mods.push("video");
+        }
+        let policy = api::EmbeddingMmPolicy {
+            vision,
+            audio,
+            image_limits: ImageLimits {
+                max_pixels: options.image_max_pixels,
+                min_pixels: options.image_min_pixels,
+                ..ImageLimits::default()
+            },
+            default_image_max_soft_tokens:
+                crate::embeddinggemma2::media::DEFAULT_IMAGE_MAX_SOFT_TOKENS,
+            default_video: crate::embeddinggemma2::media::VideoOptions::default(),
+        };
+        (policy, mods)
+    } else {
+        let why = if options.vision == VisionMode::Off {
+            "multimodal projector disabled (--vision off)"
+        } else {
+            "no mmproj GGUF found beside the model (pass --mmproj <PATH>)"
+        };
+        (api::EmbeddingMmPolicy::text_only(why), vec!["text"])
+    };
+
     let listener = TcpListener::bind(address)
         .with_context(|| format!("binding http://{}", options.bind))?;
     let queue = Arc::new(EngineQueue::new(options.queue));
@@ -2232,6 +2300,7 @@ fn run_embeddings(
 
     let engine_thread = {
         let model_path = model_path.to_path_buf();
+        let mmproj_engine = mmproj_path.clone();
         let cfg_engine = cfg.clone();
         let queue = queue.clone();
         let lifecycle = lifecycle.clone();
@@ -2261,9 +2330,10 @@ fn run_embeddings(
                     }
                 };
                 let model =
-                    match crate::embeddinggemma2::model::EmbeddingGemma2Model::load(
+                    match crate::embeddinggemma2::model::EmbeddingGemma2Model::load_with_mmproj(
                         &ctx,
                         &model_path,
+                        mmproj_engine.as_deref(),
                     ) {
                         Ok(m) => m,
                         Err(error) => {
@@ -2281,9 +2351,10 @@ fn run_embeddings(
                             );
                         }
                     };
-                let mut sc = match crate::embeddinggemma2::model::Scratch::new(
+                let mut sc = match crate::embeddinggemma2::multimodal::MultimodalScratch::new(
                     &ctx,
                     &cfg_engine,
+                    model.mmproj.as_ref(),
                     crate::embeddinggemma2::model::MAX_PACK_TOKENS,
                     64,
                 ) {
@@ -2303,14 +2374,21 @@ fn run_embeddings(
                 };
                 let _ = model.embed_token_batches(
                     &ctx,
-                    &mut sc,
+                    &mut sc.text,
                     &[&[cfg_engine.bos, cfg_engine.eos]],
                     None,
                     false,
                 );
                 let _ = crate::metal::profile::take();
                 lifecycle.set(State::Ready);
-                eprintln!("ready: serving embeddinggemma-2 on http://{address}");
+                if let Some(ref p) = mmproj_engine {
+                    eprintln!(
+                        "ready: serving embeddinggemma-2 (mmproj {}) on http://{address}",
+                        p.display()
+                    );
+                } else {
+                    eprintln!("ready: serving embeddinggemma-2 on http://{address}");
+                }
 
                 let mut pending_next: Option<EmbedJob> = None;
                 while !shutdown.requested() {
@@ -2335,6 +2413,10 @@ fn run_embeddings(
                         break;
                     }
 
+                    let is_mm = matches!(
+                        first.prepared.kind,
+                        api::PreparedEmbeddingKind::Multimodal(_)
+                    );
                     let mut batch_jobs = vec![first];
                     let mut batch_tokens = batch_jobs[0].prepared.prompt_tokens;
                     while let Ok(cmd) = job_rx.try_recv() {
@@ -2342,8 +2424,13 @@ fn run_embeddings(
                             EmbedCmd::Wake => {}
                             EmbedCmd::Job(next) => {
                                 queue.left();
-                                if batch_tokens + next.prepared.prompt_tokens
-                                    <= crate::embeddinggemma2::model::MAX_PACK_TOKENS
+                                let next_mm = matches!(
+                                    next.prepared.kind,
+                                    api::PreparedEmbeddingKind::Multimodal(_)
+                                );
+                                if next_mm == is_mm
+                                    && batch_tokens + next.prepared.prompt_tokens
+                                        <= crate::embeddinggemma2::model::MAX_PACK_TOKENS
                                 {
                                     batch_tokens += next.prepared.prompt_tokens;
                                     batch_jobs.push(next);
@@ -2355,17 +2442,60 @@ fn run_embeddings(
                         }
                     }
 
-                    let total_seqs: usize =
-                        batch_jobs.iter().map(|j| j.prepared.sequences.len()).sum();
-                    let mut seq_refs = Vec::with_capacity(total_seqs);
-                    for job in &batch_jobs {
-                        for seq in &job.prepared.sequences {
-                            seq_refs.push(seq.as_slice());
+                    let (result, job_meta): (Result<Vec<Vec<f32>>>, Vec<_>) = if !is_mm {
+                        let total_seqs: usize =
+                            batch_jobs.iter().map(|j| j.prepared.len()).sum();
+                        let mut seq_refs = Vec::with_capacity(total_seqs);
+                        for job in &batch_jobs {
+                            if let api::PreparedEmbeddingKind::Tokens(ref seqs) =
+                                job.prepared.kind
+                            {
+                                for seq in seqs {
+                                    seq_refs.push(seq.as_slice());
+                                }
+                            }
                         }
-                    }
-
-                    let result = model
-                        .embed_token_batches(&ctx, &mut sc, &seq_refs, None, false);
+                        let res = model.embed_token_batches(
+                            &ctx,
+                            &mut sc.text,
+                            &seq_refs,
+                            None,
+                            false,
+                        );
+                        drop(seq_refs);
+                        let meta = batch_jobs
+                            .into_iter()
+                            .map(|j| {
+                                (
+                                    j.prepared.len(),
+                                    j.prepared.dimensions,
+                                    j.prepared.normalize,
+                                    j.reply,
+                                )
+                            })
+                            .collect();
+                        (res, meta)
+                    } else {
+                        let total_seqs: usize =
+                            batch_jobs.iter().map(|j| j.prepared.len()).sum();
+                        let mut mm_inputs = Vec::with_capacity(total_seqs);
+                        let mut meta = Vec::with_capacity(batch_jobs.len());
+                        for job in batch_jobs {
+                            let count = job.prepared.len();
+                            let dim = job.prepared.dimensions;
+                            let norm = job.prepared.normalize;
+                            if let api::PreparedEmbeddingKind::Multimodal(inputs) =
+                                job.prepared.kind
+                            {
+                                mm_inputs.extend(inputs);
+                            }
+                            meta.push((count, dim, norm, job.reply));
+                        }
+                        let res = model
+                            .embed_multimodal(&ctx, &mut sc, &mm_inputs, None, false)
+                            .map(|(vecs, _)| vecs);
+                        (res, meta)
+                    };
                     let profiles = crate::metal::profile::take();
                     if !profiles.is_empty() {
                         print_kernel_profile(&profiles);
@@ -2373,35 +2503,33 @@ fn run_embeddings(
                     match result {
                         Ok(raw_vecs) => {
                             let mut offset = 0usize;
-                            for job in batch_jobs {
-                                let count = job.prepared.sequences.len();
-                                let dim = job
-                                    .prepared
-                                    .dimensions
-                                    .unwrap_or(cfg_engine.embd_out);
+                            for (count, dim_opt, normalize, reply) in job_meta {
+                                let dim = dim_opt.unwrap_or(cfg_engine.embd_out);
                                 let mut out_vecs = Vec::with_capacity(count);
                                 for raw in &raw_vecs[offset..offset + count] {
                                     let mut v = raw[..dim].to_vec();
-                                    let norm = v
-                                        .iter()
-                                        .map(|&x| x * x)
-                                        .sum::<f32>()
-                                        .sqrt()
-                                        .max(1e-12);
-                                    let inv = 1.0 / norm;
-                                    for x in &mut v {
-                                        *x *= inv;
+                                    if normalize {
+                                        let norm = v
+                                            .iter()
+                                            .map(|&x| x * x)
+                                            .sum::<f32>()
+                                            .sqrt()
+                                            .max(1e-12);
+                                        let inv = 1.0 / norm;
+                                        for x in &mut v {
+                                            *x *= inv;
+                                        }
                                     }
                                     out_vecs.push(v);
                                 }
                                 offset += count;
-                                let _ = job.reply.send(Ok(out_vecs));
+                                let _ = reply.send(Ok(out_vecs));
                             }
                         }
                         Err(error) => {
                             let msg = format!("{error:#}");
-                            for job in batch_jobs {
-                                let _ = job.reply.send(Err((
+                            for (_, _, _, reply) in job_meta {
+                                let _ = reply.send(Err((
                                     500,
                                     "server_error",
                                     msg.clone(),
@@ -2446,10 +2574,12 @@ fn run_embeddings(
     let connections = Arc::new(AtomicUsize::new(0));
     let connection_limit = max_connections(options.queue);
     let mut busy_log = RefusalLog::default();
-    let max_body = BODY_BYTES_TEXT;
+    let max_body = if mmproj_path.is_some() { 128 << 20 } else { BODY_BYTES_TEXT };
     let front = Arc::new(EmbedFront {
         tokenizer,
         cfg,
+        mm: mm_policy,
+        modalities,
         jobs,
         queue,
         lifecycle,
@@ -2547,6 +2677,7 @@ fn handle_embed(front: &EmbedFront, stream: TcpStream) {
                     "status": status,
                     "state": state.as_str(),
                     "model": front.model_id,
+                    "modalities": front.modalities,
                 }),
             );
         }
@@ -2601,7 +2732,9 @@ fn handle_embed(front: &EmbedFront, stream: TcpStream) {
             };
             let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
                 .context("parsing the embedding request")
-                .and_then(|r| api::prepare_embedding(r, &front.tokenizer, &front.cfg));
+                .and_then(|r| {
+                    api::prepare_embedding(r, &front.tokenizer, &front.cfg, &front.mm)
+                });
             release_body(&mut request, held);
             let prepared = match parsed {
                 Ok(p) => p,

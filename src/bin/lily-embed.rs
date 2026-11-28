@@ -7,9 +7,30 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
-use clap::{Parser, Subcommand};
-use lily::embeddinggemma2::model::{EmbeddingGemma2Model, Scratch};
+use clap::{Parser, Subcommand, ValueEnum};
+use lily::embeddinggemma2::config::Config;
+use lily::embeddinggemma2::media::{
+    AudioMelChunk, DecodedVideo, ImageLimits, VideoOptions, VisionInput,
+    compute_gemma4a_log_mel, decode_audio_pcm16k, decode_video, preprocess_image_bytes,
+};
+use lily::embeddinggemma2::mmproj::{AudioConfig, VisionConfig, find_mmproj_beside};
+use lily::embeddinggemma2::model::{EmbeddingGemma2Model, MAX_PACK_TOKENS, Scratch};
+use lily::embeddinggemma2::multimodal::{
+    MultimodalInput, MultimodalPart, MultimodalScratch, count_multimodal_tokens,
+};
+use lily::gguf::Gguf;
 use lily::metal::MetalContext;
+use lily::serve::data_uri::encode_base64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchModality {
+    Text,
+    Image,
+    Audio,
+    Video,
+    Mixed,
+    All,
+}
 
 #[derive(Parser)]
 #[command(name = "lily-embed", about = "EmbeddingGemma 2 Vulkan CLI")]
@@ -20,16 +41,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Compute embeddings for --text values and/or lines in --file.
+    /// Compute embeddings for text, images, audio, and/or video inputs.
     Embed {
         #[arg(long)]
         model: PathBuf,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        #[arg(long)]
+        no_mmproj: bool,
         #[arg(long)]
         text: Vec<String>,
         #[arg(long)]
         file: Option<PathBuf>,
         #[arg(long)]
         doc: Option<PathBuf>,
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        #[arg(long)]
+        audio: Vec<PathBuf>,
+        #[arg(long)]
+        video: Vec<PathBuf>,
+        /// Emit one embedding per CLI input instead of combining into one sequence.
+        #[arg(long)]
+        separate: bool,
+        #[arg(long, default_value_t = lily::embeddinggemma2::media::DEFAULT_IMAGE_MAX_SOFT_TOKENS)]
+        image_max_soft_tokens: usize,
+        #[arg(long, default_value_t = lily::embeddinggemma2::media::DEFAULT_VIDEO_FPS)]
+        video_fps: f32,
+        #[arg(long, default_value_t = lily::embeddinggemma2::media::DEFAULT_VIDEO_MAX_FRAMES)]
+        video_max_frames: usize,
+        #[arg(long, default_value_t = lily::embeddinggemma2::media::DEFAULT_VIDEO_MAX_SOFT_TOKENS)]
+        video_max_soft_tokens: usize,
+        #[arg(long)]
+        video_timestamps: bool,
+        #[arg(long)]
+        video_include_audio: bool,
         #[arg(long)]
         dimensions: Option<usize>,
         #[arg(long)]
@@ -41,6 +87,23 @@ enum Cmd {
     Compare {
         #[arg(long)]
         model: PathBuf,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        /// Optional running `llama-server` base URL for multimodal parity checks.
+        #[arg(long)]
+        llama_server: Option<String>,
+        #[arg(long)]
+        image: Option<PathBuf>,
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long, default_value_t = 1120)]
+        image_max_soft_tokens: usize,
+        #[arg(long)]
+        video_timestamps: bool,
+        #[arg(long)]
+        video_include_audio: bool,
         #[arg(
             long,
             default_value = "/home/isaac/aurora/build/llama-vk/bin/llama-embedding"
@@ -58,10 +121,24 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        #[arg(long)]
+        no_mmproj: bool,
+        #[arg(long, value_enum, default_value_t = BenchModality::Text)]
+        modality: BenchModality,
         #[arg(long, default_value_t = 1)]
         batch: usize,
         #[arg(long, default_value_t = 64)]
         tokens: usize,
+        #[arg(long, default_value_t = 280)]
+        image_soft_tokens: usize,
+        #[arg(long, default_value_t = 5.0)]
+        audio_secs: f32,
+        #[arg(long, default_value_t = 8)]
+        video_frames: usize,
+        #[arg(long, default_value_t = 140)]
+        video_soft_tokens: usize,
         #[arg(long, default_value_t = 3)]
         warmup: usize,
         #[arg(long, default_value_t = 10)]
@@ -123,41 +200,31 @@ fn profile_report(iters: usize) {
     eprintln!("  {:7.3}  kernels summed per iter", total / n * 1e3);
 }
 
-fn run_embed(
+fn resolve_mmproj(
     model_path: &Path,
-    texts: Vec<String>,
-    file: Option<PathBuf>,
-    doc: Option<PathBuf>,
-    dimensions: Option<usize>,
-    no_normalize: bool,
+    mmproj: Option<PathBuf>,
+    no_mmproj: bool,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        !(mmproj.is_some() && no_mmproj),
+        "--mmproj cannot be combined with --no-mmproj"
+    );
+    if mmproj.is_some() {
+        return Ok(mmproj);
+    }
+    if no_mmproj {
+        return Ok(None);
+    }
+    let g = Gguf::open(model_path)?;
+    let cfg = Config::from_gguf(&g)?;
+    find_mmproj_beside(model_path, cfg.hidden)
+}
+
+fn print_embed_output(
+    embs: &[Vec<f32>],
+    prompt_tokens: usize,
     json_out: bool,
 ) -> Result<()> {
-    lily::instance::acquire()?;
-    let mut inputs = texts;
-    if let Some(p) = file {
-        let s = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading {}", p.display()))?;
-        for line in s.lines() {
-            if !line.is_empty() {
-                inputs.push(line.to_string());
-            }
-        }
-    }
-    if let Some(p) = doc {
-        let s = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading {}", p.display()))?;
-        inputs.push(s.trim_end_matches(['\r', '\n']).to_string());
-    }
-    ensure!(!inputs.is_empty(), "provide --text, --file, or --doc");
-
-    let ctx = MetalContext::new()?;
-    let model = EmbeddingGemma2Model::load(&ctx, model_path)?;
-    let max_toks = inputs.len() * 256;
-    let mut sc = model.new_scratch(&ctx, max_toks.min(4096), inputs.len().max(8))?;
-    let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-    let (embs, prompt_tokens) =
-        model.embed_texts(&ctx, &mut sc, &refs, dimensions, !no_normalize)?;
-
     if json_out {
         let data: Vec<_> = embs
             .iter()
@@ -192,6 +259,510 @@ fn run_embed(
                 preview.join(", ")
             );
         }
+    }
+    Ok(())
+}
+
+struct EmbedArgs {
+    model: PathBuf,
+    mmproj: Option<PathBuf>,
+    no_mmproj: bool,
+    texts: Vec<String>,
+    file: Option<PathBuf>,
+    doc: Option<PathBuf>,
+    images: Vec<PathBuf>,
+    audios: Vec<PathBuf>,
+    videos: Vec<PathBuf>,
+    separate: bool,
+    image_max_soft_tokens: usize,
+    video_fps: f32,
+    video_max_frames: usize,
+    video_max_soft_tokens: usize,
+    video_timestamps: bool,
+    video_include_audio: bool,
+    dimensions: Option<usize>,
+    no_normalize: bool,
+    json: bool,
+}
+
+fn run_embed(args: EmbedArgs) -> Result<()> {
+    lily::instance::acquire()?;
+    let mut inputs = args.texts;
+    if let Some(p) = args.file {
+        let s = std::fs::read_to_string(&p)
+            .with_context(|| format!("reading {}", p.display()))?;
+        for line in s.lines() {
+            if !line.is_empty() {
+                inputs.push(line.to_string());
+            }
+        }
+    }
+    if let Some(p) = args.doc {
+        let s = std::fs::read_to_string(&p)
+            .with_context(|| format!("reading {}", p.display()))?;
+        inputs.push(s.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let has_media =
+        !args.images.is_empty() || !args.audios.is_empty() || !args.videos.is_empty();
+    ensure!(
+        !inputs.is_empty() || has_media,
+        "provide --text, --file, --doc, --image, --audio, or --video"
+    );
+
+    if !has_media {
+        let ctx = MetalContext::new()?;
+        let model = EmbeddingGemma2Model::load(&ctx, &args.model)?;
+        let max_toks = inputs.len() * 256;
+        let mut sc =
+            model.new_scratch(&ctx, max_toks.min(4096), inputs.len().max(8))?;
+        let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        let (embs, prompt_tokens) = model.embed_texts(
+            &ctx,
+            &mut sc,
+            &refs,
+            args.dimensions,
+            !args.no_normalize,
+        )?;
+        return print_embed_output(&embs, prompt_tokens, args.json);
+    }
+
+    ensure!(args.image_max_soft_tokens >= 1, "--image-max-soft-tokens must be >= 1");
+    ensure!(
+        args.video_fps.is_finite() && args.video_fps > 0.0,
+        "--video-fps must be finite and > 0"
+    );
+    ensure!(args.video_max_frames >= 1, "--video-max-frames must be >= 1");
+    ensure!(args.video_max_soft_tokens >= 1, "--video-max-soft-tokens must be >= 1");
+
+    let mm_path = resolve_mmproj(&args.model, args.mmproj, args.no_mmproj)?.context(
+        "multimodal inputs require an mmproj GGUF (--mmproj or sibling mmproj*.gguf)",
+    )?;
+    let ctx = MetalContext::new()?;
+    let model =
+        EmbeddingGemma2Model::load_with_mmproj(&ctx, &args.model, Some(&mm_path))?;
+    let mm = model.mmproj.as_ref().context("mmproj did not load")?;
+    let limits = ImageLimits::default();
+
+    let mut vis_list = Vec::with_capacity(args.images.len());
+    if !args.images.is_empty() {
+        let vcfg = &mm
+            .vision
+            .as_ref()
+            .context("mmproj has no vision encoder for --image")?
+            .cfg;
+        for p in &args.images {
+            let bytes =
+                std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+            vis_list.push(preprocess_image_bytes(
+                &bytes,
+                &limits,
+                vcfg,
+                args.image_max_soft_tokens,
+                None,
+            )?);
+        }
+    }
+
+    let mut aud_list = Vec::with_capacity(args.audios.len());
+    if !args.audios.is_empty() {
+        let acfg =
+            &mm.audio.as_ref().context("mmproj has no audio encoder for --audio")?.cfg;
+        for p in &args.audios {
+            let bytes =
+                std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+            let pcm = decode_audio_pcm16k(&bytes)?;
+            aud_list.push(compute_gemma4a_log_mel(&pcm, acfg)?);
+        }
+    }
+
+    let mut vid_list = Vec::with_capacity(args.videos.len());
+    if !args.videos.is_empty() {
+        let vcfg = &mm
+            .vision
+            .as_ref()
+            .context("mmproj has no vision encoder for --video")?
+            .cfg;
+        let acfg = mm.audio.as_ref().map(|a| &a.cfg);
+        let vid_opts = VideoOptions {
+            fps: args.video_fps,
+            max_frames: args.video_max_frames,
+            max_soft_tokens_per_frame: args.video_max_soft_tokens,
+            add_timestamps: args.video_timestamps,
+            include_audio: args.video_include_audio,
+            ..VideoOptions::default()
+        };
+        for p in &args.videos {
+            let bytes =
+                std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+            vid_list.push(decode_video(&bytes, &vid_opts, &limits, vcfg, acfg, None)?);
+        }
+    }
+
+    let mm_inputs: Vec<MultimodalInput> = if args.separate {
+        let mut out = Vec::new();
+        for t in inputs {
+            out.push(MultimodalInput { parts: vec![MultimodalPart::Text(t)] });
+        }
+        for v in vis_list {
+            out.push(MultimodalInput { parts: vec![MultimodalPart::Image(v)] });
+        }
+        for a in aud_list {
+            out.push(MultimodalInput { parts: vec![MultimodalPart::Audio(a)] });
+        }
+        for decoded in vid_list {
+            out.push(MultimodalInput {
+                parts: vec![MultimodalPart::Video {
+                    decoded,
+                    add_timestamps: args.video_timestamps,
+                }],
+            });
+        }
+        out
+    } else {
+        let mut parts = Vec::new();
+        for t in inputs {
+            parts.push(MultimodalPart::Text(t));
+        }
+        for v in vis_list {
+            parts.push(MultimodalPart::Image(v));
+        }
+        for a in aud_list {
+            parts.push(MultimodalPart::Audio(a));
+        }
+        for decoded in vid_list {
+            parts.push(MultimodalPart::Video {
+                decoded,
+                add_timestamps: args.video_timestamps,
+            });
+        }
+        vec![MultimodalInput { parts }]
+    };
+
+    let tok = model.tokenizer.as_ref().context("model missing tokenizer")?;
+    let mut est_tokens = 0usize;
+    for inp in &mm_inputs {
+        est_tokens = est_tokens.max(count_multimodal_tokens(tok, inp)?);
+    }
+    let mut mm_sc = MultimodalScratch::new(
+        &ctx,
+        &model.cfg,
+        model.mmproj.as_ref(),
+        est_tokens.clamp(256, MAX_PACK_TOKENS),
+        mm_inputs.len().max(8),
+    )?;
+    let (embs, prompt_tokens) = model.embed_multimodal(
+        &ctx,
+        &mut mm_sc,
+        &mm_inputs,
+        args.dimensions,
+        !args.no_normalize,
+    )?;
+    print_embed_output(&embs, prompt_tokens, args.json)
+}
+
+fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+fn detect_audio_format<'a>(path: &Path, bytes: &'a [u8]) -> &'a str {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "wav";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mp3") => "mp3",
+        Some("flac") => "flac",
+        Some("ogg") => "ogg",
+        Some("m4a") => "m4a",
+        Some("mp4") => "mp4",
+        Some("webm") => "webm",
+        Some("opus") => "opus",
+        _ => "wav",
+    }
+}
+
+fn query_llama_server_embedding(
+    server_url: &str,
+    payload: &serde_json::Value,
+) -> Result<(Vec<f32>, usize)> {
+    let url = format!("{}/v1/embeddings", server_url.trim_end_matches('/'));
+    let tmp = std::env::temp_dir().join("lily_embed_server_req.json");
+    std::fs::write(&tmp, serde_json::to_vec(payload)?)?;
+    let out = Command::new("curl")
+        .args(["-sS", "-f", "-H", "Content-Type: application/json", "-d"])
+        .arg(format!("@{}", tmp.display()))
+        .arg(&url)
+        .output()
+        .with_context(|| format!("querying llama-server at {url}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    ensure!(
+        out.status.success(),
+        "llama-server request failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let emb: Vec<f32> = val["data"][0]["embedding"]
+        .as_array()
+        .context("missing data[0].embedding from llama-server")?
+        .iter()
+        .map(|v| v.as_f64().map(|x| x as f32).context("non-numeric float"))
+        .collect::<Result<Vec<f32>>>()?;
+    let pt = val["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
+    Ok((emb, pt))
+}
+
+fn extract_video_parts_for_llama_server(
+    decoded: &DecodedVideo,
+    path: &Path,
+    opts: &VideoOptions,
+) -> Result<Vec<serde_json::Value>> {
+    let dir = std::env::temp_dir().join("lily_embed_cmp_vid");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
+        .arg(path)
+        .output()?;
+    ensure!(probe.status.success(), "ffprobe failed on {}", path.display());
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    let vstream = info["streams"]
+        .as_array()
+        .and_then(|s| s.iter().find(|x| x["codec_type"] == "video"))
+        .context("video has no video stream")?;
+    let src_fps = vstream["avg_frame_rate"]
+        .as_str()
+        .or_else(|| vstream["r_frame_rate"].as_str())
+        .and_then(|s| {
+            let (n, d) = s.split_once('/')?;
+            let nf: f64 = n.parse().ok()?;
+            let df: f64 = d.parse().ok()?;
+            (nf > 0.0 && df > 0.0).then_some(nf / df)
+        })
+        .unwrap_or(1.0);
+
+    let indices: Vec<usize> = decoded
+        .frame_timestamps_s
+        .iter()
+        .map(|&t| (f64::from(t) * src_fps).round() as usize)
+        .collect();
+    let sel = format!(
+        "select='{}'",
+        indices.iter().map(|i| format!("eq(n,{i})")).collect::<Vec<_>>().join("+")
+    );
+    let pat = dir.join("f_%03d.png");
+    let st = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &sel, "-vsync", "0"])
+        .arg(&pat)
+        .status()?;
+    ensure!(st.success(), "ffmpeg PNG extraction failed");
+
+    let mut content = Vec::new();
+    for (fi, &ts) in decoded.frame_timestamps_s.iter().enumerate() {
+        if opts.add_timestamps {
+            if fi > 0 {
+                content.push(serde_json::json!({"type": "text", "text": " "}));
+            }
+            let ts_txt =
+                lily::embeddinggemma2::media::format_video_timestamp(f64::from(ts));
+            content.push(
+                serde_json::json!({"type": "text", "text": format!("{ts_txt} ")}),
+            );
+        }
+        let png = std::fs::read(dir.join(format!("f_{:03}.png", fi + 1)))?;
+        let uri = format!("data:image/png;base64,{}", encode_base64(&png));
+        content
+            .push(serde_json::json!({"type": "image_url", "image_url": {"url": uri}}));
+    }
+    if opts.include_audio && !decoded.audio.is_empty() {
+        let wav_path = dir.join("audio.wav");
+        let st = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav"])
+            .arg(&wav_path)
+            .status()?;
+        ensure!(st.success(), "ffmpeg WAV extraction failed");
+        if opts.add_timestamps {
+            content.push(serde_json::json!({"type": "text", "text": " "}));
+        }
+        let wav = std::fs::read(&wav_path)?;
+        content.push(serde_json::json!({
+            "type": "input_audio",
+            "input_audio": {"data": encode_base64(&wav), "format": "wav"}
+        }));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(content)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compare_mm_server(
+    model_path: &Path,
+    mmproj: Option<PathBuf>,
+    llama_server: &str,
+    image: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    video: Option<PathBuf>,
+    image_max_soft_tokens: usize,
+    video_timestamps: bool,
+    video_include_audio: bool,
+) -> Result<()> {
+    lily::instance::acquire()?;
+    let mm_path = resolve_mmproj(model_path, mmproj, false)?.context(
+        "multimodal compare requires an mmproj GGUF (--mmproj or sibling mmproj*.gguf)",
+    )?;
+    let limits = ImageLimits::default();
+    let g_mm = Gguf::open(&mm_path)?;
+    let text_hidden = Config::from_gguf(&Gguf::open(model_path)?)?.hidden;
+    let mm_cfg =
+        lily::embeddinggemma2::mmproj::MmProjConfig::from_gguf(&g_mm, text_hidden)?;
+    drop(g_mm);
+
+    let mut payload_cases: Vec<(&str, f32, serde_json::Value, MultimodalInput)> =
+        Vec::new();
+    let sample_text = "A golden retriever running on a sunny beach";
+    payload_cases.push((
+        "text",
+        0.9999,
+        serde_json::json!({"input": sample_text}),
+        MultimodalInput { parts: vec![MultimodalPart::Text(sample_text.into())] },
+    ));
+
+    let mut mixed_parts = Vec::new();
+    let mut mixed_json = Vec::new();
+
+    if let Some(ref p) = image {
+        let vcfg = mm_cfg.vision.as_ref().context("mmproj has no vision encoder")?;
+        let bytes = std::fs::read(p)?;
+        let mime = detect_image_mime(&bytes);
+        let uri = format!("data:{mime};base64,{}", encode_base64(&bytes));
+        let min_cos = if mime == "image/jpeg" { 0.9995 } else { 0.9999 };
+        let vis = preprocess_image_bytes(
+            &bytes,
+            &limits,
+            vcfg,
+            image_max_soft_tokens,
+            Some(70),
+        )?;
+        let part = serde_json::json!({"type": "image_url", "image_url": {"url": uri}});
+        payload_cases.push((
+            "image",
+            min_cos,
+            serde_json::json!({"input": {"content": [part.clone()]}}),
+            MultimodalInput { parts: vec![MultimodalPart::Image(vis.clone())] },
+        ));
+        mixed_json.push(part);
+        mixed_parts.push(MultimodalPart::Image(vis));
+    }
+
+    if let Some(ref p) = audio {
+        let acfg = mm_cfg.audio.as_ref().context("mmproj has no audio encoder")?;
+        let bytes = std::fs::read(p)?;
+        let fmt = detect_audio_format(p, &bytes);
+        let mel = compute_gemma4a_log_mel(&decode_audio_pcm16k(&bytes)?, acfg)?;
+        let part = serde_json::json!({
+            "type": "input_audio",
+            "input_audio": {"data": encode_base64(&bytes), "format": fmt}
+        });
+        payload_cases.push((
+            "audio",
+            0.9999,
+            serde_json::json!({"input": {"content": [part.clone()]}}),
+            MultimodalInput { parts: vec![MultimodalPart::Audio(mel.clone())] },
+        ));
+        if !mixed_json.is_empty() {
+            mixed_json.push(serde_json::json!({"type": "text", "text": " "}));
+            mixed_parts.push(MultimodalPart::Text(" ".into()));
+        }
+        mixed_json.push(part);
+        mixed_parts.push(MultimodalPart::Audio(mel));
+    }
+
+    if let Some(ref p) = video {
+        let vcfg = mm_cfg.vision.as_ref().context("mmproj has no vision encoder")?;
+        let acfg = mm_cfg.audio.as_ref();
+        let bytes = std::fs::read(p)?;
+        let opts = VideoOptions {
+            max_soft_tokens_per_frame: image_max_soft_tokens.min(1120),
+            add_timestamps: video_timestamps,
+            include_audio: video_include_audio,
+            ..VideoOptions::default()
+        };
+        let decoded = decode_video(&bytes, &opts, &limits, vcfg, acfg, Some(70))?;
+        let parts_json = extract_video_parts_for_llama_server(&decoded, p, &opts)?;
+        payload_cases.push((
+            "video",
+            0.9999,
+            serde_json::json!({"input": {"content": parts_json}}),
+            MultimodalInput {
+                parts: vec![MultimodalPart::Video {
+                    decoded,
+                    add_timestamps: video_timestamps,
+                }],
+            },
+        ));
+    }
+
+    if mixed_parts.len() >= 2 {
+        payload_cases.push((
+            "mixed",
+            0.9999,
+            serde_json::json!({"input": {"content": mixed_json}}),
+            MultimodalInput { parts: mixed_parts },
+        ));
+    }
+
+    // Query llama-server references before creating Lily's MetalContext.
+    let mut refs = Vec::with_capacity(payload_cases.len());
+    for (_, _, payload, _) in &payload_cases {
+        refs.push(query_llama_server_embedding(llama_server, payload)?);
+    }
+
+    let ctx = MetalContext::new()?;
+    let model =
+        EmbeddingGemma2Model::load_with_mmproj(&ctx, model_path, Some(&mm_path))?;
+    let mut mm_sc = MultimodalScratch::new(
+        &ctx,
+        &model.cfg,
+        model.mmproj.as_ref(),
+        MAX_PACK_TOKENS,
+        8,
+    )?;
+
+    for ((label, min_cos, _, inp), (ref_emb, ref_pt)) in
+        payload_cases.iter().zip(refs.iter())
+    {
+        let (embs, pt) = model.embed_multimodal(
+            &ctx,
+            &mut mm_sc,
+            std::slice::from_ref(inp),
+            None,
+            true,
+        )?;
+        let cos = cosine(&embs[0], ref_emb);
+        let md = max_abs_diff(&embs[0], ref_emb);
+        println!(
+            "{label}: lily_pt={pt} ref_pt={ref_pt} cosine={cos:.6} max_abs={md:.6}"
+        );
+        ensure!(pt == *ref_pt, "{label}: token count {pt} != {ref_pt}");
+        ensure!(cos >= *min_cos, "{label}: cosine {cos:.6} < {min_cos:.6}");
     }
     Ok(())
 }
@@ -452,17 +1023,405 @@ fn run_bench(
     Ok(())
 }
 
+fn factor_grid(target_soft: usize, max_side_soft: usize) -> (usize, usize) {
+    let mut best = (target_soft.min(max_side_soft).max(1), 1usize);
+    let limit = (target_soft as f64).sqrt().floor() as usize;
+    for d in (1..=limit).rev() {
+        if target_soft.is_multiple_of(d) {
+            let q = target_soft / d;
+            if q <= max_side_soft && d <= max_side_soft {
+                return (q, d);
+            }
+            best = (q.min(max_side_soft), d.min(max_side_soft));
+        }
+    }
+    best
+}
+
+fn synthetic_vision_input(vcfg: &VisionConfig, soft_tokens: usize) -> VisionInput {
+    let merge = vcfg.merge_size.max(1);
+    let max_side_soft = (vcfg.pos_size / merge).max(1);
+    let (sw, sh) = factor_grid(soft_tokens.max(1), max_side_soft);
+    let grid_w = sw * merge;
+    let grid_h = sh * merge;
+    let n_patches = grid_w * grid_h;
+    let patch_dim = 3 * vcfg.patch_size * vcfg.patch_size;
+    let patches: Vec<f32> =
+        (0..n_patches * patch_dim).map(|i| ((i % 251) as f32) * 0.007 - 0.9).collect();
+    let mut pos_x = Vec::with_capacity(n_patches);
+    let mut pos_y = Vec::with_capacity(n_patches);
+    for py in 0..grid_h {
+        for px in 0..grid_w {
+            pos_x.push(px as u32);
+            pos_y.push(py as u32);
+        }
+    }
+    VisionInput {
+        patches,
+        pos_x,
+        pos_y,
+        grid_w,
+        grid_h,
+        n_patches,
+        soft_tokens: sw * sh,
+    }
+}
+
+fn synthetic_audio_chunks(acfg: &AudioConfig, secs: f32) -> Result<Vec<AudioMelChunk>> {
+    let n_samples = ((secs.max(0.1) * acfg.sample_rate as f32).round() as usize)
+        .max(acfg.window_len);
+    let pcm: Vec<f32> =
+        (0..n_samples).map(|i| (i as f32 * 0.025).sin() * 0.5).collect();
+    compute_gemma4a_log_mel(&pcm, acfg)
+}
+
+fn synthetic_video(
+    vcfg: &VisionConfig,
+    frames: usize,
+    soft_per_frame: usize,
+) -> DecodedVideo {
+    let frame = synthetic_vision_input(vcfg, soft_per_frame);
+    let timestamps: Vec<f32> = (0..frames).map(|i| i as f32).collect();
+    DecodedVideo {
+        frames: vec![frame; frames],
+        frame_timestamps_s: timestamps,
+        duration_s: frames as f32,
+        audio: Vec::new(),
+    }
+}
+
+fn bench_mm_shape(
+    ctx: &MetalContext,
+    model: &EmbeddingGemma2Model,
+    mm_sc: &mut MultimodalScratch,
+    label: &str,
+    inputs: &[MultimodalInput],
+    warmup: usize,
+    iters: usize,
+) -> Result<()> {
+    let mut prompt_tokens = 0usize;
+    for _ in 0..warmup {
+        let (_, pt) = model.embed_multimodal(ctx, mm_sc, inputs, None, true)?;
+        prompt_tokens = pt;
+    }
+    if warmup == 0 {
+        let (_, pt) = model.embed_multimodal(ctx, mm_sc, inputs, None, true)?;
+        prompt_tokens = pt;
+    }
+    let _ = lily::metal::profile::take();
+
+    let mut dts = Vec::with_capacity(iters.max(1));
+    for _ in 0..iters.max(1) {
+        let t0 = Instant::now();
+        let _ = model.embed_multimodal(ctx, mm_sc, inputs, None, true)?;
+        dts.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    dts.sort_by(f64::total_cmp);
+    let med = dts[dts.len() / 2];
+    let min = dts[0];
+    let max = *dts.last().unwrap_or(&med);
+    let seq_s = (inputs.len() as f64) / (med * 1e-3);
+    let tok_s = (prompt_tokens as f64) / (med * 1e-3);
+    println!(
+        "{label:<28} batch={:2} tok={prompt_tokens:5}: median={med:7.3} ms (min={min:7.3}, max={max:7.3})  {seq_s:7.1} seq/s  {tok_s:8.1} tok/s",
+        inputs.len()
+    );
+    profile_report(iters.max(1));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_mm(
+    model_path: &Path,
+    mmproj: Option<PathBuf>,
+    no_mmproj: bool,
+    modality: BenchModality,
+    batch: usize,
+    image_soft_tokens: usize,
+    audio_secs: f32,
+    video_frames: usize,
+    video_soft_tokens: usize,
+    warmup: usize,
+    iters: usize,
+) -> Result<()> {
+    lily::instance::acquire()?;
+    let mm_path = resolve_mmproj(model_path, mmproj, no_mmproj)?.context(
+        "multimodal bench requires an mmproj GGUF (--mmproj or sibling mmproj*.gguf)",
+    )?;
+    let ctx = MetalContext::new()?;
+    let model =
+        EmbeddingGemma2Model::load_with_mmproj(&ctx, model_path, Some(&mm_path))?;
+    let mm = model.mmproj.as_ref().context("mmproj did not load")?;
+    let vcfg = &mm.vision.as_ref().context("mmproj missing vision encoder")?.cfg;
+    let acfg = &mm.audio.as_ref().context("mmproj missing audio encoder")?.cfg;
+    let mut mm_sc = MultimodalScratch::new(
+        &ctx,
+        &model.cfg,
+        model.mmproj.as_ref(),
+        MAX_PACK_TOKENS,
+        batch.max(64),
+    )?;
+
+    match modality {
+        BenchModality::Text => unreachable!(),
+        BenchModality::Image => {
+            let vis = synthetic_vision_input(vcfg, image_soft_tokens);
+            let inputs =
+                vec![
+                    MultimodalInput { parts: vec![MultimodalPart::Image(vis)] };
+                    batch
+                ];
+            let label = format!("image {batch}x{image_soft_tokens}");
+            bench_mm_shape(&ctx, &model, &mut mm_sc, &label, &inputs, warmup, iters)?;
+        }
+        BenchModality::Audio => {
+            let aud = synthetic_audio_chunks(acfg, audio_secs)?;
+            let inputs =
+                vec![
+                    MultimodalInput { parts: vec![MultimodalPart::Audio(aud)] };
+                    batch
+                ];
+            let label = format!("audio {batch}x{audio_secs:.1}s");
+            bench_mm_shape(&ctx, &model, &mut mm_sc, &label, &inputs, warmup, iters)?;
+        }
+        BenchModality::Video => {
+            let dec = synthetic_video(vcfg, video_frames, video_soft_tokens);
+            let inputs = vec![
+                MultimodalInput {
+                    parts: vec![MultimodalPart::Video {
+                        decoded: dec,
+                        add_timestamps: true,
+                    }],
+                };
+                batch
+            ];
+            let label = format!("video {batch}x({video_frames}x{video_soft_tokens})");
+            bench_mm_shape(&ctx, &model, &mut mm_sc, &label, &inputs, warmup, iters)?;
+        }
+        BenchModality::Mixed => {
+            let vis = synthetic_vision_input(vcfg, image_soft_tokens);
+            let aud = synthetic_audio_chunks(acfg, audio_secs)?;
+            let inputs = vec![
+                MultimodalInput {
+                    parts: vec![
+                        MultimodalPart::Text("Photo and sound clip: ".into()),
+                        MultimodalPart::Image(vis),
+                        MultimodalPart::Text(" ".into()),
+                        MultimodalPart::Audio(aud),
+                    ],
+                };
+                batch
+            ];
+            let label = format!("mixed {batch}x(txt+img+aud)");
+            bench_mm_shape(&ctx, &model, &mut mm_sc, &label, &inputs, warmup, iters)?;
+        }
+        BenchModality::All => {
+            let vis_280 = synthetic_vision_input(vcfg, 280);
+            let aud_5s = synthetic_audio_chunks(acfg, 5.0)?;
+            let aud_30s = synthetic_audio_chunks(acfg, 30.0)?;
+            let vid_8 = synthetic_video(vcfg, 8, 140);
+            let vid_32 = synthetic_video(vcfg, 32, 140);
+
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "image 1x280",
+                &[MultimodalInput {
+                    parts: vec![MultimodalPart::Image(vis_280.clone())],
+                }],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "image 8x280",
+                &vec![
+                    MultimodalInput {
+                        parts: vec![MultimodalPart::Image(vis_280.clone())]
+                    };
+                    8
+                ],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "audio 5s",
+                &[MultimodalInput {
+                    parts: vec![MultimodalPart::Audio(aud_5s.clone())],
+                }],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "audio 30s",
+                &[MultimodalInput { parts: vec![MultimodalPart::Audio(aud_30s)] }],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "video 8x140",
+                &[MultimodalInput {
+                    parts: vec![MultimodalPart::Video {
+                        decoded: vid_8,
+                        add_timestamps: true,
+                    }],
+                }],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "video 32x140",
+                &[MultimodalInput {
+                    parts: vec![MultimodalPart::Video {
+                        decoded: vid_32,
+                        add_timestamps: true,
+                    }],
+                }],
+                warmup,
+                iters,
+            )?;
+            bench_mm_shape(
+                &ctx,
+                &model,
+                &mut mm_sc,
+                "mixed 1x(text+280img+5saud)",
+                &[MultimodalInput {
+                    parts: vec![
+                        MultimodalPart::Text("Photo and sound clip: ".into()),
+                        MultimodalPart::Image(vis_280),
+                        MultimodalPart::Text(" ".into()),
+                        MultimodalPart::Audio(aud_5s),
+                    ],
+                }],
+                warmup,
+                iters,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Embed { model, text, file, doc, dimensions, no_normalize, json } => {
-            run_embed(&model, text, file, doc, dimensions, no_normalize, json)
+        Cmd::Embed {
+            model,
+            mmproj,
+            no_mmproj,
+            text,
+            file,
+            doc,
+            image,
+            audio,
+            video,
+            separate,
+            image_max_soft_tokens,
+            video_fps,
+            video_max_frames,
+            video_max_soft_tokens,
+            video_timestamps,
+            video_include_audio,
+            dimensions,
+            no_normalize,
+            json,
+        } => run_embed(EmbedArgs {
+            model,
+            mmproj,
+            no_mmproj,
+            texts: text,
+            file,
+            doc,
+            images: image,
+            audios: audio,
+            videos: video,
+            separate,
+            image_max_soft_tokens,
+            video_fps,
+            video_max_frames,
+            video_max_soft_tokens,
+            video_timestamps,
+            video_include_audio,
+            dimensions,
+            no_normalize,
+            json,
+        }),
+        Cmd::Compare {
+            model,
+            mmproj,
+            llama_server,
+            image,
+            audio,
+            video,
+            image_max_soft_tokens,
+            video_timestamps,
+            video_include_audio,
+            llama_embedding,
+            llama_tokenize,
+            long_file,
+        } => {
+            if let Some(url) = llama_server {
+                run_compare_mm_server(
+                    &model,
+                    mmproj,
+                    &url,
+                    image,
+                    audio,
+                    video,
+                    image_max_soft_tokens,
+                    video_timestamps,
+                    video_include_audio,
+                )
+            } else {
+                run_compare(&model, &llama_embedding, &llama_tokenize, &long_file)
+            }
         }
-        Cmd::Compare { model, llama_embedding, llama_tokenize, long_file } => {
-            run_compare(&model, &llama_embedding, &llama_tokenize, &long_file)
-        }
-        Cmd::Bench { model, batch, tokens, warmup, iters, matrix } => {
-            run_bench(&model, batch, tokens, warmup, iters, matrix)
+        Cmd::Bench {
+            model,
+            mmproj,
+            no_mmproj,
+            modality,
+            batch,
+            tokens,
+            image_soft_tokens,
+            audio_secs,
+            video_frames,
+            video_soft_tokens,
+            warmup,
+            iters,
+            matrix,
+        } => {
+            if modality == BenchModality::Text {
+                run_bench(&model, batch, tokens, warmup, iters, matrix)
+            } else {
+                run_bench_mm(
+                    &model,
+                    mmproj,
+                    no_mmproj,
+                    modality,
+                    batch,
+                    image_soft_tokens,
+                    audio_secs,
+                    video_frames,
+                    video_soft_tokens,
+                    warmup,
+                    iters,
+                )
+            }
         }
     }
 }

@@ -25,9 +25,20 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::data_uri::parse_image_data_uri;
+use super::data_uri::{
+    decode_audio_input, parse_audio_data_uri, parse_embedding_image_data_uri,
+    parse_image_data_uri, parse_video_data_uri,
+};
 use super::timings::Speculation;
 use super::tools::{ToolSchema, template_tool_calls};
+use crate::embeddinggemma2::media::{
+    DEFAULT_IMAGE_MAX_SOFT_TOKENS, VideoOptions, compute_gemma4a_log_mel,
+    decode_audio_pcm16k, decode_video, preprocess_image_bytes,
+};
+use crate::embeddinggemma2::mmproj::{AudioConfig, VisionConfig};
+use crate::embeddinggemma2::multimodal::{
+    MultimodalInput, MultimodalPart, count_multimodal_tokens,
+};
 use crate::kernels::sample::SamplingParams;
 use crate::qwen4exp::ImageSpan;
 use crate::qwen4exp::image::{ImageLimits, preprocess};
@@ -1248,8 +1259,49 @@ pub(super) fn usage(
     usage
 }
 
-/// Input accepted by OpenAI `POST /v1/embeddings`: string, array of strings,
-/// token-id array, or batch of token-id arrays.
+/// OpenAI `input_audio` payload (raw base64 or `data:audio/...;base64,...` URI).
+#[derive(Deserialize, Debug, Clone)]
+pub struct InputAudio {
+    pub data: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Ordered content part accepted inside a multimodal `POST /v1/embeddings` item.
+#[derive(Deserialize, Debug, Clone)]
+pub struct EmbeddingContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<ImageUrl>,
+    #[serde(default)]
+    pub input_audio: Option<InputAudio>,
+    #[serde(default)]
+    pub audio_url: Option<ImageUrl>,
+    #[serde(default)]
+    pub video_url: Option<ImageUrl>,
+}
+
+/// Multimodal `{"content": [...]}` object matching OpenAI / `llama-server` embeddings.
+#[derive(Deserialize, Debug, Clone)]
+pub struct EmbeddingContentObj {
+    pub content: Vec<EmbeddingContentPart>,
+}
+
+/// One element of a mixed multimodal/text batch in `POST /v1/embeddings`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum EmbeddingBatchItem {
+    Text(String),
+    ContentObj(EmbeddingContentObj),
+    Parts(Vec<EmbeddingContentPart>),
+}
+
+/// Input accepted by OpenAI & multimodal `POST /v1/embeddings`: string, array of
+/// strings, token-id array, batch of token-id arrays, `{content: [...]}`, array of
+/// content parts, or mixed batch of text / multimodal items.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum EmbeddingInput {
@@ -1257,9 +1309,34 @@ pub enum EmbeddingInput {
     Many(Vec<String>),
     Tokens(Vec<u32>),
     TokenBatch(Vec<Vec<u32>>),
+    ContentObj(EmbeddingContentObj),
+    Parts(Vec<EmbeddingContentPart>),
+    MixedBatch(Vec<EmbeddingBatchItem>),
 }
 
-/// Wire request body for OpenAI-compatible `POST /v1/embeddings`.
+/// Server multimodal capabilities and preprocessing limits for `/v1/embeddings`.
+#[derive(Debug, Clone)]
+pub struct EmbeddingMmPolicy {
+    pub vision: std::result::Result<VisionConfig, String>,
+    pub audio: std::result::Result<AudioConfig, String>,
+    pub image_limits: ImageLimits,
+    pub default_image_max_soft_tokens: usize,
+    pub default_video: VideoOptions,
+}
+
+impl EmbeddingMmPolicy {
+    pub fn text_only(why: &str) -> Self {
+        Self {
+            vision: Err(why.to_owned()),
+            audio: Err(why.to_owned()),
+            image_limits: ImageLimits::default(),
+            default_image_max_soft_tokens: DEFAULT_IMAGE_MAX_SOFT_TOKENS,
+            default_video: VideoOptions::default(),
+        }
+    }
+}
+
+/// Wire request body for OpenAI-compatible & multimodal `POST /v1/embeddings`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct EmbeddingRequest {
     #[serde(default)]
@@ -1269,6 +1346,20 @@ pub struct EmbeddingRequest {
     pub encoding_format: Option<String>,
     #[serde(default)]
     pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub image_max_soft_tokens: Option<usize>,
+    #[serde(default)]
+    pub video_fps: Option<f32>,
+    #[serde(default)]
+    pub video_max_frames: Option<usize>,
+    #[serde(default)]
+    pub video_max_soft_tokens: Option<usize>,
+    #[serde(default)]
+    pub video_timestamps: Option<bool>,
+    #[serde(default)]
+    pub video_include_audio: Option<bool>,
+    #[serde(default)]
+    pub normalize: Option<bool>,
 }
 
 /// Output wire encoding requested on `/v1/embeddings`.
@@ -1278,21 +1369,40 @@ pub enum EmbeddingFormat {
     Base64,
 }
 
-/// Validated, tokenized `/v1/embeddings` request ready for the GPU engine.
+/// Validated payload kind carried by [`PreparedEmbedding`].
+#[derive(Debug, Clone)]
+pub enum PreparedEmbeddingKind {
+    Tokens(Vec<Vec<u32>>),
+    Multimodal(Vec<MultimodalInput>),
+}
+
+/// Validated, preprocessed `/v1/embeddings` request ready for the GPU engine.
 #[derive(Debug, Clone)]
 pub struct PreparedEmbedding {
-    pub sequences: Vec<Vec<u32>>,
+    pub kind: PreparedEmbeddingKind,
     pub prompt_tokens: usize,
     pub format: EmbeddingFormat,
     pub dimensions: Option<usize>,
+    pub normalize: bool,
 }
 
-/// Validates an [`EmbeddingRequest`] and encodes text inputs into token IDs.
-pub fn prepare_embedding(
-    request: EmbeddingRequest,
-    tokenizer: &crate::embeddinggemma2::tokenizer::EmbeddingTokenizer,
+impl PreparedEmbedding {
+    pub fn len(&self) -> usize {
+        match &self.kind {
+            PreparedEmbeddingKind::Tokens(seqs) => seqs.len(),
+            PreparedEmbeddingKind::Multimodal(inputs) => inputs.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn validate_embedding_header(
+    request: &EmbeddingRequest,
     cfg: &crate::embeddinggemma2::config::Config,
-) -> Result<PreparedEmbedding> {
+) -> Result<(EmbeddingFormat, Option<usize>, bool)> {
     let format = match request.encoding_format.as_deref() {
         None | Some("float") => EmbeddingFormat::Float,
         Some("base64") => EmbeddingFormat::Base64,
@@ -1309,22 +1419,13 @@ pub fn prepare_embedding(
             cfg.embd_out
         );
     }
-    let sequences = match request.input {
-        EmbeddingInput::Single(s) => vec![tokenizer.encode(&s)?],
-        EmbeddingInput::Many(texts) => {
-            ensure!(!texts.is_empty(), "input must not be empty");
-            let mut out = Vec::with_capacity(texts.len());
-            for text in texts {
-                out.push(tokenizer.encode(&text)?);
-            }
-            out
-        }
-        EmbeddingInput::Tokens(ids) => vec![ids],
-        EmbeddingInput::TokenBatch(batches) => {
-            ensure!(!batches.is_empty(), "input must not be empty");
-            batches
-        }
-    };
+    Ok((format, request.dimensions, request.normalize.unwrap_or(true)))
+}
+
+fn validate_token_sequences(
+    sequences: &[Vec<u32>],
+    cfg: &crate::embeddinggemma2::config::Config,
+) -> Result<usize> {
     let mut prompt_tokens = 0usize;
     for (idx, seq) in sequences.iter().enumerate() {
         ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
@@ -1343,12 +1444,203 @@ pub fn prepare_embedding(
         }
         prompt_tokens += seq.len();
     }
-    Ok(PreparedEmbedding {
-        sequences,
-        prompt_tokens,
-        format,
-        dimensions: request.dimensions,
-    })
+    Ok(prompt_tokens)
+}
+
+fn resolve_mm_options(
+    request: &EmbeddingRequest,
+    mm: &EmbeddingMmPolicy,
+) -> Result<(usize, VideoOptions)> {
+    let image_max_soft =
+        request.image_max_soft_tokens.unwrap_or(mm.default_image_max_soft_tokens);
+    ensure!(image_max_soft >= 1, "image_max_soft_tokens must be >= 1");
+
+    let fps = request.video_fps.unwrap_or(mm.default_video.fps);
+    ensure!(fps.is_finite() && fps > 0.0, "video_fps must be finite and > 0");
+
+    let max_frames = request.video_max_frames.unwrap_or(mm.default_video.max_frames);
+    ensure!(max_frames >= 1, "video_max_frames must be >= 1");
+
+    let max_soft_tokens_per_frame = request
+        .video_max_soft_tokens
+        .unwrap_or(mm.default_video.max_soft_tokens_per_frame);
+    ensure!(max_soft_tokens_per_frame >= 1, "video_max_soft_tokens must be >= 1");
+
+    let video_opts = VideoOptions {
+        fps,
+        max_frames,
+        overflow: mm.default_video.overflow,
+        max_soft_tokens_per_frame,
+        add_timestamps: request.video_timestamps.unwrap_or(mm.default_video.add_timestamps),
+        include_audio: request
+            .video_include_audio
+            .unwrap_or(mm.default_video.include_audio),
+    };
+    Ok((image_max_soft, video_opts))
+}
+
+fn prepare_mm_item(
+    parts: Vec<EmbeddingContentPart>,
+    mm: &EmbeddingMmPolicy,
+    image_max_soft: usize,
+    video_opts: &VideoOptions,
+) -> Result<MultimodalInput> {
+    ensure!(!parts.is_empty(), "content parts must not be empty");
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part.kind.as_str() {
+            "text" | "input_text" => {
+                out.push(MultimodalPart::Text(part.text.unwrap_or_default()));
+            }
+            "image_url" | "input_image" => {
+                let vcfg = mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let url = part.image_url.with_context(|| {
+                    format!("content part type {:?} has no image_url", part.kind)
+                })?;
+                let media = parse_embedding_image_data_uri(url.url())?;
+                let vis = preprocess_image_bytes(
+                    &media.bytes,
+                    &mm.image_limits,
+                    vcfg,
+                    image_max_soft,
+                    None,
+                )?;
+                out.push(MultimodalPart::Image(vis));
+            }
+            "input_audio" => {
+                let acfg = mm.audio.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let ia =
+                    part.input_audio.context("content part type \"input_audio\" has no input_audio")?;
+                let bytes = decode_audio_input(&ia.data, ia.format.as_deref())?;
+                let pcm = decode_audio_pcm16k(&bytes)?;
+                let chunks = compute_gemma4a_log_mel(&pcm, acfg)?;
+                out.push(MultimodalPart::Audio(chunks));
+            }
+            "audio_url" => {
+                let acfg = mm.audio.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let url = part
+                    .audio_url
+                    .context("content part type \"audio_url\" has no audio_url")?;
+                let media = parse_audio_data_uri(url.url())?;
+                let pcm = decode_audio_pcm16k(&media.bytes)?;
+                let chunks = compute_gemma4a_log_mel(&pcm, acfg)?;
+                out.push(MultimodalPart::Audio(chunks));
+            }
+            "video_url" => {
+                let vcfg = mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let url = part
+                    .video_url
+                    .context("content part type \"video_url\" has no video_url")?;
+                let media = parse_video_data_uri(url.url())?;
+                let acfg = mm.audio.as_ref().ok();
+                let decoded = decode_video(
+                    &media.bytes,
+                    video_opts,
+                    &mm.image_limits,
+                    vcfg,
+                    acfg,
+                    None,
+                )?;
+                out.push(MultimodalPart::Video {
+                    decoded,
+                    add_timestamps: video_opts.add_timestamps,
+                });
+            }
+            other => bail!(
+                "content part type {other:?} is not supported (text, input_text, \
+                 image_url, input_image, input_audio, audio_url, and video_url)"
+            ),
+        }
+    }
+    Ok(MultimodalInput { parts: out })
+}
+
+/// Validates an [`EmbeddingRequest`], encodes text or decodes/preprocesses
+/// multimodal inputs on the HTTP thread, and checks total token bounds.
+pub fn prepare_embedding(
+    request: EmbeddingRequest,
+    tokenizer: &crate::embeddinggemma2::tokenizer::EmbeddingTokenizer,
+    cfg: &crate::embeddinggemma2::config::Config,
+    mm: &EmbeddingMmPolicy,
+) -> Result<PreparedEmbedding> {
+    let (format, dimensions, normalize) = validate_embedding_header(&request, cfg)?;
+    let (image_max_soft, video_opts) = resolve_mm_options(&request, mm)?;
+
+    let (kind, prompt_tokens) = match request.input {
+        EmbeddingInput::Single(s) => {
+            let seqs = vec![tokenizer.encode(&s)?];
+            let pt = validate_token_sequences(&seqs, cfg)?;
+            (PreparedEmbeddingKind::Tokens(seqs), pt)
+        }
+        EmbeddingInput::Many(texts) => {
+            ensure!(!texts.is_empty(), "input must not be empty");
+            let mut seqs = Vec::with_capacity(texts.len());
+            for text in texts {
+                seqs.push(tokenizer.encode(&text)?);
+            }
+            let pt = validate_token_sequences(&seqs, cfg)?;
+            (PreparedEmbeddingKind::Tokens(seqs), pt)
+        }
+        EmbeddingInput::Tokens(ids) => {
+            let seqs = vec![ids];
+            let pt = validate_token_sequences(&seqs, cfg)?;
+            (PreparedEmbeddingKind::Tokens(seqs), pt)
+        }
+        EmbeddingInput::TokenBatch(batches) => {
+            ensure!(!batches.is_empty(), "input must not be empty");
+            let pt = validate_token_sequences(&batches, cfg)?;
+            (PreparedEmbeddingKind::Tokens(batches), pt)
+        }
+        EmbeddingInput::ContentObj(obj) => {
+            let mm_in = prepare_mm_item(obj.content, mm, image_max_soft, &video_opts)?;
+            let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
+            ensure!(
+                pt <= cfg.context_length,
+                "input sequence 0 length {pt} exceeds context_length {}",
+                cfg.context_length
+            );
+            (PreparedEmbeddingKind::Multimodal(vec![mm_in]), pt)
+        }
+        EmbeddingInput::Parts(parts) => {
+            let mm_in = prepare_mm_item(parts, mm, image_max_soft, &video_opts)?;
+            let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
+            ensure!(
+                pt <= cfg.context_length,
+                "input sequence 0 length {pt} exceeds context_length {}",
+                cfg.context_length
+            );
+            (PreparedEmbeddingKind::Multimodal(vec![mm_in]), pt)
+        }
+        EmbeddingInput::MixedBatch(items) => {
+            ensure!(!items.is_empty(), "input must not be empty");
+            let mut mm_inputs = Vec::with_capacity(items.len());
+            let mut prompt_tokens = 0usize;
+            for (idx, item) in items.into_iter().enumerate() {
+                let mm_in = match item {
+                    EmbeddingBatchItem::Text(s) => {
+                        MultimodalInput { parts: vec![MultimodalPart::Text(s)] }
+                    }
+                    EmbeddingBatchItem::ContentObj(obj) => {
+                        prepare_mm_item(obj.content, mm, image_max_soft, &video_opts)?
+                    }
+                    EmbeddingBatchItem::Parts(parts) => {
+                        prepare_mm_item(parts, mm, image_max_soft, &video_opts)?
+                    }
+                };
+                let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
+                ensure!(
+                    pt <= cfg.context_length,
+                    "input sequence {idx} length {pt} exceeds context_length {}",
+                    cfg.context_length
+                );
+                prompt_tokens += pt;
+                mm_inputs.push(mm_in);
+            }
+            (PreparedEmbeddingKind::Multimodal(mm_inputs), prompt_tokens)
+        }
+    };
+
+    Ok(PreparedEmbedding { kind, prompt_tokens, format, dimensions, normalize })
 }
 
 /// Validates pre-tokenized embedding sequences against `cfg` (for tests or
@@ -1358,55 +1650,28 @@ pub(super) fn validate_prepared_tokens(
     request: EmbeddingRequest,
     cfg: &crate::embeddinggemma2::config::Config,
 ) -> Result<PreparedEmbedding> {
-    let format = match request.encoding_format.as_deref() {
-        None | Some("float") => EmbeddingFormat::Float,
-        Some("base64") => EmbeddingFormat::Base64,
-        Some(other) => {
-            bail!(
-                "unsupported encoding_format {other:?} (expected \"float\" or \"base64\")"
-            )
-        }
-    };
-    if let Some(d) = request.dimensions {
-        ensure!(
-            (1..=cfg.embd_out).contains(&d),
-            "dimensions {d} out of range 1..={}",
-            cfg.embd_out
-        );
-    }
+    let (format, dimensions, normalize) = validate_embedding_header(&request, cfg)?;
     let sequences = match request.input {
         EmbeddingInput::Tokens(ids) => vec![ids],
         EmbeddingInput::TokenBatch(batches) => {
             ensure!(!batches.is_empty(), "input must not be empty");
             batches
         }
-        EmbeddingInput::Single(_) | EmbeddingInput::Many(_) => {
+        EmbeddingInput::Single(_)
+        | EmbeddingInput::Many(_)
+        | EmbeddingInput::ContentObj(_)
+        | EmbeddingInput::Parts(_)
+        | EmbeddingInput::MixedBatch(_) => {
             bail!("expected token IDs when no tokenizer is provided")
         }
     };
-    let mut prompt_tokens = 0usize;
-    for (idx, seq) in sequences.iter().enumerate() {
-        ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
-        ensure!(
-            seq.len() <= cfg.context_length,
-            "input sequence {idx} length {} exceeds context_length {}",
-            seq.len(),
-            cfg.context_length
-        );
-        for &id in seq {
-            ensure!(
-                (id as usize) < cfg.vocab,
-                "token id {id} out of range 0..{}",
-                cfg.vocab
-            );
-        }
-        prompt_tokens += seq.len();
-    }
+    let prompt_tokens = validate_token_sequences(&sequences, cfg)?;
     Ok(PreparedEmbedding {
-        sequences,
+        kind: PreparedEmbeddingKind::Tokens(sequences),
         prompt_tokens,
         format,
-        dimensions: request.dimensions,
+        dimensions,
+        normalize,
     })
 }
 

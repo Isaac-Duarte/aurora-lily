@@ -442,3 +442,118 @@ pub fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {
         );
     }
 }
+
+/// EmbeddingGemma 2 tanh-approximated GeLU.
+pub fn eg2_gelu_tanh(x: f32) -> f32 {
+    let inner = 0.797_884_6_f32 * (x + 0.044715_f32 * x * x * x);
+    0.5 * x * (1.0 + inner.tanh())
+}
+
+/// Plain-f32 RMSNorm over one row (`w == None` gives unweighted RMSNorm, used on V).
+pub fn eg2_rmsnorm_row(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| v * inv * w.map_or(1.0, |weights| weights[i]))
+        .collect()
+}
+
+/// In-place NeoX RoPE on a single head slice (`head.len() == 2 * half`).
+pub fn eg2_rope_neox(head: &mut [f32], pos: u32, rope_base: f32) {
+    let d = head.len();
+    let half = d / 2;
+    for i in 0..half {
+        let freq = 1.0 / rope_base.powf((2 * i) as f32 / d as f32);
+        let theta = pos as f32 * freq;
+        let (s, c) = theta.sin_cos();
+        let x0 = head[i];
+        let x1 = head[i + half];
+        head[i] = x0 * c - x1 * s;
+        head[i + half] = x0 * s + x1 * c;
+    }
+}
+
+/// Packed variable-length bidirectional sliding-window attention in f32 (scale = 1.0).
+#[allow(clippy::too_many_arguments)]
+pub fn eg2_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq_bounds: &[u32],
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+) -> Vec<f32> {
+    let m = seq_bounds.len() / 2;
+    let g = n_head / kvh;
+    let mut out = vec![0.0f32; m * n_head * head_dim];
+    for row in 0..m {
+        let seq_start = seq_bounds[2 * row] as usize;
+        let seq_end = seq_bounds[2 * row + 1] as usize;
+        let lo = if half_window > 0 {
+            seq_start.max(row.saturating_sub(half_window))
+        } else {
+            seq_start
+        };
+        let hi =
+            if half_window > 0 { seq_end.min(row + half_window + 1) } else { seq_end };
+        for h in 0..n_head {
+            let kv = h / g;
+            let q_row =
+                &q[(row * n_head + h) * head_dim..(row * n_head + h + 1) * head_dim];
+            let mut scores = Vec::with_capacity(hi - lo);
+            let mut max_s = f32::NEG_INFINITY;
+            for key in lo..hi {
+                let k_row =
+                    &k[(key * kvh + kv) * head_dim..(key * kvh + kv + 1) * head_dim];
+                let s = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum::<f32>();
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>();
+            let dst = &mut out
+                [(row * n_head + h) * head_dim..(row * n_head + h + 1) * head_dim];
+            for (idx, key) in (lo..hi).enumerate() {
+                let p = exps[idx] * inv_sum;
+                let v_row =
+                    &v[(key * kvh + kv) * head_dim..(key * kvh + kv + 1) * head_dim];
+                for d in 0..head_dim {
+                    dst[d] += p * v_row[d];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Mean pool over packed sequence spans `[seq_starts[b], seq_starts[b + 1])`.
+pub fn eg2_mean_pool(h: &[f32], seq_starts: &[u32], width: usize) -> Vec<f32> {
+    let b = seq_starts.len() - 1;
+    let mut out = vec![0.0f32; b * width];
+    for i in 0..b {
+        let s0 = seq_starts[i] as usize;
+        let s1 = seq_starts[i + 1] as usize;
+        let inv = 1.0 / (s1 - s0) as f32;
+        for r in s0..s1 {
+            for d in 0..width {
+                out[i * width + d] += h[r * width + d];
+            }
+        }
+        for d in 0..width {
+            out[i * width + d] *= inv;
+        }
+    }
+    out
+}
+
+/// In-place L2 normalization matching `llama.cpp` (`max(||v||_2, 1e-12)`).
+pub fn eg2_l2_normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-12);
+    let inv = 1.0 / norm;
+    for x in v {
+        *x *= inv;
+    }
+}

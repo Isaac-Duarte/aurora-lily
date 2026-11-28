@@ -1,0 +1,1689 @@
+#version 460
+// EmbeddingGemma 2 specialized cooperative-matrix GEMM, multi-set GEMM, fused GeGLU,
+// and fused PLE kernels over BF16 activations (BF16 and Q8_0 weights).
+//
+// All kernels read BF16 X [M, K] (K % 64 == 0 for BF16 MAT_K64, K % 32 == 0 for Q8_0)
+// and emit either F32 Y [M, N] or fused-epilogue BF16 [M, N].
+#include "common.glsl"
+#include "matmul.glsl"
+#include "glm53_quant.glsl"
+
+bfloat16_t eg2_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
+    r = (u & 0x7FFFFFFFu) > 0x7F800000u ? u : r;
+    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
+}
+
+// Fast weight conversion: finite Q8_0/Q4_K weight, ties away from zero
+// (matches glm53_gemm.comp `gm_round_w`).
+bfloat16_t eg2_bf16_w(float f) {
+    return uintBitsToBFloat16EXT(uint16_t((floatBitsToUint(f) + 0x8000u) >> 16u));
+}
+
+uint eg2_gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+uint eg2_gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
+
+float eg2_gelu_tanh(float x) {
+    float x3 = x * x * x;
+    float u = 0.7978845608028654 * (x + 0.044715 * x3);
+    float t = u > 10.0 ? 1.0 : (u < -10.0 ? -1.0 : tanh(u));
+    return 0.5 * x * (1.0 + t);
+}
+
+// Common BF16 MAT_K64 operand macros (shared with gemm.comp).
+#define EG2_A_LOAD(m, at0, at1)                                                              \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define EG2_A_BLOCK(m, v)                                                                    \
+    MatA m##0, m##1, m##2, m##3;                                                             \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define EG2_B_LOAD(w, at)                                                                    \
+    uvec4 w##0 = bw.v[at(0)], w##1 = bw.v[at(1)], w##2 = bw.v[at(2)], w##3 = bw.v[at(3)];
+#define EG2_K64_STEP(acc, ma_t, w, t)                                                        \
+    MAT_K64_B(mb, t, w##0, w##1, w##2, w##3)                                                 \
+    acc = coopMatMulAdd(ma_t, mb, acc);
+#define EG2_K64_MUL1(acc, ma, w)                                                             \
+    EG2_K64_STEP(acc, ma##0, w, 0)                                                           \
+    EG2_K64_STEP(acc, ma##1, w, 1)                                                           \
+    EG2_K64_STEP(acc, ma##2, w, 2)                                                           \
+    EG2_K64_STEP(acc, ma##3, w, 3)
+#define EG2_K64_MUL2(acc0, acc1, ma, mc, w)                                                  \
+    {                                                                                        \
+        MAT_K64_B(mb, 0, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##0, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##0, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 1, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##1, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##1, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 2, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##2, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##2, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 3, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##3, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##3, mb, acc1);                                               \
+    }
+
+// Resolve which of up to 3 sets (N0, N1, N2 in args 10, 11, 12) owns WorkGroupID.x.
+#define EG2_RESOLVE_SET(TILE_N, wg, set_idx, N) \
+    uint wg = gl_WorkGroupID.x;                 \
+    uint set_idx = 0u;                          \
+    uint N = arg_u32(10);                       \
+    [[unroll]] for (uint s = 0u; s < 2u; s++) { \
+        const uint g = (N + (TILE_N) - 1u) / (TILE_N); \
+        if (set_idx == s && wg >= g) {          \
+            wg -= g;                            \
+            set_idx = s + 1u;                   \
+            N = arg_u32(11u + s);               \
+        }                                       \
+    }
+
+// Store 16x16 accumulator to F32 Y [M, N].
+#define EG2_STORE_F32(acc, Y_addr, row0, col0, M, N)                            \
+    for (uint h = 0u; h < 2u; ++h) {                                            \
+        const uint row = (row0) + lane_row + h;                                 \
+        const uint col = (col0) + lane_col;                                     \
+        if (row < (M) && col < (N)) {                                           \
+            vec4 v = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]); \
+            if ((N & 3u) == 0u) {                                               \
+                F32x4(Y_addr).v[(row * (N) + col) >> 2u] = v;                   \
+            } else {                                                            \
+                for (uint j = 0u; j < 4u && col + j < (N); ++j)                 \
+                    F32(Y_addr).v[row * (N) + col + j] = v[j];                  \
+            }                                                                   \
+        }                                                                       \
+    }
+
+// Store vec4 to BF16 C [M, N] at (row, col).
+#define EG2_STORE_BF16_VEC4(vec_val, C_addr, row, col, N)                       \
+    if ((N & 3u) == 0u && ((C_addr) & 3ul) == 0ul) {                            \
+        MAT_STORE_HALF(C_addr, (row) * (N) + (col), vec_val);                   \
+    } else {                                                                    \
+        for (uint j = 0u; j < 4u && (col) + j < (N); ++j)                       \
+            BF16(C_addr).v[(row) * (N) + (col) + j] = eg2_bf16(vec_val[j]);     \
+    }
+
+// ---------------------------------------------------------------------------
+// 1. BF16 Multi-set GEMM (1..3 sets): 16x32 tile per subgroup (32 threads) for
+// M = 17..64, K % 64 == 0 -> high CTA parallelism, zero shared mem, zero barriers.
+// Grid: (sum_s ceil(N_s / 32), ceil(M / 16), 1), 32 threads.
+// Buffers: 0 X (BF16), 1-3 W_s (BF16), 4-6 Y_s (F32).
+// Params:  7 K, 8 M, 9 row_bytes, 10-12 N_s.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_bf16_sets_m16
+void main() {
+    EG2_RESOLVE_SET(32u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8);
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    const uint col0 = wg * 32u;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1u + set));
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + 4u * mat_a_half();
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+
+    uint br0[4], br1[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        br0[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+        br1[j] = min(b_col + 16u + j, N - 1u) * K8 + b_vec;
+    }
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0);
+    for (uint g = 0u; g < K8; g += 8u) {
+        EG2_A_LOAD(va, a00 + g, a01 + g)
+        uvec4 w00 = bw.v[br0[0] + g], w01 = bw.v[br0[1] + g], w02 = bw.v[br0[2] + g], w03 = bw.v[br0[3] + g];
+        EG2_A_BLOCK(ma, va)
+        uvec4 w10 = bw.v[br1[0] + g], w11 = bw.v[br1[1] + g], w12 = bw.v[br1[2] + g], w13 = bw.v[br1[3] + g];
+        MatB mb;
+        EG2_K64_MUL1(acc0, ma, w0)
+        EG2_K64_MUL1(acc1, ma, w1)
+    }
+
+    const uint64_t Y_addr = arg(4u + set);
+    EG2_STORE_F32(acc0, Y_addr, row0, col0, M, N)
+    EG2_STORE_F32(acc1, Y_addr, row0, col0 + 16u, M, N)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 1b. BF16 Multi-set Split-K (SK = 4 over 16x16 tile, M blocks in Y):
+// High occupancy for narrow total_n <= 1024 at M <= 32.
+// Grid: (sum_s ceil(N_s / 16), ceil(M / 16), 1), 128 threads (4 subgroups).
+// Buffers: 0 X (BF16), 1-3 W_s (BF16), 4-6 Y_s (F32).
+// Params:  7 K, 8 M, 9 row_bytes, 10-12 N_s.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_cmat_bf16_n16_sk4
+shared float bf_red[4][16][16];
+
+#define BF_SK4_B_LOAD(at) \
+    uvec4 w0 = bw.v[at(0u)], w1 = bw.v[at(1u)], w2 = bw.v[at(2u)], w3 = bw.v[at(3u)];
+#define BF_SK4_B_INSIDE(j) (b_at + g + (j) * K8)
+#define BF_SK4_B_CLAMPED(j) (min(b_col + (j), N - 1u) * K8 + b_vec + g)
+#define BF_SK4_LOOP(at)                                                                      \
+    for (uint g = 8u * sg; g < K8; g += 32u) {                                               \
+        BF_SK4_B_LOAD(at)                                                                    \
+        uvec4 v00 = aw.v[a0 + g], v01 = aw.v[a0 + g + 1u], v02 = aw.v[a0 + g + 2u], v03 = aw.v[a0 + g + 3u]; \
+        MatA ma0, ma1, ma2, ma3;                                                             \
+        if (r0 == r1) {                                                                      \
+            MAT_K64_A(ma0, ma1, ma2, ma3, v00, v01, v02, v03, v00, v01, v02, v03, odd16)     \
+        } else {                                                                             \
+            uvec4 v10 = aw.v[a1 + g], v11 = aw.v[a1 + g + 1u], v12 = aw.v[a1 + g + 2u], v13 = aw.v[a1 + g + 3u]; \
+            MAT_K64_A(ma0, ma1, ma2, ma3, v00, v01, v02, v03, v10, v11, v12, v13, odd16)     \
+        }                                                                                    \
+        MatB mb;                                                                             \
+        EG2_K64_MUL1(acc, ma, w)                                                             \
+    }
+
+void main() {
+    EG2_RESOLVE_SET(16u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8);
+    const uint col0 = wg * 16u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+    const uint local_rows = min(16u, M - row0);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + 4u * mat_a_half();
+    const uint a1 = r1 * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+    const uint b_at = b_col * K8 + b_vec;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1u + set));
+
+    MatC acc = MatC(0.0);
+    if (col0 + 16u <= N) {
+        BF_SK4_LOOP(BF_SK4_B_INSIDE)
+    } else {
+        BF_SK4_LOOP(BF_SK4_B_CLAMPED)
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint lr = lane_row + h;
+        if (lr < local_rows) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                bf_red[sg][lr][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t Y_addr = arg(4u + set);
+    if ((N & 3u) == 0u && (Y_addr & 3ul) == 0ul) {
+        const uint total_v4 = local_rows * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += 128u) {
+            const uint lr = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 sum = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    sum += vec4(bf_red[s][lr][c0], bf_red[s][lr][c0 + 1u], bf_red[s][lr][c0 + 2u], bf_red[s][lr][c0 + 3u]);
+                }
+                F32x4(Y_addr).v[((row0 + lr) * N + col0 + c0) >> 2u] = sum;
+            }
+        }
+    } else {
+        const uint total = local_rows * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += 128u) {
+            const uint lr = idx >> 4u;
+            const uint lc = idx & 15u;
+            const uint col = col0 + lc;
+            if (col < N) {
+                float sum = 0.0;
+                [[unroll]] for (uint s = 0u; s < 4u; s++) sum += bf_red[s][lr][lc];
+                F32(Y_addr).v[(row0 + lr) * N + col] = sum;
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2. BF16 Multi-set GEMM (1..3 sets): 64x64 tile (2 subgroups = 64 threads)
+// for M > 64, K % 64 == 0, following gemm.comp's software-pipelined MAT_K64.
+// Grid: (sum_s ceil(N_s / 64), ceil(M / 64), 1), 64 threads.
+// Buffers: 0 X (BF16), 1-3 W_s (BF16), 4-6 Y_s (F32).
+// Params:  7 K, 8 M, 9 row_bytes, 10-12 N_s.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_bf16_sets_m64
+#define GM64_B_LOAD(bb, at)                                                                  \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define GM64_B_STEP(bb, t)                                                                   \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                 \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                           \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define GM64_B_BLOCK(bb) GM64_B_STEP(bb, 0) GM64_B_STEP(bb, 1) GM64_B_STEP(bb, 2) GM64_B_STEP(bb, 3)
+#define GM64_GROUP(at)                                                                       \
+    {                                                                                        \
+        EG2_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        EG2_A_BLOCK(ma, va)                                                                  \
+        EG2_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        GM64_B_LOAD(0, at)                                                                   \
+        EG2_A_BLOCK(mc, vc)                                                                  \
+        MatB mb;                                                                             \
+        GM64_B_LOAD(1, at) GM64_B_BLOCK(0)                                                   \
+        GM64_B_LOAD(2, at) GM64_B_BLOCK(1)                                                   \
+        GM64_B_LOAD(3, at) GM64_B_BLOCK(2)                                                   \
+        GM64_B_BLOCK(3)                                                                      \
+    }
+#define GM64_B_INSIDE(bb, j) (b_at + g + (16u * bb + j) * K8)
+#define GM64_B_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+
+void main() {
+    EG2_RESOLVE_SET(64u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8);
+    const uint row0 = gl_WorkGroupID.y * 64u + 32u * gl_SubgroupID;
+    const uint col0 = wg * 64u;
+    if (col0 >= N) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1u + set));
+
+    const uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    const uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    const uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+    if (col0 + 64u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) GM64_GROUP(GM64_B_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) GM64_GROUP(GM64_B_CLAMPED)
+    }
+
+    const uint64_t Y_addr = arg(4u + set);
+    EG2_STORE_F32(acc00, Y_addr, row0, col0, M, N)
+    EG2_STORE_F32(acc01, Y_addr, row0, col0 + 16u, M, N)
+    EG2_STORE_F32(acc02, Y_addr, row0, col0 + 32u, M, N)
+    EG2_STORE_F32(acc03, Y_addr, row0, col0 + 48u, M, N)
+    EG2_STORE_F32(acc10, Y_addr, row0 + 16u, col0, M, N)
+    EG2_STORE_F32(acc11, Y_addr, row0 + 16u, col0 + 16u, M, N)
+    EG2_STORE_F32(acc12, Y_addr, row0 + 16u, col0 + 32u, M, N)
+    EG2_STORE_F32(acc13, Y_addr, row0 + 16u, col0 + 48u, M, N)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 3. BF16 Fused GeGLU (M <= 16): SK = 4 over 16x16 tile of gate + up -> BF16.
+// Grid: (ceil(ff / 16), 1, 1), 128 threads (4 subgroups).
+// Buffers: 0 X (BF16), 1 W_gate, 2 W_up, 3 out_bf16 [M, ff].
+// Params:  4 K, 5 N (ff), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_geglu_bf16_sk4
+shared float gg_red[4][16][32];
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    if (col0 >= N) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 gw = U32x4(arg(1));
+    U32x4 uw = U32x4(arg(2));
+
+    const uint a00 = min(lane_row, M - 1u) * K8 + 4u * mat_a_half();
+    const uint a01 = min(lane_row + 1u, M - 1u) * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+    uint wr[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) wr[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+
+    MatC acc_g = MatC(0.0), acc_u = MatC(0.0);
+    for (uint g = 8u * sg; g < K8; g += 32u) {
+        EG2_A_LOAD(va, a00 + g, a01 + g)
+        uvec4 g0 = gw.v[wr[0] + g], g1 = gw.v[wr[1] + g], g2 = gw.v[wr[2] + g], g3 = gw.v[wr[3] + g];
+        EG2_A_BLOCK(ma, va)
+        uvec4 u0 = uw.v[wr[0] + g], u1 = uw.v[wr[1] + g], u2 = uw.v[wr[2] + g], u3 = uw.v[wr[3] + g];
+        MatB mb;
+        EG2_K64_MUL1(acc_g, ma, g)
+        EG2_K64_MUL1(acc_u, ma, u)
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                gg_red[sg][row][lane_col + j] = acc_g[4u * h + j];
+                gg_red[sg][row][16u + lane_col + j] = acc_u[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t C_addr = arg(3);
+    if ((N & 3u) == 0u && (C_addr & 3ul) == 0ul) {
+        const uint total_v4 = M * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += 128u) {
+            const uint row = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 gs = vec4(0.0), us = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += vec4(gg_red[s][row][c0], gg_red[s][row][c0 + 1u], gg_red[s][row][c0 + 2u], gg_red[s][row][c0 + 3u]);
+                    us += vec4(gg_red[s][row][16u + c0], gg_red[s][row][17u + c0], gg_red[s][row][18u + c0], gg_red[s][row][19u + c0]);
+                }
+                vec4 y = vec4(eg2_gelu_tanh(gs.x), eg2_gelu_tanh(gs.y), eg2_gelu_tanh(gs.z), eg2_gelu_tanh(gs.w)) * us;
+                MAT_STORE_HALF(C_addr, row * N + col0 + c0, y);
+            }
+        }
+    } else {
+        const uint total = M * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += 128u) {
+            const uint row = idx >> 4u;
+            const uint lc = idx & 15u;
+            if (col0 + lc < N) {
+                float gs = 0.0, us = 0.0;
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += gg_red[s][row][lc];
+                    us += gg_red[s][row][16u + lc];
+                }
+                BF16(C_addr).v[row * N + col0 + lc] = eg2_bf16(eg2_gelu_tanh(gs) * us);
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4. BF16 Fused GeGLU (M > 16): 32x16 tile (1 subgroup = 32 threads), zero shared
+// mem, zero barriers -> reuses gate/up loads across two 16-row blocks.
+// Grid: (ceil(ff / 16), ceil(M / 32), 1), 32 threads.
+// Buffers: 0 X (BF16), 1 W_gate, 2 W_up, 3 out_bf16 [M, ff].
+// Params:  4 K, 5 N (ff), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_geglu_bf16_m16
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const uint row0 = gl_WorkGroupID.y * 32u;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 gw = U32x4(arg(1));
+    U32x4 uw = U32x4(arg(2));
+
+    const uint a_vec = 4u * mat_a_half();
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(row0 + 16u + lane_row, M - 1u) * K8 + a_vec;
+    const uint a11 = min(row0 + 17u + lane_row, M - 1u) * K8 + a_vec;
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+    uint wr[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) wr[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+
+    MatC gg0 = MatC(0.0), gg1 = MatC(0.0), uu0 = MatC(0.0), uu1 = MatC(0.0);
+    for (uint g = 0u; g < K8; g += 8u) {
+        EG2_A_LOAD(va, a00 + g, a01 + g)
+        EG2_A_BLOCK(ma, va)
+        EG2_A_LOAD(vc, a10 + g, a11 + g)
+        uvec4 g0 = gw.v[wr[0] + g], g1 = gw.v[wr[1] + g], g2 = gw.v[wr[2] + g], g3 = gw.v[wr[3] + g];
+        EG2_A_BLOCK(mc, vc)
+        uvec4 u0 = uw.v[wr[0] + g], u1 = uw.v[wr[1] + g], u2 = uw.v[wr[2] + g], u3 = uw.v[wr[3] + g];
+        MatB mb;
+        EG2_K64_MUL2(gg0, gg1, ma, mc, g)
+        EG2_K64_MUL2(uu0, uu1, ma, mc, u)
+    }
+
+    const uint64_t C_addr = arg(3);
+    const uint col = col0 + lane_col;
+    if (col < N) {
+        for (uint h = 0u; h < 2u; h++) {
+            const uint r0 = row0 + lane_row + h;
+            if (r0 < M) {
+                vec4 gv = vec4(gg0[4u * h], gg0[4u * h + 1u], gg0[4u * h + 2u], gg0[4u * h + 3u]);
+                vec4 uv = vec4(uu0[4u * h], uu0[4u * h + 1u], uu0[4u * h + 2u], uu0[4u * h + 3u]);
+                vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv;
+                EG2_STORE_BF16_VEC4(y, C_addr, r0, col, N)
+            }
+            const uint r1 = row0 + 16u + lane_row + h;
+            if (r1 < M) {
+                vec4 gv = vec4(gg1[4u * h], gg1[4u * h + 1u], gg1[4u * h + 2u], gg1[4u * h + 3u]);
+                vec4 uv = vec4(uu1[4u * h], uu1[4u * h + 1u], uu1[4u * h + 2u], uu1[4u * h + 3u]);
+                vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv;
+                EG2_STORE_BF16_VEC4(y, C_addr, r1, col, N)
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4b. BF16 Fused GeGLU (M > 64): 64x32 tile (2 subgroups = 64 threads,
+// 8 accumulators per subgroup = 32x32 of gate + up, gemm.comp software pipeline).
+// Grid: (ceil(ff / 32), ceil(M / 64), 1), 64 threads.
+// Buffers: 0 X (BF16), 1 W_gate, 2 W_up, 3 out_bf16 [M, ff].
+// Params:  4 K, 5 N (ff), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_geglu_bf16_m64
+#define GG64_STEP(acc0, acc1, ma, mc, w, t)                                                  \
+    MAT_K64_B(mb, t, w##0, w##1, w##2, w##3)                                                 \
+    acc0 = coopMatMulAdd(ma##t, mb, acc0);                                                   \
+    acc1 = coopMatMulAdd(mc##t, mb, acc1);
+#define GG64_BLOCK(acc0, acc1, w)                                                            \
+    GG64_STEP(acc0, acc1, ma, mc, w, 0)                                                      \
+    GG64_STEP(acc0, acc1, ma, mc, w, 1)                                                      \
+    GG64_STEP(acc0, acc1, ma, mc, w, 2)                                                      \
+    GG64_STEP(acc0, acc1, ma, mc, w, 3)
+#define GG64_W_LOAD(buf, w, at, bb)                                                          \
+    uvec4 w##0 = buf.v[at(bb, 0u)], w##1 = buf.v[at(bb, 1u)],                                \
+          w##2 = buf.v[at(bb, 2u)], w##3 = buf.v[at(bb, 3u)];
+#define GG64_GROUP(at)                                                                       \
+    {                                                                                        \
+        EG2_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        EG2_A_BLOCK(ma, va)                                                                  \
+        EG2_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        GG64_W_LOAD(gw, g0, at, 0u)                                                          \
+        EG2_A_BLOCK(mc, vc)                                                                  \
+        MatB mb;                                                                             \
+        GG64_W_LOAD(gw, g1, at, 1u) GG64_BLOCK(gg00, gg10, g0)                               \
+        GG64_W_LOAD(uw, u0, at, 0u) GG64_BLOCK(gg01, gg11, g1)                               \
+        GG64_W_LOAD(uw, u1, at, 1u) GG64_BLOCK(uu00, uu10, u0)                               \
+        GG64_BLOCK(uu01, uu11, u1)                                                           \
+    }
+#define GG64_INSIDE(bb, j) (b_at + g + (16u * (bb) + (j)) * K8)
+#define GG64_CLAMPED(bb, j) (min(b_col + (16u * (bb) + (j)), N - 1u) * K8 + b_vec + g)
+#define GG64_STORE(gg, uu, i, col)                                                           \
+    for (uint h = 0u; h < 2u; h++) {                                                         \
+        const uint row = row0 + 16u * (i) + lane_row + h;                                    \
+        if (row < M) {                                                                       \
+            vec4 gv = vec4(gg[4u * h], gg[4u * h + 1u], gg[4u * h + 2u], gg[4u * h + 3u]);   \
+            vec4 uv = vec4(uu[4u * h], uu[4u * h + 1u], uu[4u * h + 2u], uu[4u * h + 3u]);   \
+            vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv; \
+            EG2_STORE_BF16_VEC4(y, C_addr, row, col, N)                                      \
+        }                                                                                    \
+    }
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 32u;
+    const uint row0 = gl_WorkGroupID.y * 64u + 32u * gl_SubgroupID;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 gw = U32x4(arg(1));
+    U32x4 uw = U32x4(arg(2));
+
+    const uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    const uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    const uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC gg00 = MatC(0.0), gg01 = MatC(0.0), gg10 = MatC(0.0), gg11 = MatC(0.0);
+    MatC uu00 = MatC(0.0), uu01 = MatC(0.0), uu10 = MatC(0.0), uu11 = MatC(0.0);
+    if (col0 + 32u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) GG64_GROUP(GG64_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) GG64_GROUP(GG64_CLAMPED)
+    }
+
+    const uint64_t C_addr = arg(3);
+    const uint c0 = col0 + lane_col;
+    const uint c1 = col0 + 16u + lane_col;
+    if (c0 < N) {
+        GG64_STORE(gg00, uu00, 0u, c0)
+        GG64_STORE(gg10, uu10, 1u, c0)
+    }
+    if (c1 < N) {
+        GG64_STORE(gg01, uu01, 0u, c1)
+        GG64_STORE(gg11, uu11, 1u, c1)
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5. BF16 Fused PLE gate (M <= 32, multi-M Split-K): SK = 4 over 16x16 tile -> BF16.
+// Grid: (ceil(ple / 16), ceil(M / 16), 1), 128 threads.
+// Buffers: 0 X (BF16), 1 W_inp_gate, 2 inp_ple (F32 [M, ple]), 3 out_bf16.
+// Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_ple_bf16_sk4
+shared float gp_red[4][16][16];
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+    const uint local_rows = min(16u, M - row0);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1));
+
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + 4u * mat_a_half();
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+    uint wr[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) wr[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+
+    MatC acc = MatC(0.0);
+    for (uint g = 8u * sg; g < K8; g += 32u) {
+        EG2_A_LOAD(va, a00 + g, a01 + g)
+        uvec4 w0 = bw.v[wr[0] + g], w1 = bw.v[wr[1] + g], w2 = bw.v[wr[2] + g], w3 = bw.v[wr[3] + g];
+        EG2_A_BLOCK(ma, va)
+        MatB mb;
+        EG2_K64_MUL1(acc, ma, w)
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint lr = lane_row + h;
+        if (lr < local_rows) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                gp_red[sg][lr][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    if ((N & 3u) == 0u && (C_addr & 3ul) == 0ul) {
+        const uint total_v4 = local_rows * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += 128u) {
+            const uint lr = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 gs = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += vec4(gp_red[s][lr][c0], gp_red[s][lr][c0 + 1u], gp_red[s][lr][c0 + 2u], gp_red[s][lr][c0 + 3u]);
+                }
+                const uint row = row0 + lr;
+                vec4 pv = F32x4(P_addr).v[(row * N + col0 + c0) >> 2u];
+                vec4 y = vec4(eg2_gelu_tanh(gs.x), eg2_gelu_tanh(gs.y), eg2_gelu_tanh(gs.z), eg2_gelu_tanh(gs.w)) * pv;
+                MAT_STORE_HALF(C_addr, row * N + col0 + c0, y);
+            }
+        }
+    } else {
+        const uint total = local_rows * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += 128u) {
+            const uint lr = idx >> 4u;
+            const uint lc = idx & 15u;
+            if (col0 + lc < N) {
+                float gs = 0.0;
+                [[unroll]] for (uint s = 0u; s < 4u; s++) gs += gp_red[s][lr][lc];
+                const uint row = row0 + lr;
+                float pv = F32(P_addr).v[row * N + col0 + lc];
+                BF16(C_addr).v[row * N + col0 + lc] = eg2_bf16(eg2_gelu_tanh(gs) * pv);
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 6. BF16 Fused PLE gate (M > 16): 16x32 tile (1 subgroup = 32 threads), zero shared mem.
+// Grid: (ceil(ple / 32), ceil(M / 16), 1), 32 threads.
+// Buffers: 0 X (BF16), 1 W_inp_gate, 2 inp_ple (F32 [M, ple]), 3 out_bf16.
+// Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_ple_bf16_m16
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 32u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1));
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + 4u * mat_a_half();
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+
+    uint br0[4], br1[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        br0[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+        br1[j] = min(b_col + 16u + j, N - 1u) * K8 + b_vec;
+    }
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0);
+    for (uint g = 0u; g < K8; g += 8u) {
+        EG2_A_LOAD(va, a00 + g, a01 + g)
+        uvec4 w00 = bw.v[br0[0] + g], w01 = bw.v[br0[1] + g], w02 = bw.v[br0[2] + g], w03 = bw.v[br0[3] + g];
+        EG2_A_BLOCK(ma, va)
+        uvec4 w10 = bw.v[br1[0] + g], w11 = bw.v[br1[1] + g], w12 = bw.v[br1[2] + g], w13 = bw.v[br1[3] + g];
+        MatB mb;
+        EG2_K64_MUL1(acc0, ma, w0)
+        EG2_K64_MUL1(acc1, ma, w1)
+    }
+
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    const bool aligned = (N & 3u) == 0u;
+    for (uint h = 0u; h < 2u; h++) {
+        const uint row = row0 + lane_row + h;
+        if (row >= M) continue;
+        const uint c0 = col0 + lane_col;
+        if (c0 < N) {
+            vec4 g0 = vec4(acc0[4u * h], acc0[4u * h + 1u], acc0[4u * h + 2u], acc0[4u * h + 3u]);
+            vec4 p0 = aligned ? F32x4(P_addr).v[(row * N + c0) >> 2u]
+                              : vec4(F32(P_addr).v[row * N + c0],
+                                     c0 + 1u < N ? F32(P_addr).v[row * N + c0 + 1u] : 0.0,
+                                     c0 + 2u < N ? F32(P_addr).v[row * N + c0 + 2u] : 0.0,
+                                     c0 + 3u < N ? F32(P_addr).v[row * N + c0 + 3u] : 0.0);
+            vec4 y0 = vec4(eg2_gelu_tanh(g0.x), eg2_gelu_tanh(g0.y), eg2_gelu_tanh(g0.z), eg2_gelu_tanh(g0.w)) * p0;
+            EG2_STORE_BF16_VEC4(y0, C_addr, row, c0, N)
+        }
+        const uint c1 = col0 + 16u + lane_col;
+        if (c1 < N) {
+            vec4 g1 = vec4(acc1[4u * h], acc1[4u * h + 1u], acc1[4u * h + 2u], acc1[4u * h + 3u]);
+            vec4 p1 = aligned ? F32x4(P_addr).v[(row * N + c1) >> 2u]
+                              : vec4(F32(P_addr).v[row * N + c1],
+                                     c1 + 1u < N ? F32(P_addr).v[row * N + c1 + 1u] : 0.0,
+                                     c1 + 2u < N ? F32(P_addr).v[row * N + c1 + 2u] : 0.0,
+                                     c1 + 3u < N ? F32(P_addr).v[row * N + c1 + 3u] : 0.0);
+            vec4 y1 = vec4(eg2_gelu_tanh(g1.x), eg2_gelu_tanh(g1.y), eg2_gelu_tanh(g1.z), eg2_gelu_tanh(g1.w)) * p1;
+            EG2_STORE_BF16_VEC4(y1, C_addr, row, c1, N)
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 6b. BF16 Fused PLE gate (M > 64): 64x64 tile (2 subgroups = 64 threads,
+// 8 accumulators per subgroup, gemm.comp software pipeline).
+// Grid: (ceil(ple / 64), ceil(M / 64), 1), 64 threads.
+// Buffers: 0 X (BF16), 1 W_inp_gate (BF16), 2 inp_ple (F32), 3 out_bf16.
+// Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_ple_bf16_m64
+#define PL64_B_LOAD(bb, at)                                                                  \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define PL64_B_STEP(bb, t)                                                                   \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                 \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                           \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define PL64_B_BLOCK(bb) PL64_B_STEP(bb, 0) PL64_B_STEP(bb, 1) PL64_B_STEP(bb, 2) PL64_B_STEP(bb, 3)
+#define PL64_GROUP(at)                                                                       \
+    {                                                                                        \
+        EG2_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        EG2_A_BLOCK(ma, va)                                                                  \
+        EG2_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        PL64_B_LOAD(0, at)                                                                   \
+        EG2_A_BLOCK(mc, vc)                                                                  \
+        MatB mb;                                                                             \
+        PL64_B_LOAD(1, at) PL64_B_BLOCK(0)                                                   \
+        PL64_B_LOAD(2, at) PL64_B_BLOCK(1)                                                   \
+        PL64_B_LOAD(3, at) PL64_B_BLOCK(2)                                                   \
+        PL64_B_BLOCK(3)                                                                      \
+    }
+#define PL64_INSIDE(bb, j) (b_at + g + (16u * bb + j) * K8)
+#define PL64_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+#define PL64_STORE(acc, i, bb)                                                               \
+    {                                                                                        \
+        const uint c = col0 + 16u * (bb) + lane_col;                                         \
+        if (c < N) {                                                                         \
+            for (uint h = 0u; h < 2u; h++) {                                                 \
+                const uint r = row0 + 16u * (i) + lane_row + h;                              \
+                if (r < M) {                                                                 \
+                    vec4 gv = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]); \
+                    vec4 pv = p_aligned ? F32x4(P_addr).v[(r * N + c) >> 2u]                 \
+                                        : vec4(F32(P_addr).v[r * N + c],                     \
+                                               c + 1u < N ? F32(P_addr).v[r * N + c + 1u] : 0.0, \
+                                               c + 2u < N ? F32(P_addr).v[r * N + c + 2u] : 0.0, \
+                                               c + 3u < N ? F32(P_addr).v[r * N + c + 3u] : 0.0); \
+                    vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * pv; \
+                    EG2_STORE_BF16_VEC4(y, C_addr, r, c, N)                                  \
+                }                                                                            \
+            }                                                                                \
+        }                                                                                    \
+    }
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+    const uint col0 = gl_WorkGroupID.x * 64u;
+    const uint row0 = gl_WorkGroupID.y * 64u + 32u * gl_SubgroupID;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(arg(0));
+    U32x4 bw = U32x4(arg(1));
+
+    const uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    const uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    const uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+    if (col0 + 64u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) PL64_GROUP(PL64_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) PL64_GROUP(PL64_CLAMPED)
+    }
+
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    const bool p_aligned = (N & 3u) == 0u && (P_addr & 3ul) == 0ul;
+    PL64_STORE(acc00, 0u, 0u) PL64_STORE(acc01, 0u, 1u) PL64_STORE(acc02, 0u, 2u) PL64_STORE(acc03, 0u, 3u)
+    PL64_STORE(acc10, 1u, 0u) PL64_STORE(acc11, 1u, 1u) PL64_STORE(acc12, 1u, 2u) PL64_STORE(acc13, 1u, 3u)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Q8_0 Direct-Load Cooperative Matrix Helpers (34 bytes = 17 u16 per 32 els)
+// ---------------------------------------------------------------------------
+#define EG2_Q8_MATB(mb0, mb1, dh, pq0, pq1)                                 \
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {                             \
+        const float d = glm53_h2f(dh[j]);                                   \
+        const uint q0 = pq0[j], q1 = pq1[j];                                \
+        mb0[j]      = eg2_bf16_w(d * float(int(q0 << 24u) >> 24));          \
+        mb0[4u + j] = eg2_bf16_w(d * float(int(q0 << 16u) >> 24));          \
+        mb1[j]      = eg2_bf16_w(d * float(int(q1 << 24u) >> 24));          \
+        mb1[4u + j] = eg2_bf16_w(d * float(int(q1 << 16u) >> 24));          \
+    }
+
+#define EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)             \
+    {                                                                       \
+        const uvec4 ax0 = xa.v[(a0) + 4u * (blk)];                          \
+        const uvec4 ax1 = xa.v[(a0) + 4u * (blk) + 2u];                     \
+        if ((r0) == (r1)) {                                                 \
+            MAT_A_OF_ROWS(ma0, ax0, ax0, odd16)                             \
+            MAT_A_OF_ROWS(ma1, ax1, ax1, odd16)                             \
+        } else {                                                            \
+            const uvec4 bx0 = xa.v[(a1) + 4u * (blk)];                      \
+            const uvec4 bx1 = xa.v[(a1) + 4u * (blk) + 2u];                 \
+            MAT_A_OF_ROWS(ma0, ax0, bx0, odd16)                             \
+            MAT_A_OF_ROWS(ma1, ax1, bx1, odd16)                             \
+        }                                                                   \
+    }
+
+// ---------------------------------------------------------------------------
+// 7. Q8_0 Multi-set Split-K (K % 32 == 0): 16x16 tile, M blocks in Y, SK = 4 or 8.
+// Grid: (sum_s ceil(N_s / 16), ceil(M / 16), 1), 128 or 256 threads.
+// Buffers: 0 X (BF16), 1-3 W_s (Q8_0), 4-6 Y_s (F32).
+// Params:  7 K, 8 M, 9 row_bytes, 10-12 N_s.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_cmat_q8_0_n16_sk4)
+#define Q8_SK 4u
+#elif defined(KERNEL_eg2_cmat_q8_0_n16_sk8)
+#define Q8_SK 8u
+#endif
+
+#ifdef Q8_SK
+shared float q8_red[Q8_SK][16][16];
+
+void main() {
+    EG2_RESOLVE_SET(16u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8), row_bytes = arg_u32(9);
+    const uint col0 = wg * 16u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+    const uint local_rows = min(16u, M - row0);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+    U32x4 xa = U32x4(arg(0));
+    U16 w16 = U16(arg(1u + set));
+
+    uint wrow[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wrow[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+    }
+
+    MatC acc = MatC(0.0);
+    for (uint blk = sg; blk < n_blocks; blk += Q8_SK) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh[j] = uint(w16.v[wrow[j] + boff]);
+            pq0[j] = uint(w16.v[wrow[j] + q0o]);
+            pq1[j] = uint(w16.v[wrow[j] + q1o]);
+        }
+        MatA ma0, ma1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dh, pq0, pq1)
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint lr = lane_row + h;
+        if (lr < local_rows) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                q8_red[sg][lr][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t Y_addr = arg(4u + set);
+    if ((N & 3u) == 0u && (Y_addr & 3ul) == 0ul) {
+        const uint total_v4 = local_rows * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += Q8_SK * 32u) {
+            const uint lr = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 sum = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < Q8_SK; s++) {
+                    sum += vec4(q8_red[s][lr][c0], q8_red[s][lr][c0 + 1u], q8_red[s][lr][c0 + 2u], q8_red[s][lr][c0 + 3u]);
+                }
+                F32x4(Y_addr).v[((row0 + lr) * N + col0 + c0) >> 2u] = sum;
+            }
+        }
+    } else {
+        const uint total = local_rows * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += Q8_SK * 32u) {
+            const uint lr = idx >> 4u;
+            const uint lc = idx & 15u;
+            const uint col = col0 + lc;
+            if (col < N) {
+                float sum = 0.0;
+                [[unroll]] for (uint s = 0u; s < Q8_SK; s++) sum += q8_red[s][lr][lc];
+                F32(Y_addr).v[(row0 + lr) * N + col] = sum;
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 8. Q8_0 Multi-set GEMM for M > 16:
+// - m16: 16x32 tile per subgroup (32 threads)
+// - m32: 32x32 tile per subgroup (32 threads, reuses Q8_0 dequant across 2 M blocks)
+// Grid: (sum_s ceil(N_s / 32), ceil(M / BM), 1), 32 threads.
+// Buffers: 0 X (BF16), 1-3 W_s (Q8_0), 4-6 Y_s (F32).
+// Params:  7 K, 8 M, 9 row_bytes, 10-12 N_s.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_gemm_q8_0_sets_m16)
+#define Q8_SETS_BM 16
+#elif defined(KERNEL_eg2_gemm_q8_0_sets_m32)
+#define Q8_SETS_BM 32
+#endif
+
+#ifdef Q8_SETS_BM
+void main() {
+    EG2_RESOLVE_SET(32u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8), row_bytes = arg_u32(9);
+    const uint col0 = wg * 32u;
+    const uint row0 = gl_WorkGroupID.y * uint(Q8_SETS_BM);
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    U32x4 xa = U32x4(arg(0));
+    U16 w16 = U16(arg(1u + set));
+    uint wr0[4], wr1[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wr0[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+        wr1[j] = min(col0 + 16u + lane_col + j, N - 1u) * row_u16;
+    }
+
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+#if Q8_SETS_BM == 32
+    const uint r2 = min(row0 + 16u + lane_row, M - 1u);
+    const uint r3 = min(row0 + 16u + lane_row + 1u, M - 1u);
+    const uint a2 = r2 * K8 + mat_a_half();
+    const uint a3 = r3 * K8 + mat_a_half();
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0);
+#endif
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0);
+
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dh0[4], p00[4], p01[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh0[j] = uint(w16.v[wr0[j] + boff]);
+            p00[j] = uint(w16.v[wr0[j] + q0o]);
+            p01[j] = uint(w16.v[wr0[j] + q1o]);
+        }
+        MatA ma0, ma1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+#if Q8_SETS_BM == 32
+        MatA mc0, mc1;
+        EG2_Q8_LOAD_A(mc0, mc1, xa, a2, a3, blk, r2, r3, odd16)
+#endif
+        uint dh1[4], p10[4], p11[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh1[j] = uint(w16.v[wr1[j] + boff]);
+            p10[j] = uint(w16.v[wr1[j] + q0o]);
+            p11[j] = uint(w16.v[wr1[j] + q1o]);
+        }
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dh0, p00, p01)
+        acc00 = coopMatMulAdd(ma0, mb0, acc00);
+        acc00 = coopMatMulAdd(ma1, mb1, acc00);
+#if Q8_SETS_BM == 32
+        acc10 = coopMatMulAdd(mc0, mb0, acc10);
+        acc10 = coopMatMulAdd(mc1, mb1, acc10);
+#endif
+        EG2_Q8_MATB(mb0, mb1, dh1, p10, p11)
+        acc01 = coopMatMulAdd(ma0, mb0, acc01);
+        acc01 = coopMatMulAdd(ma1, mb1, acc01);
+#if Q8_SETS_BM == 32
+        acc11 = coopMatMulAdd(mc0, mb0, acc11);
+        acc11 = coopMatMulAdd(mc1, mb1, acc11);
+#endif
+    }
+
+    const uint64_t Y_addr = arg(4u + set);
+    EG2_STORE_F32(acc00, Y_addr, row0, col0, M, N)
+    EG2_STORE_F32(acc01, Y_addr, row0, col0 + 16u, M, N)
+#if Q8_SETS_BM == 32
+    EG2_STORE_F32(acc10, Y_addr, row0 + 16u, col0, M, N)
+    EG2_STORE_F32(acc11, Y_addr, row0 + 16u, col0 + 16u, M, N)
+#endif
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 9. Q8_0 Fused GeGLU (M <= 16): SK = 4 over 16x16 tile -> BF16 [M, ff].
+// Grid: (ceil(ff / 16), 1, 1), 128 threads.
+// Buffers: 0 X (BF16), 1 W_gate (Q8_0), 2 W_up (Q8_0), 3 out_bf16.
+// Params:  4 K, 5 N (ff), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_geglu_q8_0_sk4
+shared float q8_gg_red[4][16][32];
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    if (col0 >= N) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+    U32x4 xa = U32x4(arg(0));
+    U16 wg16 = U16(arg(1));
+    U16 wu16 = U16(arg(2));
+
+    uint wrow[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wrow[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+    }
+
+    MatC acc_g = MatC(0.0), acc_u = MatC(0.0);
+    for (uint blk = sg; blk < n_blocks; blk += 4u) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dhg[4], pg0[4], pg1[4], dhu[4], pu0[4], pu1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dhg[j] = uint(wg16.v[wrow[j] + boff]);
+            pg0[j] = uint(wg16.v[wrow[j] + q0o]);
+            pg1[j] = uint(wg16.v[wrow[j] + q1o]);
+        }
+        MatA ma0, ma1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dhu[j] = uint(wu16.v[wrow[j] + boff]);
+            pu0[j] = uint(wu16.v[wrow[j] + q0o]);
+            pu1[j] = uint(wu16.v[wrow[j] + q1o]);
+        }
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dhg, pg0, pg1)
+        acc_g = coopMatMulAdd(ma0, mb0, acc_g);
+        acc_g = coopMatMulAdd(ma1, mb1, acc_g);
+        EG2_Q8_MATB(mb0, mb1, dhu, pu0, pu1)
+        acc_u = coopMatMulAdd(ma0, mb0, acc_u);
+        acc_u = coopMatMulAdd(ma1, mb1, acc_u);
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                q8_gg_red[sg][row][lane_col + j] = acc_g[4u * h + j];
+                q8_gg_red[sg][row][16u + lane_col + j] = acc_u[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t C_addr = arg(3);
+    if ((N & 3u) == 0u && (C_addr & 3ul) == 0ul) {
+        const uint total_v4 = M * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += 128u) {
+            const uint row = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 gs = vec4(0.0), us = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += vec4(q8_gg_red[s][row][c0], q8_gg_red[s][row][c0 + 1u], q8_gg_red[s][row][c0 + 2u], q8_gg_red[s][row][c0 + 3u]);
+                    us += vec4(q8_gg_red[s][row][16u + c0], q8_gg_red[s][row][17u + c0], q8_gg_red[s][row][18u + c0], q8_gg_red[s][row][19u + c0]);
+                }
+                vec4 y = vec4(eg2_gelu_tanh(gs.x), eg2_gelu_tanh(gs.y), eg2_gelu_tanh(gs.z), eg2_gelu_tanh(gs.w)) * us;
+                MAT_STORE_HALF(C_addr, row * N + col0 + c0, y);
+            }
+        }
+    } else {
+        const uint total = M * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += 128u) {
+            const uint row = idx >> 4u;
+            const uint lc = idx & 15u;
+            if (col0 + lc < N) {
+                float gs = 0.0, us = 0.0;
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += q8_gg_red[s][row][lc];
+                    us += q8_gg_red[s][row][16u + lc];
+                }
+                BF16(C_addr).v[row * N + col0 + lc] = eg2_bf16(eg2_gelu_tanh(gs) * us);
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 10. Q8_0 Fused GeGLU (M > 16): 32x16 tile (1 subgroup = 32 threads), zero shared
+// mem, reuses gate/up dequant across two 16-row M blocks -> BF16 [M, ff].
+// Grid: (ceil(ff / 16), ceil(M / 32), 1), 32 threads.
+// Buffers: 0 X (BF16), 1 W_gate (Q8_0), 2 W_up (Q8_0), 3 out_bf16.
+// Params:  4 K, 5 N (ff), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_geglu_q8_0_m16
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const uint row0 = gl_WorkGroupID.y * 32u;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint r2 = min(row0 + 16u + lane_row, M - 1u);
+    const uint r3 = min(row0 + 16u + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+    const uint a2 = r2 * K8 + mat_a_half();
+    const uint a3 = r3 * K8 + mat_a_half();
+
+    U32x4 xa = U32x4(arg(0));
+    U16 wg16 = U16(arg(1));
+    U16 wu16 = U16(arg(2));
+    uint wrow[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wrow[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+    }
+
+    MatC gg0 = MatC(0.0), gg1 = MatC(0.0), uu0 = MatC(0.0), uu1 = MatC(0.0);
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dhg[4], pg0[4], pg1[4], dhu[4], pu0[4], pu1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dhg[j] = uint(wg16.v[wrow[j] + boff]);
+            pg0[j] = uint(wg16.v[wrow[j] + q0o]);
+            pg1[j] = uint(wg16.v[wrow[j] + q1o]);
+        }
+        MatA ma0, ma1, mc0, mc1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+        EG2_Q8_LOAD_A(mc0, mc1, xa, a2, a3, blk, r2, r3, odd16)
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dhu[j] = uint(wu16.v[wrow[j] + boff]);
+            pu0[j] = uint(wu16.v[wrow[j] + q0o]);
+            pu1[j] = uint(wu16.v[wrow[j] + q1o]);
+        }
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dhg, pg0, pg1)
+        gg0 = coopMatMulAdd(ma0, mb0, gg0);
+        gg0 = coopMatMulAdd(ma1, mb1, gg0);
+        gg1 = coopMatMulAdd(mc0, mb0, gg1);
+        gg1 = coopMatMulAdd(mc1, mb1, gg1);
+        EG2_Q8_MATB(mb0, mb1, dhu, pu0, pu1)
+        uu0 = coopMatMulAdd(ma0, mb0, uu0);
+        uu0 = coopMatMulAdd(ma1, mb1, uu0);
+        uu1 = coopMatMulAdd(mc0, mb0, uu1);
+        uu1 = coopMatMulAdd(mc1, mb1, uu1);
+    }
+
+    const uint64_t C_addr = arg(3);
+    const uint col = col0 + lane_col;
+    if (col < N) {
+        for (uint h = 0u; h < 2u; h++) {
+            const uint y_r0 = row0 + lane_row + h;
+            if (y_r0 < M) {
+                vec4 gv = vec4(gg0[4u * h], gg0[4u * h + 1u], gg0[4u * h + 2u], gg0[4u * h + 3u]);
+                vec4 uv = vec4(uu0[4u * h], uu0[4u * h + 1u], uu0[4u * h + 2u], uu0[4u * h + 3u]);
+                vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv;
+                EG2_STORE_BF16_VEC4(y, C_addr, y_r0, col, N)
+            }
+            const uint y_r1 = row0 + 16u + lane_row + h;
+            if (y_r1 < M) {
+                vec4 gv = vec4(gg1[4u * h], gg1[4u * h + 1u], gg1[4u * h + 2u], gg1[4u * h + 3u]);
+                vec4 uv = vec4(uu1[4u * h], uu1[4u * h + 1u], uu1[4u * h + 2u], uu1[4u * h + 3u]);
+                vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv;
+                EG2_STORE_BF16_VEC4(y, C_addr, y_r1, col, N)
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 11. Q8_0 Fused PLE gate (M <= 32, multi-M Split-K): SK = 4 over 16x16 tile -> BF16 [M, ple].
+// Grid: (ceil(ple / 16), ceil(M / 16), 1), 128 threads.
+// Buffers: 0 X (BF16), 1 W_inp_gate (Q8_0), 2 inp_ple (F32), 3 out_bf16.
+// Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_ple_q8_0_sk4
+shared float q8_ple_red[4][16][16];
+
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+    const uint local_rows = min(16u, M - row0);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+    U32x4 xa = U32x4(arg(0));
+    U16 w16 = U16(arg(1));
+    uint wrow[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wrow[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+    }
+
+    MatC acc = MatC(0.0);
+    for (uint blk = sg; blk < n_blocks; blk += 4u) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh[j] = uint(w16.v[wrow[j] + boff]);
+            pq0[j] = uint(w16.v[wrow[j] + q0o]);
+            pq1[j] = uint(w16.v[wrow[j] + q1o]);
+        }
+        MatA ma0, ma1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dh, pq0, pq1)
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint lr = lane_row + h;
+        if (lr < local_rows) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                q8_ple_red[sg][lr][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    if ((N & 3u) == 0u && (C_addr & 3ul) == 0ul) {
+        const uint total_v4 = local_rows * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += 128u) {
+            const uint lr = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            if (col0 + c0 < N) {
+                vec4 gs = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                    gs += vec4(q8_ple_red[s][lr][c0], q8_ple_red[s][lr][c0 + 1u], q8_ple_red[s][lr][c0 + 2u], q8_ple_red[s][lr][c0 + 3u]);
+                }
+                const uint row = row0 + lr;
+                vec4 pv = F32x4(P_addr).v[(row * N + col0 + c0) >> 2u];
+                vec4 y = vec4(eg2_gelu_tanh(gs.x), eg2_gelu_tanh(gs.y), eg2_gelu_tanh(gs.z), eg2_gelu_tanh(gs.w)) * pv;
+                MAT_STORE_HALF(C_addr, row * N + col0 + c0, y);
+            }
+        }
+    } else {
+        const uint total = local_rows * 16u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += 128u) {
+            const uint lr = idx >> 4u;
+            const uint lc = idx & 15u;
+            if (col0 + lc < N) {
+                float gs = 0.0;
+                [[unroll]] for (uint s = 0u; s < 4u; s++) gs += q8_ple_red[s][lr][lc];
+                const uint row = row0 + lr;
+                float pv = F32(P_addr).v[row * N + col0 + lc];
+                BF16(C_addr).v[row * N + col0 + lc] = eg2_bf16(eg2_gelu_tanh(gs) * pv);
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 12. Q8_0 Fused PLE gate (M > 16): 16x32 tile (1 subgroup = 32 threads), zero shared mem.
+// Grid: (ceil(ple / 32), ceil(M / 16), 1), 32 threads.
+// Buffers: 0 X (BF16), 1 W_inp_gate (Q8_0), 2 inp_ple (F32), 3 out_bf16.
+// Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_gemm_ple_q8_0_m16
+void main() {
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 32u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q_off = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+
+    const uint r0 = min(row0 + lane_row, M - 1u);
+    const uint r1 = min(row0 + lane_row + 1u, M - 1u);
+    const uint a0 = r0 * K8 + mat_a_half();
+    const uint a1 = r1 * K8 + mat_a_half();
+    U32x4 xa = U32x4(arg(0));
+    U16 w16 = U16(arg(1));
+    uint wr0[4], wr1[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        wr0[j] = min(col0 + lane_col + j, N - 1u) * row_u16;
+        wr1[j] = min(col0 + 16u + lane_col + j, N - 1u) * row_u16;
+    }
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0);
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_off;
+        const uint q1o = q0o + 8u;
+        uint dh0[4], p00[4], p01[4], dh1[4], p10[4], p11[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh0[j] = uint(w16.v[wr0[j] + boff]);
+            p00[j] = uint(w16.v[wr0[j] + q0o]);
+            p01[j] = uint(w16.v[wr0[j] + q1o]);
+        }
+        MatA ma0, ma1;
+        EG2_Q8_LOAD_A(ma0, ma1, xa, a0, a1, blk, r0, r1, odd16)
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            dh1[j] = uint(w16.v[wr1[j] + boff]);
+            p10[j] = uint(w16.v[wr1[j] + q0o]);
+            p11[j] = uint(w16.v[wr1[j] + q1o]);
+        }
+        MatB mb0, mb1;
+        EG2_Q8_MATB(mb0, mb1, dh0, p00, p01)
+        acc0 = coopMatMulAdd(ma0, mb0, acc0);
+        acc0 = coopMatMulAdd(ma1, mb1, acc0);
+        EG2_Q8_MATB(mb0, mb1, dh1, p10, p11)
+        acc1 = coopMatMulAdd(ma0, mb0, acc1);
+        acc1 = coopMatMulAdd(ma1, mb1, acc1);
+    }
+
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    const bool aligned = (N & 3u) == 0u;
+    for (uint h = 0u; h < 2u; h++) {
+        const uint row = row0 + lane_row + h;
+        if (row >= M) continue;
+        const uint c0 = col0 + lane_col;
+        if (c0 < N) {
+            vec4 g0 = vec4(acc0[4u * h], acc0[4u * h + 1u], acc0[4u * h + 2u], acc0[4u * h + 3u]);
+            vec4 p0 = aligned ? F32x4(P_addr).v[(row * N + c0) >> 2u]
+                              : vec4(F32(P_addr).v[row * N + c0],
+                                     c0 + 1u < N ? F32(P_addr).v[row * N + c0 + 1u] : 0.0,
+                                     c0 + 2u < N ? F32(P_addr).v[row * N + c0 + 2u] : 0.0,
+                                     c0 + 3u < N ? F32(P_addr).v[row * N + c0 + 3u] : 0.0);
+            vec4 y0 = vec4(eg2_gelu_tanh(g0.x), eg2_gelu_tanh(g0.y), eg2_gelu_tanh(g0.z), eg2_gelu_tanh(g0.w)) * p0;
+            EG2_STORE_BF16_VEC4(y0, C_addr, row, c0, N)
+        }
+        const uint c1 = col0 + 16u + lane_col;
+        if (c1 < N) {
+            vec4 g1 = vec4(acc1[4u * h], acc1[4u * h + 1u], acc1[4u * h + 2u], acc1[4u * h + 3u]);
+            vec4 p1 = aligned ? F32x4(P_addr).v[(row * N + c1) >> 2u]
+                              : vec4(F32(P_addr).v[row * N + c1],
+                                     c1 + 1u < N ? F32(P_addr).v[row * N + c1 + 1u] : 0.0,
+                                     c1 + 2u < N ? F32(P_addr).v[row * N + c1 + 2u] : 0.0,
+                                     c1 + 3u < N ? F32(P_addr).v[row * N + c1 + 3u] : 0.0);
+            vec4 y1 = vec4(eg2_gelu_tanh(g1.x), eg2_gelu_tanh(g1.y), eg2_gelu_tanh(g1.z), eg2_gelu_tanh(g1.w)) * p1;
+            EG2_STORE_BF16_VEC4(y1, C_addr, row, c1, N)
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 13. Double-buffered shared-tile Q8_0 & Q4_K cooperative-matrix kernels
+// (modeled on glm53_gemm.comp 43.6 TFLOP/s GEMM_BX, K % 64 == 0).
+// - ST_MODE 0: Multi-set (1..3 sets), BN = 64, F32 Y_s
+// - ST_MODE 1: Fused GeGLU, BN = 32 (tile rows 0..31 W_gate, 32..63 W_up), BF16 out
+// - ST_MODE 2: Fused PLE gate, BN = 64, BF16 out
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_gemm_q8_0_sets_m128)
+#define ST_TYPE GLM53_Q8_0
+#define ST_SUB 32
+#define ST_MODE 0
+#elif defined(KERNEL_eg2_gemm_q4_k_sets_m64)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 16
+#define ST_MODE 0
+#elif defined(KERNEL_eg2_gemm_q4_k_sets_m128)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 32
+#define ST_MODE 0
+#elif defined(KERNEL_eg2_gemm_geglu_q8_0_m128)
+#define ST_TYPE GLM53_Q8_0
+#define ST_SUB 32
+#define ST_MODE 1
+#elif defined(KERNEL_eg2_gemm_geglu_q4_k_m64)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 16
+#define ST_MODE 1
+#elif defined(KERNEL_eg2_gemm_geglu_q4_k_m128)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 32
+#define ST_MODE 1
+#elif defined(KERNEL_eg2_gemm_ple_q8_0_m128)
+#define ST_TYPE GLM53_Q8_0
+#define ST_SUB 32
+#define ST_MODE 2
+#elif defined(KERNEL_eg2_gemm_ple_q4_k_m64)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 16
+#define ST_MODE 2
+#elif defined(KERNEL_eg2_gemm_ple_q4_k_m128)
+#define ST_TYPE GLM53_Q4_K
+#define ST_SUB 32
+#define ST_MODE 2
+#endif
+
+#ifdef ST_MODE
+#define ST_STEP 64u
+#define ST_SG 4
+#define ST_WR 4u
+shared uvec4 eg2_tile[2u * ST_STEP * 8u];
+
+void eg2_decode8(uint64_t row, uint k, out float w[8]) {
+    if (ST_TYPE == GLM53_Q8_0) {
+        const uint64_t b = row + uint64_t(k >> 5u) * 34u;
+        const float d = glm53_h2f(uint(U16(b).v[0]));
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            const uint pair = uint(U16(b + 2u).v[((k & 31u) >> 1u) + i]);
+            w[2u * i] = d * float(int(pair << 24) >> 24);
+            w[2u * i + 1u] = d * float(int(pair << 16) >> 24);
+        }
+    } else {
+        const uint64_t b = row + uint64_t(k >> 8u) * 144u;
+        const uint j = (k >> 5u) & 7u;
+        const uint dd = U32(b).v[0];
+        const float d = glm53_h2f(dd & 0xffffu);
+        const float dmin = glm53_h2f(dd >> 16u);
+        const uvec3 sw = uvec3(U32(b + 4u).v[0], U32(b + 8u).v[0], U32(b + 12u).v[0]);
+        #define ST_Q4K_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
+        uint sc, mn;
+        if (j < 4u) {
+            sc = ST_Q4K_BYTE(j) & 63u;
+            mn = ST_Q4K_BYTE(j + 4u) & 63u;
+        } else {
+            sc = (ST_Q4K_BYTE(j + 4u) & 0xfu) | ((ST_Q4K_BYTE(j - 4u) >> 6u) << 4u);
+            mn = (ST_Q4K_BYTE(j + 4u) >> 4u) | ((ST_Q4K_BYTE(j) >> 6u) << 4u);
+        }
+        #undef ST_Q4K_BYTE
+        const float scale = d * float(sc);
+        const float minv = dmin * float(mn);
+        const uvec2 q = U32x2(b + 16u + (j >> 1u) * 32u + (k & 31u)).v[0] >> ((j & 1u) * 4u);
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            w[i] = scale * float((q[i >> 2u] >> (8u * (i & 3u))) & 0xfu) - minv;
+        }
+    }
+}
+
+void main() {
+#if ST_MODE == 0
+    EG2_RESOLVE_SET(64u, wg, set, N)
+    const uint K = arg_u32(7), M = arg_u32(8), row_bytes = arg_u32(9);
+    const uint col0 = wg * 64u;
+#elif ST_MODE == 1
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 32u;
+#else
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), row_bytes = arg_u32(7);
+    const uint col0 = gl_WorkGroupID.x * 64u;
+#endif
+    const uint m0 = gl_WorkGroupID.y * uint(ST_SG * ST_SUB);
+    if (col0 >= N || m0 >= M) return;
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint q = tid & (64u / ST_WR - 1u);
+    const uint k8 = tid / (64u / ST_WR);
+
+    uint64_t wr[ST_WR];
+#if ST_MODE == 0
+    const uint64_t W_addr = arg(1u + set);
+    [[unroll]] for (uint r = 0u; r < ST_WR; r++) {
+        wr[r] = W_addr + uint64_t(min(col0 + ST_WR * q + r, N - 1u)) * row_bytes;
+    }
+#elif ST_MODE == 1
+    const uint wr_col0 = ST_WR * q;
+    const uint64_t W_base = (wr_col0 < 32u) ? arg(1) : arg(2);
+    const uint w_off = wr_col0 & 31u;
+    [[unroll]] for (uint r = 0u; r < ST_WR; r++) {
+        wr[r] = W_base + uint64_t(min(col0 + w_off + r, N - 1u)) * row_bytes;
+    }
+#else
+    const uint64_t W_addr = arg(1);
+    [[unroll]] for (uint r = 0u; r < ST_WR; r++) {
+        wr[r] = W_addr + uint64_t(min(col0 + ST_WR * q + r, N - 1u)) * row_bytes;
+    }
+#endif
+
+    const uint rows = min(uint(ST_SG * ST_SUB), M - m0);
+    const uint row0 = uint(ST_SUB) * sg;
+    const bool working = row0 < rows;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+
+    uint xi[ST_SUB / 8];
+    [[unroll]] for (uint h = 0u; h < uint(ST_SUB / 8); h++) {
+        xi[h] = (m0 + min(row0 + 16u * (h >> 1u) + lane_row + (h & 1u), rows - 1u)) * K8 + a_half;
+    }
+    U32x4 xa = U32x4(arg(0));
+    const uint lane_at = lane_row * 8u + lane_col / 4u;
+
+    MatC acc[ST_SUB / 16][4];
+    [[unroll]] for (uint i = 0u; i < uint(ST_SUB / 16); i++) {
+        [[unroll]] for (uint c = 0u; c < 4u; c++) acc[i][c] = MatC(0.0);
+    }
+
+    for (uint k0 = 0u; k0 < K; k0 += ST_STEP) {
+        const uint tile_at = ((k0 / ST_STEP) & 1u) * (ST_STEP * 8u);
+        {
+            float w[ST_WR][8];
+            [[unroll]] for (uint r = 0u; r < ST_WR; r++) eg2_decode8(wr[r], k0 + 8u * k8, w[r]);
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                eg2_tile[tile_at + 64u * k8 + q + 16u * i] = uvec4(
+                    eg2_gm_pair(eg2_gm_round_w(w[0][2u * i]), eg2_gm_round_w(w[1][2u * i])),
+                    eg2_gm_pair(eg2_gm_round_w(w[2][2u * i]), eg2_gm_round_w(w[3][2u * i])),
+                    eg2_gm_pair(eg2_gm_round_w(w[0][2u * i + 1u]), eg2_gm_round_w(w[1][2u * i + 1u])),
+                    eg2_gm_pair(eg2_gm_round_w(w[2][2u * i + 1u]), eg2_gm_round_w(w[3][2u * i + 1u]))
+                );
+            }
+        }
+        barrier();
+        if (working) {
+            [[unroll]] for (uint kk = 0u; kk < ST_STEP; kk += 16u) {
+                const uint at = (k0 + kk) / 8u;
+                uvec4 v[ST_SUB / 8];
+                [[unroll]] for (uint h = 0u; h < uint(ST_SUB / 8); h++) v[h] = xa.v[xi[h] + at];
+                const uint b_at = tile_at + lane_at + kk * 8u;
+                const uvec4 b0 = eg2_tile[b_at], b1 = eg2_tile[b_at + 4u];
+                const uvec4 b2 = eg2_tile[b_at + 8u], b3 = eg2_tile[b_at + 12u];
+                [[unroll]] for (uint i = 0u; i < uint(ST_SUB / 16); i++) {
+                    MatA ma;
+                    MatB mb;
+                    MAT_A_OF_ROWS(ma, v[2u * i], v[2u * i + 1u], odd16)
+                    MAT_OF_WORDS(mb, b0)
+                    acc[i][0] = coopMatMulAdd(ma, mb, acc[i][0]);
+                    MAT_OF_WORDS(mb, b1)
+                    acc[i][1] = coopMatMulAdd(ma, mb, acc[i][1]);
+                    MAT_OF_WORDS(mb, b2)
+                    acc[i][2] = coopMatMulAdd(ma, mb, acc[i][2]);
+                    MAT_OF_WORDS(mb, b3)
+                    acc[i][3] = coopMatMulAdd(ma, mb, acc[i][3]);
+                }
+            }
+        }
+    }
+
+    if (!working) return;
+
+#if ST_MODE == 0
+    const uint64_t Y_addr = arg(4u + set);
+    const bool y_aligned = (N & 3u) == 0u && (Y_addr & 3ul) == 0ul;
+    [[unroll]] for (uint i = 0u; i < uint(ST_SUB / 16); i++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint r = row0 + 16u * i + lane_row + h;
+            if (r < rows) {
+                const uint gm = m0 + r;
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint col = col0 + 16u * c + lane_col;
+                    if (col < N) {
+                        vec4 v = vec4(acc[i][c][4u * h], acc[i][c][4u * h + 1u], acc[i][c][4u * h + 2u], acc[i][c][4u * h + 3u]);
+                        if (y_aligned) {
+                            F32x4(Y_addr).v[(gm * N + col) >> 2u] = v;
+                        } else {
+                            for (uint j = 0u; j < 4u && col + j < N; j++) F32(Y_addr).v[gm * N + col + j] = v[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#elif ST_MODE == 1
+    const uint64_t C_addr = arg(3);
+    [[unroll]] for (uint i = 0u; i < uint(ST_SUB / 16); i++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint r = row0 + 16u * i + lane_row + h;
+            if (r < rows) {
+                const uint gm = m0 + r;
+                [[unroll]] for (uint c = 0u; c < 2u; c++) {
+                    const uint col = col0 + 16u * c + lane_col;
+                    if (col < N) {
+                        vec4 gv = vec4(acc[i][c][4u * h], acc[i][c][4u * h + 1u], acc[i][c][4u * h + 2u], acc[i][c][4u * h + 3u]);
+                        vec4 uv = vec4(acc[i][c + 2u][4u * h], acc[i][c + 2u][4u * h + 1u], acc[i][c + 2u][4u * h + 2u], acc[i][c + 2u][4u * h + 3u]);
+                        vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * uv;
+                        EG2_STORE_BF16_VEC4(y, C_addr, gm, col, N)
+                    }
+                }
+            }
+        }
+    }
+#else
+    const uint64_t P_addr = arg(2);
+    const uint64_t C_addr = arg(3);
+    const bool p_aligned = (N & 3u) == 0u && (P_addr & 3ul) == 0ul;
+    [[unroll]] for (uint i = 0u; i < uint(ST_SUB / 16); i++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint r = row0 + 16u * i + lane_row + h;
+            if (r < rows) {
+                const uint gm = m0 + r;
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint col = col0 + 16u * c + lane_col;
+                    if (col < N) {
+                        vec4 gv = vec4(acc[i][c][4u * h], acc[i][c][4u * h + 1u], acc[i][c][4u * h + 2u], acc[i][c][4u * h + 3u]);
+                        vec4 pv = p_aligned ? F32x4(P_addr).v[(gm * N + col) >> 2u]
+                                            : vec4(F32(P_addr).v[gm * N + col],
+                                                   col + 1u < N ? F32(P_addr).v[gm * N + col + 1u] : 0.0,
+                                                   col + 2u < N ? F32(P_addr).v[gm * N + col + 2u] : 0.0,
+                                                   col + 3u < N ? F32(P_addr).v[gm * N + col + 3u] : 0.0);
+                        vec4 y = vec4(eg2_gelu_tanh(gv.x), eg2_gelu_tanh(gv.y), eg2_gelu_tanh(gv.z), eg2_gelu_tanh(gv.w)) * pv;
+                        EG2_STORE_BF16_VEC4(y, C_addr, gm, col, N)
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+#endif
+

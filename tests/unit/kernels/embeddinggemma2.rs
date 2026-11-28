@@ -1,0 +1,785 @@
+use half::{bf16, f16};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use super::*;
+use crate::cpu_ref::{
+    assert_close, eg2_attention, eg2_gelu_tanh, eg2_mean_pool, eg2_rmsnorm_row,
+    eg2_rope_neox,
+};
+use crate::gguf::dequantize;
+
+fn ctx() -> MetalContext {
+    MetalContext::new().expect("Vulkan MetalContext")
+}
+
+fn f32s(rng: &mut StdRng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+    (0..n).map(|_| rng.gen_range(lo..hi)).collect()
+}
+
+fn put_f16(b: &mut [u8], at: usize, v: f32) {
+    b[at..at + 2].copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+}
+
+fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
+    let nb = values / ty.block_values();
+    let bb = ty.block_bytes();
+    let mut b: Vec<u8> = (0..nb * bb).map(|_| rng.r#gen()).collect();
+    for blk in b.chunks_exact_mut(bb) {
+        match ty {
+            GgmlType::Q8_0 => put_f16(blk, 0, rng.gen_range(0.002..0.02)),
+            GgmlType::Q4K | GgmlType::Q5K => {
+                put_f16(blk, 0, rng.gen_range(0.002..0.01));
+                put_f16(blk, 2, rng.gen_range(0.002..0.01));
+            }
+            GgmlType::Q6K => put_f16(blk, 208, rng.gen_range(0.001..0.01)),
+            GgmlType::Q4_0 => put_f16(blk, 0, rng.gen_range(0.002..0.02)),
+            GgmlType::Bf16 => {
+                blk.copy_from_slice(
+                    &bf16::from_f32(rng.gen_range(-0.2..0.2)).to_bits().to_le_bytes(),
+                );
+            }
+            GgmlType::F16 => {
+                blk.copy_from_slice(
+                    &f16::from_f32(rng.gen_range(-0.2..0.2)).to_bits().to_le_bytes(),
+                );
+            }
+            GgmlType::F32 => {
+                blk.copy_from_slice(&rng.gen_range(-0.2f32..0.2).to_le_bytes());
+            }
+            other => panic!("unexpected test type {other:?}"),
+        }
+    }
+    b
+}
+
+fn matmul_f32(w: &[f32], x: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut sum = 0.0f32;
+            for l in 0..k {
+                sum += x[r * k + l] * w[c * k + l];
+            }
+            y[r * n + c] = sum;
+        }
+    }
+    y
+}
+
+fn u32_tensor(ctx: &MetalContext, data: &[u32]) -> Tensor {
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(data), &[data.len()], DType::U32)
+        .unwrap()
+}
+
+fn f16_tensor(ctx: &MetalContext, data: &[f32], shape: &[usize]) -> Tensor {
+    let halfs: Vec<f16> = data.iter().map(|&v| f16::from_f32(v)).collect();
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(&halfs), shape, DType::F16).unwrap()
+}
+
+fn bf16_round_vec(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| bf16::from_f32(x).to_f32()).collect()
+}
+
+fn gm_round_vec(v: &[f32]) -> Vec<f32> {
+    v.iter()
+        .map(|&x| f32::from_bits((x.to_bits().wrapping_add(0x8000)) & 0xffff_0000))
+        .collect()
+}
+
+fn f16_round_vec(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| f16::from_f32(x).to_f32()).collect()
+}
+
+fn deq(raw: &[u8], ty: GgmlType, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    dequantize(ty, raw, &mut out).unwrap();
+    out
+}
+
+fn bf16_tensor(ctx: &MetalContext, data: &[f32], shape: &[usize]) -> Tensor {
+    let b: Vec<bf16> = data.iter().map(|&v| bf16::from_f32(v)).collect();
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(&b), shape, DType::BF16).unwrap()
+}
+
+#[test]
+fn embed_and_scale_matches_cpu_across_types() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(1);
+    let vocab = 128;
+    let h = 512;
+    let tokens = [0u32, 7, 63, 127];
+    let scale = (h as f32).sqrt();
+    for ty in [
+        GgmlType::Bf16,
+        GgmlType::F16,
+        GgmlType::F32,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ] {
+        let raw = random_blocks(&mut rng, ty, vocab * h);
+        let qw = glm53::QWeight::from_bytes(&ctx, &raw, ty, h, vocab).unwrap();
+        let cpu_table = deq(&raw, ty, vocab * h);
+        let expected: Vec<f32> = tokens
+            .iter()
+            .flat_map(|&tok| {
+                let row = &cpu_table[tok as usize * h..(tok as usize + 1) * h];
+                row.iter().map(|&v| v * scale)
+            })
+            .collect();
+
+        let tok_t = u32_tensor(&ctx, &tokens);
+        let out_f32 = Tensor::zeros(&ctx, &[tokens.len(), h], DType::F32).unwrap();
+        let out_bf16 = Tensor::zeros(&ctx, &[tokens.len(), h], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        embed(&ctx, &pass, &qw, &tok_t, &out_f32, &out_bf16, tokens.len(), scale)
+            .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&out_f32.to_f32().unwrap(), &expected, 1e-4, 1e-4);
+        assert_close(
+            &out_bf16.to_f32().unwrap(),
+            &bf16_round_vec(&expected),
+            2e-2,
+            2e-2,
+        );
+    }
+}
+
+#[test]
+fn ple_norm_transpose_and_mean_pool_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2);
+    let m = 7;
+    let n_layer = 6;
+    let ple_dim = 512;
+    let hidden = 512;
+    let eps = 1e-6;
+    let inv_sqrt_h = 1.0 / (hidden as f32).sqrt();
+
+    let raw = f32s(&mut rng, m * n_layer * ple_dim, -2.0, 2.0);
+    let nw = f32s(&mut rng, ple_dim, 0.5, 10.0);
+    let mut exp_ple = vec![0.0f32; n_layer * m * ple_dim];
+    for r in 0..m {
+        for il in 0..n_layer {
+            let src =
+                &raw[(r * n_layer + il) * ple_dim..(r * n_layer + il + 1) * ple_dim];
+            let scaled: Vec<f32> = src.iter().map(|&v| v * inv_sqrt_h).collect();
+            let normed = eg2_rmsnorm_row(&scaled, Some(&nw), eps);
+            exp_ple[(il * m + r) * ple_dim..(il * m + r + 1) * ple_dim]
+                .copy_from_slice(&normed);
+        }
+    }
+
+    let raw_t = Tensor::from_f32(&ctx, &raw, &[m, n_layer, ple_dim]).unwrap();
+    let nw_t = Tensor::from_f32(&ctx, &nw, &[ple_dim]).unwrap();
+    let out_t = Tensor::zeros(&ctx, &[n_layer, m, ple_dim], DType::F32).unwrap();
+
+    let seq_starts = [0u32, 1, 4, 7];
+    let b = seq_starts.len() - 1;
+    let h_in = f32s(&mut rng, m * hidden, -2.0, 2.0);
+    let exp_pool = eg2_mean_pool(&h_in, &seq_starts, hidden);
+
+    let h_t = Tensor::from_f32(&ctx, &h_in, &[m, hidden]).unwrap();
+    let starts_t = u32_tensor(&ctx, &seq_starts);
+    let pool_f32 = Tensor::zeros(&ctx, &[b, hidden], DType::F32).unwrap();
+    let pool_bf16 = Tensor::zeros(&ctx, &[b, hidden], DType::BF16).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    ple_norm_transpose(
+        &ctx, &pass, &raw_t, &nw_t, &out_t, n_layer, ple_dim, m, inv_sqrt_h, eps,
+    )
+    .unwrap();
+    mean_pool(&ctx, &pass, &h_t, &starts_t, &pool_f32, &pool_bf16, hidden, b).unwrap();
+    pass.commit_wait().unwrap();
+
+    assert_close(&out_t.to_f32().unwrap(), &exp_ple, 1e-4, 1e-4);
+    assert_close(&pool_f32.to_f32().unwrap(), &exp_pool, 1e-5, 1e-5);
+    assert_close(&pool_bf16.to_f32().unwrap(), &bf16_round_vec(&exp_pool), 2e-2, 1e-2);
+}
+
+#[test]
+fn qkv_rope_and_fused_residuals_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(3);
+    let m = 5;
+    let eps = 1e-6;
+    let positions = [0u32, 3, 17, 0, 513];
+
+    for (n_head, kvh, head_dim, rope_base) in [
+        (4usize, 2usize, 256usize, 10000.0f32),
+        (4usize, 1usize, 512usize, 1_000_000.0f32),
+    ] {
+        let q = f32s(&mut rng, m * n_head * head_dim, -2.0, 2.0);
+        let k = f32s(&mut rng, m * kvh * head_dim, -2.0, 2.0);
+        let v = f32s(&mut rng, m * kvh * head_dim, -2.0, 2.0);
+        let qn = f32s(&mut rng, head_dim, 0.5, 2.5);
+        let kn = f32s(&mut rng, head_dim, 0.5, 2.5);
+        let inv_freq: Vec<f32> = (0..head_dim / 2)
+            .map(|i| 1.0 / rope_base.powf((2 * i) as f32 / head_dim as f32))
+            .collect();
+
+        let mut exp_q = vec![0.0f32; q.len()];
+        let mut exp_k = vec![0.0f32; k.len()];
+        let mut exp_v = vec![0.0f32; v.len()];
+        for (r, &pos) in positions.iter().enumerate().take(m) {
+            for h in 0..n_head {
+                let s = (r * n_head + h) * head_dim;
+                let mut hq = eg2_rmsnorm_row(&q[s..s + head_dim], Some(&qn), eps);
+                eg2_rope_neox(&mut hq, pos, rope_base);
+                exp_q[s..s + head_dim].copy_from_slice(&hq);
+            }
+            for kh in 0..kvh {
+                let s = (r * kvh + kh) * head_dim;
+                let mut hk = eg2_rmsnorm_row(&k[s..s + head_dim], Some(&kn), eps);
+                eg2_rope_neox(&mut hk, pos, rope_base);
+                exp_k[s..s + head_dim].copy_from_slice(&hk);
+                let hv = eg2_rmsnorm_row(&v[s..s + head_dim], None, eps);
+                exp_v[s..s + head_dim].copy_from_slice(&hv);
+            }
+        }
+
+        let qt = Tensor::from_f32(&ctx, &q, &[m, n_head, head_dim]).unwrap();
+        let kt = Tensor::from_f32(&ctx, &k, &[m, kvh, head_dim]).unwrap();
+        let vt = Tensor::from_f32(&ctx, &v, &[m, kvh, head_dim]).unwrap();
+        let qnt = Tensor::from_f32(&ctx, &qn, &[head_dim]).unwrap();
+        let knt = Tensor::from_f32(&ctx, &kn, &[head_dim]).unwrap();
+        let ift = Tensor::from_f32(&ctx, &inv_freq, &[head_dim / 2]).unwrap();
+        let pt = u32_tensor(&ctx, &positions);
+        let q16 = Tensor::zeros(&ctx, &[m, n_head, head_dim], DType::F16).unwrap();
+        let k16 = Tensor::zeros(&ctx, &[m, kvh, head_dim], DType::F16).unwrap();
+        let v16 = Tensor::zeros(&ctx, &[m, kvh, head_dim], DType::F16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        qkv_rope(
+            &ctx, &pass, &qt, &kt, &vt, &qnt, &knt, &ift, &pt, &q16, &k16, &v16,
+            n_head, kvh, head_dim, m, eps,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&q16.to_f32().unwrap(), &f16_round_vec(&exp_q), 5e-3, 5e-3);
+        assert_close(&k16.to_f32().unwrap(), &f16_round_vec(&exp_k), 5e-3, 5e-3);
+        assert_close(&v16.to_f32().unwrap(), &f16_round_vec(&exp_v), 5e-3, 5e-3);
+    }
+
+    // Fused residuals: post_attn, post_ffn, layer_out (intermediate & final).
+    let h = 512;
+    let ao = f32s(&mut rng, m * h, -1.5, 1.5);
+    let fo = f32s(&mut rng, m * h, -1.5, 1.5);
+    let po = f32s(&mut rng, m * h, -1.5, 1.5);
+    let x0 = f32s(&mut rng, m * h, -1.5, 1.5);
+    let paw = f32s(&mut rng, h, 0.5, 5.0);
+    let fw = f32s(&mut rng, h, 0.5, 5.0);
+    let pfw = f32s(&mut rng, h, 0.5, 5.0);
+    let pw = f32s(&mut rng, h, 0.5, 5.0);
+    let nw = f32s(&mut rng, h, 0.5, 8.0);
+    let scale = [0.73f32];
+
+    let mut exp_x = x0.clone();
+    let mut exp_ffn_in = vec![0.0f32; m * h];
+    let mut exp_pe_in = vec![0.0f32; m * h];
+    let mut exp_next = vec![0.0f32; m * h];
+    for r in 0..m {
+        let s = r * h..(r + 1) * h;
+        let a_n = eg2_rmsnorm_row(&ao[s.clone()], Some(&paw), eps);
+        for (i, d) in (s.clone()).enumerate() {
+            exp_x[d] += a_n[i];
+        }
+        exp_ffn_in[s.clone()].copy_from_slice(&eg2_rmsnorm_row(
+            &exp_x[s.clone()],
+            Some(&fw),
+            eps,
+        ));
+
+        let f_n = eg2_rmsnorm_row(&fo[s.clone()], Some(&pfw), eps);
+        for (i, d) in (s.clone()).enumerate() {
+            exp_x[d] += f_n[i];
+            exp_pe_in[d] = exp_x[d];
+        }
+
+        let p_n = eg2_rmsnorm_row(&po[s.clone()], Some(&pw), eps);
+        for (i, d) in (s.clone()).enumerate() {
+            exp_x[d] = (exp_x[d] + p_n[i]) * scale[0];
+        }
+        exp_next[s.clone()].copy_from_slice(&eg2_rmsnorm_row(
+            &exp_x[s.clone()],
+            Some(&nw),
+            eps,
+        ));
+    }
+
+    let aot = Tensor::from_f32(&ctx, &ao, &[m, h]).unwrap();
+    let fot = Tensor::from_f32(&ctx, &fo, &[m, h]).unwrap();
+    let pot = Tensor::from_f32(&ctx, &po, &[m, h]).unwrap();
+    let xt = Tensor::from_f32(&ctx, &x0, &[m, h]).unwrap();
+    let pawt = Tensor::from_f32(&ctx, &paw, &[h]).unwrap();
+    let fwt = Tensor::from_f32(&ctx, &fw, &[h]).unwrap();
+    let pfwt = Tensor::from_f32(&ctx, &pfw, &[h]).unwrap();
+    let pwt = Tensor::from_f32(&ctx, &pw, &[h]).unwrap();
+    let nwt = Tensor::from_f32(&ctx, &nw, &[h]).unwrap();
+    let sct = Tensor::from_f32(&ctx, &scale, &[1]).unwrap();
+    let b1 = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let f1 = Tensor::zeros(&ctx, &[m, h], DType::F32).unwrap();
+    let b2 = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let b3 = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let f3 = Tensor::zeros(&ctx, &[m, h], DType::F32).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    post_attn(&ctx, &pass, &aot, &pawt, &xt, &fwt, &b1, Some(&f1), h, m, eps).unwrap();
+    pass.memory_barrier().unwrap();
+    post_ffn(&ctx, &pass, &fot, &pfwt, &xt, &b2, h, m, eps).unwrap();
+    pass.memory_barrier().unwrap();
+    layer_out(
+        &ctx,
+        &pass,
+        &pot,
+        &pwt,
+        &xt,
+        &sct,
+        &nwt,
+        &b3,
+        Some(&f3),
+        h,
+        m,
+        eps,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    assert_close(&f1.to_f32().unwrap(), &exp_ffn_in, 1e-4, 1e-4);
+    assert_close(&b2.to_f32().unwrap(), &bf16_round_vec(&exp_pe_in), 2e-2, 1e-2);
+    assert_close(&xt.to_f32().unwrap(), &exp_x, 1e-4, 1e-4);
+    assert_close(&f3.to_f32().unwrap(), &exp_next, 1e-4, 1e-4);
+    assert_close(&b3.to_f32().unwrap(), &bf16_round_vec(&exp_next), 2e-2, 1e-2);
+
+    // Final-layer mode also writes f32 next_norm output.
+    let xt2 = Tensor::from_f32(&ctx, &x0, &[m, h]).unwrap();
+    let pass = ctx.begin().unwrap();
+    post_attn(&ctx, &pass, &aot, &pawt, &xt2, &fwt, &b1, None, h, m, eps).unwrap();
+    pass.memory_barrier().unwrap();
+    post_ffn(&ctx, &pass, &fot, &pfwt, &xt2, &b2, h, m, eps).unwrap();
+    pass.memory_barrier().unwrap();
+    let final_f = Tensor::zeros(&ctx, &[m, h], DType::F32).unwrap();
+    layer_out(
+        &ctx,
+        &pass,
+        &pot,
+        &pwt,
+        &xt2,
+        &sct,
+        &nwt,
+        &b3,
+        Some(&final_f),
+        h,
+        m,
+        eps,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert_close(&final_f.to_f32().unwrap(), &exp_next, 1e-4, 1e-4);
+}
+
+#[test]
+fn bidirectional_packed_and_swa_attention_matches_cpu_and_scalar() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4);
+
+    // 1. Packed multi-sequence test across BQ = 16 boundary for both SWA (D=256) and Full (D=512).
+    // Sequences: len 1 (pos 0), len 9 (1..10), len 17 (10..27), len 11 (27..38) => total M = 38.
+    let spans: &[(u32, u32)] = &[(0, 1), (1, 10), (10, 27), (27, 38)];
+    let m = 38usize;
+    let mut bounds = Vec::with_capacity(2 * m);
+    for row in 0..m {
+        let &(s, e) = spans
+            .iter()
+            .find(|&&(s, e)| row >= s as usize && row < e as usize)
+            .unwrap();
+        bounds.push(s);
+        bounds.push(e);
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+
+    for (n_head, kvh, d, hw) in [(4usize, 2usize, 256usize, 8usize), (4, 1, 512, 0)] {
+        let q = f32s(&mut rng, m * n_head * d, -0.4, 0.4);
+        let k = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+        let v = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+        let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+        let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+        let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+        let cpu = eg2_attention(
+            &f16_round_vec(&q),
+            &f16_round_vec(&k),
+            &f16_round_vec(&v),
+            &bounds,
+            n_head,
+            kvh,
+            d,
+            hw,
+        );
+
+        let ob = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let os = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        attention(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &ob,
+            Some(&of),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            false,
+        )
+        .unwrap();
+        attention(
+            &ctx, &pass, &qt, &kt, &vt, &bounds_t, &ob, None, n_head, kvh, d, hw, m,
+            false,
+        )
+        .unwrap();
+        attention(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &ob,
+            Some(&os),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            true,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&os.to_f32().unwrap(), &cpu, 2e-3, 2e-3);
+        if ctx.matrix_units() {
+            assert_close(&of.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+            assert_close(&ob.to_f32().unwrap(), &bf16_round_vec(&cpu), 1.5e-2, 1.5e-2);
+        }
+    }
+
+    // 2. Long SWA sequence (M = 1200, half_window = 512) crossing multiple BK = 64 tiles.
+    let m_long = 1200usize;
+    let hw_long = 512usize;
+    let mut bounds_long = Vec::with_capacity(2 * m_long);
+    for _ in 0..m_long {
+        bounds_long.push(0);
+        bounds_long.push(m_long as u32);
+    }
+    let bounds_long_t = u32_tensor(&ctx, &bounds_long);
+    let q = f32s(&mut rng, m_long * 4 * 256, -0.35, 0.35);
+    let k = f32s(&mut rng, m_long * 2 * 256, -0.35, 0.35);
+    let v = f32s(&mut rng, m_long * 2 * 256, -0.35, 0.35);
+    let qt = f16_tensor(&ctx, &q, &[m_long, 4, 256]);
+    let kt = f16_tensor(&ctx, &k, &[m_long, 2, 256]);
+    let vt = f16_tensor(&ctx, &v, &[m_long, 2, 256]);
+    let cpu = eg2_attention(
+        &f16_round_vec(&q),
+        &f16_round_vec(&k),
+        &f16_round_vec(&v),
+        &bounds_long,
+        4,
+        2,
+        256,
+        hw_long,
+    );
+    let ob = Tensor::zeros(&ctx, &[m_long, 4, 256], DType::BF16).unwrap();
+    let of = Tensor::zeros(&ctx, &[m_long, 4, 256], DType::F32).unwrap();
+    let pass = ctx.begin().unwrap();
+    attention(
+        &ctx,
+        &pass,
+        &qt,
+        &kt,
+        &vt,
+        &bounds_long_t,
+        &ob,
+        Some(&of),
+        4,
+        2,
+        256,
+        hw_long,
+        m_long,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert_close(&of.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+}
+
+#[test]
+fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(5);
+    let k = 512usize;
+    let n0 = 1024usize;
+    let n1 = 512usize;
+    let n2 = 512usize;
+    let ff = 512usize;
+    let ple = 512usize;
+
+    for ty in [GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q4K] {
+        let w0_raw = random_blocks(&mut rng, ty, n0 * k);
+        let w1_raw = random_blocks(&mut rng, ty, n1 * k);
+        let w2_raw = random_blocks(&mut rng, ty, n2 * k);
+        let wg_raw = random_blocks(&mut rng, ty, ff * k);
+        let wu_raw = random_blocks(&mut rng, ty, ff * k);
+        let wp_raw = random_blocks(&mut rng, ty, ple * k);
+
+        let w0 = glm53::QWeight::from_bytes(&ctx, &w0_raw, ty, k, n0).unwrap();
+        let w1 = glm53::QWeight::from_bytes(&ctx, &w1_raw, ty, k, n1).unwrap();
+        let w2 = glm53::QWeight::from_bytes(&ctx, &w2_raw, ty, k, n2).unwrap();
+        let wg = glm53::QWeight::from_bytes(&ctx, &wg_raw, ty, k, ff).unwrap();
+        let wu = glm53::QWeight::from_bytes(&ctx, &wu_raw, ty, k, ff).unwrap();
+        let wp = glm53::QWeight::from_bytes(&ctx, &wp_raw, ty, k, ple).unwrap();
+
+        let cw0 = deq(&w0_raw, ty, n0 * k);
+        let cw1 = deq(&w1_raw, ty, n1 * k);
+        let cw2 = deq(&w2_raw, ty, n2 * k);
+        let cwg = deq(&wg_raw, ty, ff * k);
+        let cwu = deq(&wu_raw, ty, ff * k);
+        let cwp = deq(&wp_raw, ty, ple * k);
+
+        let bw0 = bf16_round_vec(&cw0);
+        let bw1 = bf16_round_vec(&cw1);
+        let bw2 = bf16_round_vec(&cw2);
+        let bwg = bf16_round_vec(&cwg);
+        let bwu = bf16_round_vec(&cwu);
+        let bwp = bf16_round_vec(&cwp);
+
+        // Hit every route threshold: <=4 (GEMV fallback), <=16 (Split-K), 17..=32 (SK4 narrow),
+        // 33..=64 (m16/m64), 65..=1024 (m64/m128), and >1024 (tested below on small shapes for m256).
+        let ms: &[usize] = &[1, 4, 5, 16, 17, 32, 64, 65, 128, 129];
+        for &m in ms {
+            let x_f32 = f32s(&mut rng, m * k, -1.0, 1.0);
+            let x_q = bf16_round_vec(&x_f32);
+            let x_t = Tensor::from_f32(&ctx, &x_q, &[m, k]).unwrap();
+            let xb_t = bf16_tensor(&ctx, &x_q, &[m, k]);
+            let inp_ple = f32s(&mut rng, m * ple, -1.5, 1.5);
+            let inp_ple_t = Tensor::from_f32(&ctx, &inp_ple, &[m, ple]).unwrap();
+
+            let y0 = Tensor::zeros(&ctx, &[m, n0], DType::F32).unwrap();
+            let y1 = Tensor::zeros(&ctx, &[m, n1], DType::F32).unwrap();
+            let y2 = Tensor::zeros(&ctx, &[m, n2], DType::F32).unwrap();
+            let gg_out = Tensor::zeros(&ctx, &[m, ff], DType::BF16).unwrap();
+            let gg_s1 = Tensor::zeros(&ctx, &[m, ff], DType::F32).unwrap();
+            let gg_s2 = Tensor::zeros(&ctx, &[m, ff], DType::F32).unwrap();
+            let ple_out = Tensor::zeros(&ctx, &[m, ple], DType::BF16).unwrap();
+            let ple_s = Tensor::zeros(&ctx, &[m, ple], DType::F32).unwrap();
+
+            let pass = ctx.begin().unwrap();
+            proj_sets(
+                &ctx,
+                &pass,
+                &x_t,
+                &xb_t,
+                &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+                m,
+            )
+            .unwrap();
+            geglu_proj(
+                &ctx, &pass, &wg, &wu, &x_t, &xb_t, &gg_out, None, &gg_s1, &gg_s2, m,
+            )
+            .unwrap();
+            ple_proj(
+                &ctx, &pass, &wp, &x_t, &xb_t, &inp_ple_t, &ple_out, None, &ple_s, m,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            let (rw0, rw1, rw2, rwg, rwu, rwp) = if !ctx.matrix_units() {
+                (
+                    cw0.clone(),
+                    cw1.clone(),
+                    cw2.clone(),
+                    cwg.clone(),
+                    cwu.clone(),
+                    cwp.clone(),
+                )
+            } else if ty == GgmlType::Bf16 {
+                (
+                    bw0.clone(),
+                    bw1.clone(),
+                    bw2.clone(),
+                    bwg.clone(),
+                    bwu.clone(),
+                    bwp.clone(),
+                )
+            } else if ty == GgmlType::Q8_0 || m > glm53::GEMV_MAX_ROWS {
+                (
+                    gm_round_vec(&cw0),
+                    gm_round_vec(&cw1),
+                    gm_round_vec(&cw2),
+                    gm_round_vec(&cwg),
+                    gm_round_vec(&cwu),
+                    gm_round_vec(&cwp),
+                )
+            } else {
+                (
+                    cw0.clone(),
+                    cw1.clone(),
+                    cw2.clone(),
+                    cwg.clone(),
+                    cwu.clone(),
+                    cwp.clone(),
+                )
+            };
+
+            assert_close(
+                &y0.to_f32().unwrap(),
+                &matmul_f32(&rw0, &x_q, m, k, n0),
+                2e-3,
+                2e-3,
+            );
+            assert_close(
+                &y1.to_f32().unwrap(),
+                &matmul_f32(&rw1, &x_q, m, k, n1),
+                2e-3,
+                2e-3,
+            );
+            assert_close(
+                &y2.to_f32().unwrap(),
+                &matmul_f32(&rw2, &x_q, m, k, n2),
+                2e-3,
+                2e-3,
+            );
+
+            let cg = matmul_f32(&rwg, &x_q, m, k, ff);
+            let cu = matmul_f32(&rwu, &x_q, m, k, ff);
+            let exp_gg: Vec<f32> =
+                cg.iter().zip(&cu).map(|(&g, &u)| eg2_gelu_tanh(g) * u).collect();
+            assert_close(
+                &gg_out.to_f32().unwrap(),
+                &bf16_round_vec(&exp_gg),
+                2e-2,
+                2e-2,
+            );
+
+            let cp = matmul_f32(&rwp, &x_q, m, k, ple);
+            let exp_ple: Vec<f32> =
+                cp.iter().zip(&inp_ple).map(|(&g, &p)| eg2_gelu_tanh(g) * p).collect();
+            assert_close(
+                &ple_out.to_f32().unwrap(),
+                &bf16_round_vec(&exp_ple),
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // Verify narrow multi-M-block Split-K (17..=32, total_n <= 1024) and M > 1024 m256 routing.
+        if matches!(ty, GgmlType::Bf16 | GgmlType::Q8_0) {
+            let m = 19usize;
+            let x_f32 = f32s(&mut rng, m * k, -1.0, 1.0);
+            let x_q = bf16_round_vec(&x_f32);
+            let x_t = Tensor::from_f32(&ctx, &x_q, &[m, k]).unwrap();
+            let xb_t = bf16_tensor(&ctx, &x_q, &[m, k]);
+            let y1 = Tensor::zeros(&ctx, &[m, n1], DType::F32).unwrap();
+            let pass = ctx.begin().unwrap();
+            proj_sets(&ctx, &pass, &x_t, &xb_t, &[(&w1, &y1)], m).unwrap();
+            pass.commit_wait().unwrap();
+            let rw1 = if !ctx.matrix_units() {
+                cw1.clone()
+            } else if ty == GgmlType::Bf16 {
+                bw1.clone()
+            } else {
+                gm_round_vec(&cw1)
+            };
+            assert_close(
+                &y1.to_f32().unwrap(),
+                &matmul_f32(&rw1, &x_q, m, k, n1),
+                2e-3,
+                2e-3,
+            );
+        }
+
+        if matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K) {
+            let mk = 256usize;
+            let mn = 64usize;
+            let m_big = 1025usize;
+            let mw_raw = random_blocks(&mut rng, ty, mn * mk);
+            let mg_raw = random_blocks(&mut rng, ty, mn * mk);
+            let mu_raw = random_blocks(&mut rng, ty, mn * mk);
+            let mp_raw = random_blocks(&mut rng, ty, mn * mk);
+            let mw = glm53::QWeight::from_bytes(&ctx, &mw_raw, ty, mk, mn).unwrap();
+            let mg = glm53::QWeight::from_bytes(&ctx, &mg_raw, ty, mk, mn).unwrap();
+            let mu = glm53::QWeight::from_bytes(&ctx, &mu_raw, ty, mk, mn).unwrap();
+            let mp = glm53::QWeight::from_bytes(&ctx, &mp_raw, ty, mk, mn).unwrap();
+            let rmw = gm_round_vec(&deq(&mw_raw, ty, mn * mk));
+            let rmg = gm_round_vec(&deq(&mg_raw, ty, mn * mk));
+            let rmu = gm_round_vec(&deq(&mu_raw, ty, mn * mk));
+            let rmp = gm_round_vec(&deq(&mp_raw, ty, mn * mk));
+
+            let x_q = bf16_round_vec(&f32s(&mut rng, m_big * mk, -1.0, 1.0));
+            let x_t = Tensor::from_f32(&ctx, &x_q, &[m_big, mk]).unwrap();
+            let xb_t = bf16_tensor(&ctx, &x_q, &[m_big, mk]);
+            let inp_ple = f32s(&mut rng, m_big * mn, -1.5, 1.5);
+            let inp_ple_t = Tensor::from_f32(&ctx, &inp_ple, &[m_big, mn]).unwrap();
+            let y = Tensor::zeros(&ctx, &[m_big, mn], DType::F32).unwrap();
+            let gg_out = Tensor::zeros(&ctx, &[m_big, mn], DType::BF16).unwrap();
+            let gg_s1 = Tensor::zeros(&ctx, &[m_big, mn], DType::F32).unwrap();
+            let gg_s2 = Tensor::zeros(&ctx, &[m_big, mn], DType::F32).unwrap();
+            let ple_out = Tensor::zeros(&ctx, &[m_big, mn], DType::BF16).unwrap();
+            let ple_s = Tensor::zeros(&ctx, &[m_big, mn], DType::F32).unwrap();
+
+            let pass = ctx.begin().unwrap();
+            proj_sets(&ctx, &pass, &x_t, &xb_t, &[(&mw, &y)], m_big).unwrap();
+            geglu_proj(
+                &ctx, &pass, &mg, &mu, &x_t, &xb_t, &gg_out, None, &gg_s1, &gg_s2,
+                m_big,
+            )
+            .unwrap();
+            ple_proj(
+                &ctx, &pass, &mp, &x_t, &xb_t, &inp_ple_t, &ple_out, None, &ple_s,
+                m_big,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            assert_close(
+                &y.to_f32().unwrap(),
+                &matmul_f32(&rmw, &x_q, m_big, mk, mn),
+                2e-3,
+                2e-3,
+            );
+            let exp_gg: Vec<f32> = matmul_f32(&rmg, &x_q, m_big, mk, mn)
+                .into_iter()
+                .zip(matmul_f32(&rmu, &x_q, m_big, mk, mn))
+                .map(|(g, u)| eg2_gelu_tanh(g) * u)
+                .collect();
+            assert_close(
+                &gg_out.to_f32().unwrap(),
+                &bf16_round_vec(&exp_gg),
+                2e-2,
+                2e-2,
+            );
+            let exp_ple: Vec<f32> = matmul_f32(&rmp, &x_q, m_big, mk, mn)
+                .into_iter()
+                .zip(inp_ple)
+                .map(|(g, p)| eg2_gelu_tanh(g) * p)
+                .collect();
+            assert_close(
+                &ple_out.to_f32().unwrap(),
+                &bf16_round_vec(&exp_ple),
+                2e-2,
+                2e-2,
+            );
+        }
+    }
+}

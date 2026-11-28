@@ -58,6 +58,25 @@ pub fn parse_image_data_uri(url: &str) -> Result<ImageData> {
     Ok(ImageData { media_type, bytes })
 }
 
+/// Encodes `bytes` as standard RFC 4648 base64 (`+/`) with `=` padding.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (j, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if j <= chunk.len() {
+                ALPHABET[((n >> shift) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
 /// Decodes base64 in the standard (`+/`) or URL-safe (`-_`) alphabet, mixed
 /// freely, with optional `=` padding; ASCII whitespace is skipped. Refuses
 /// any other character, padding in the middle, and a final group of one

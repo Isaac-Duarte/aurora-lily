@@ -246,3 +246,111 @@ fn a_thinking_budget_of_zero_is_refused() {
     assert!(ThinkingBudgets::parse("low=0,medium=8000").is_err());
     assert!(ThinkingBudgets::parse("low=1").is_ok());
 }
+
+#[test]
+fn embedding_request_validation_and_response_encoding() {
+    use crate::embeddinggemma2::config::{Config, Pooling};
+    use crate::serve::data_uri::decode_base64;
+
+    let cfg = Config {
+        n_layer: 2,
+        hidden: 512,
+        ple_dim: 512,
+        embd_out: 768,
+        vocab: 1000,
+        ff: 2048,
+        n_head: 4,
+        swa: vec![true, false],
+        n_head_kv: vec![2, 1],
+        head_dim: 512,
+        head_dim_swa: 256,
+        window: 1024,
+        half_window: 512,
+        rope_base: 1e6,
+        rope_base_swa: 1e4,
+        rms_eps: 1e-6,
+        context_length: 8,
+        pooling: Pooling::Mean,
+        bos: 2,
+        eos: 1,
+        add_bos: true,
+        add_eos: true,
+    };
+
+    // Valid single and batch token requests, dimensions, base64 format, plus string inputs.
+    let single_text: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({"input": "hello world"})).unwrap();
+    assert!(matches!(single_text.input, EmbeddingInput::Single(_)));
+    let many_texts: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({"input": ["a", "b"]})).unwrap();
+    assert!(matches!(many_texts.input, EmbeddingInput::Many(ref v) if v.len() == 2));
+
+    let req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [[2, 5, 1], [2, 6, 7, 1]],
+        "encoding_format": "base64",
+        "dimensions": 256,
+    }))
+    .unwrap();
+    let prep = validate_prepared_tokens(req, &cfg).unwrap();
+    assert_eq!(prep.prompt_tokens, 7);
+    assert_eq!(prep.format, EmbeddingFormat::Base64);
+    assert_eq!(prep.dimensions, Some(256));
+
+    // Invalid cases.
+    let bad_dim: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 5, 1],
+        "dimensions": 0,
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_dim, &cfg).is_err());
+
+    let bad_fmt: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 5, 1],
+        "encoding_format": "int8",
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_fmt, &cfg).is_err());
+
+    let bad_tok: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 1000, 1],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_tok, &cfg).is_err());
+
+    let too_long: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(too_long, &cfg).is_err());
+
+    let empty_seq: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [[]],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(empty_seq, &cfg).is_err());
+
+    // Float & base64 responses match little-endian f32 bytes identically.
+    let v0 = vec![0.5f32, -0.25, 0.125];
+    let v1 = vec![-1.0f32, 0.0, 1.0];
+    let r_f = embedding_response(
+        "embeddinggemma-2",
+        vec![v0.clone(), v1.clone()],
+        EmbeddingFormat::Float,
+        7,
+    );
+    assert_eq!(r_f["object"], "list");
+    assert_eq!(r_f["model"], "embeddinggemma-2");
+    assert_eq!(r_f["usage"]["prompt_tokens"], 7);
+    assert_eq!(r_f["data"][0]["embedding"], serde_json::json!([0.5, -0.25, 0.125]));
+
+    let r_b = embedding_response(
+        "embeddinggemma-2",
+        vec![v0.clone()],
+        EmbeddingFormat::Base64,
+        3,
+    );
+    let b64 = r_b["data"][0]["embedding"].as_str().unwrap();
+    let decoded = decode_base64(b64).unwrap();
+    let recovered: &[f32] = bytemuck::cast_slice(&decoded);
+    assert_eq!(recovered, v0.as_slice());
+}

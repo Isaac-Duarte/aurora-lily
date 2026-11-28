@@ -1248,6 +1248,204 @@ pub(super) fn usage(
     usage
 }
 
+/// Input accepted by OpenAI `POST /v1/embeddings`: string, array of strings,
+/// token-id array, or batch of token-id arrays.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Many(Vec<String>),
+    Tokens(Vec<u32>),
+    TokenBatch(Vec<Vec<u32>>),
+}
+
+/// Wire request body for OpenAI-compatible `POST /v1/embeddings`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct EmbeddingRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: EmbeddingInput,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}
+
+/// Output wire encoding requested on `/v1/embeddings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingFormat {
+    Float,
+    Base64,
+}
+
+/// Validated, tokenized `/v1/embeddings` request ready for the GPU engine.
+#[derive(Debug, Clone)]
+pub struct PreparedEmbedding {
+    pub sequences: Vec<Vec<u32>>,
+    pub prompt_tokens: usize,
+    pub format: EmbeddingFormat,
+    pub dimensions: Option<usize>,
+}
+
+/// Validates an [`EmbeddingRequest`] and encodes text inputs into token IDs.
+pub fn prepare_embedding(
+    request: EmbeddingRequest,
+    tokenizer: &crate::embeddinggemma2::tokenizer::EmbeddingTokenizer,
+    cfg: &crate::embeddinggemma2::config::Config,
+) -> Result<PreparedEmbedding> {
+    let format = match request.encoding_format.as_deref() {
+        None | Some("float") => EmbeddingFormat::Float,
+        Some("base64") => EmbeddingFormat::Base64,
+        Some(other) => {
+            bail!(
+                "unsupported encoding_format {other:?} (expected \"float\" or \"base64\")"
+            )
+        }
+    };
+    if let Some(d) = request.dimensions {
+        ensure!(
+            (1..=cfg.embd_out).contains(&d),
+            "dimensions {d} out of range 1..={}",
+            cfg.embd_out
+        );
+    }
+    let sequences = match request.input {
+        EmbeddingInput::Single(s) => vec![tokenizer.encode(&s)?],
+        EmbeddingInput::Many(texts) => {
+            ensure!(!texts.is_empty(), "input must not be empty");
+            let mut out = Vec::with_capacity(texts.len());
+            for text in texts {
+                out.push(tokenizer.encode(&text)?);
+            }
+            out
+        }
+        EmbeddingInput::Tokens(ids) => vec![ids],
+        EmbeddingInput::TokenBatch(batches) => {
+            ensure!(!batches.is_empty(), "input must not be empty");
+            batches
+        }
+    };
+    let mut prompt_tokens = 0usize;
+    for (idx, seq) in sequences.iter().enumerate() {
+        ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
+        ensure!(
+            seq.len() <= cfg.context_length,
+            "input sequence {idx} length {} exceeds context_length {}",
+            seq.len(),
+            cfg.context_length
+        );
+        for &id in seq {
+            ensure!(
+                (id as usize) < cfg.vocab,
+                "token id {id} out of range 0..{}",
+                cfg.vocab
+            );
+        }
+        prompt_tokens += seq.len();
+    }
+    Ok(PreparedEmbedding {
+        sequences,
+        prompt_tokens,
+        format,
+        dimensions: request.dimensions,
+    })
+}
+
+/// Validates pre-tokenized embedding sequences against `cfg` (for tests or
+/// direct callers without text tokenization).
+#[cfg(test)]
+pub(super) fn validate_prepared_tokens(
+    request: EmbeddingRequest,
+    cfg: &crate::embeddinggemma2::config::Config,
+) -> Result<PreparedEmbedding> {
+    let format = match request.encoding_format.as_deref() {
+        None | Some("float") => EmbeddingFormat::Float,
+        Some("base64") => EmbeddingFormat::Base64,
+        Some(other) => {
+            bail!(
+                "unsupported encoding_format {other:?} (expected \"float\" or \"base64\")"
+            )
+        }
+    };
+    if let Some(d) = request.dimensions {
+        ensure!(
+            (1..=cfg.embd_out).contains(&d),
+            "dimensions {d} out of range 1..={}",
+            cfg.embd_out
+        );
+    }
+    let sequences = match request.input {
+        EmbeddingInput::Tokens(ids) => vec![ids],
+        EmbeddingInput::TokenBatch(batches) => {
+            ensure!(!batches.is_empty(), "input must not be empty");
+            batches
+        }
+        EmbeddingInput::Single(_) | EmbeddingInput::Many(_) => {
+            bail!("expected token IDs when no tokenizer is provided")
+        }
+    };
+    let mut prompt_tokens = 0usize;
+    for (idx, seq) in sequences.iter().enumerate() {
+        ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
+        ensure!(
+            seq.len() <= cfg.context_length,
+            "input sequence {idx} length {} exceeds context_length {}",
+            seq.len(),
+            cfg.context_length
+        );
+        for &id in seq {
+            ensure!(
+                (id as usize) < cfg.vocab,
+                "token id {id} out of range 0..{}",
+                cfg.vocab
+            );
+        }
+        prompt_tokens += seq.len();
+    }
+    Ok(PreparedEmbedding {
+        sequences,
+        prompt_tokens,
+        format,
+        dimensions: request.dimensions,
+    })
+}
+
+/// Formats normalized embedding vectors into an OpenAI `/v1/embeddings` JSON
+/// response (`float` array or base64 little-endian `f32` string per item).
+pub fn embedding_response(
+    model: &str,
+    vectors: Vec<Vec<f32>>,
+    format: EmbeddingFormat,
+    prompt_tokens: usize,
+) -> Value {
+    let data: Vec<Value> = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, vec)| {
+            let embedding = match format {
+                EmbeddingFormat::Float => serde_json::json!(vec),
+                EmbeddingFormat::Base64 => Value::String(
+                    super::data_uri::encode_base64(bytemuck::cast_slice(&vec)),
+                ),
+            };
+            serde_json::json!({
+                "object": "embedding",
+                "index": index,
+                "embedding": embedding,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": model,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "total_tokens": prompt_tokens,
+        }
+    })
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/serve/api.rs"]
 mod tests;

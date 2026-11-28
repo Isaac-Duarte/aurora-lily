@@ -168,6 +168,9 @@ impl Tokenizer {
         if crate::qwen36::config::is_arch(g.architecture()?) {
             return Self::from_gguf_qwen36(&g);
         }
+        if g.architecture()? == crate::embeddinggemma2::config::ARCH {
+            return crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::minimal_chat_tokenizer_from_gguf(&g);
+        }
         if g.architecture()? == crate::gemma4::config::ARCH {
             use crate::gemma4::tokenizer as gt;
             let inner =
@@ -333,6 +336,10 @@ impl Tokenizer {
             tool_grammar: Default::default(),
             bos_token: None,
         })
+    }
+
+    pub fn from_parts_plain(inner: tokenizers::Tokenizer) -> Result<Self> {
+        Self::new(inner, &serde_json::Value::Null, String::new())
     }
 
     /// Renders one prompt through the checkpoint's template exactly as given.

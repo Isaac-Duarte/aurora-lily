@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn base64_encodes_rfc_4648_vectors_and_round_trips() {
+    assert_eq!(encode_base64(b""), "");
+    assert_eq!(encode_base64(b"f"), "Zg==");
+    assert_eq!(encode_base64(b"fo"), "Zm8=");
+    assert_eq!(encode_base64(b"foo"), "Zm9v");
+    assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+    assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+    assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    let raw: Vec<u8> = (0..=255).collect();
+    assert_eq!(decode_base64(&encode_base64(&raw)).unwrap(), raw);
+}
+
+#[test]
 fn base64_decodes_the_rfc_4648_vectors_in_both_alphabets() {
     assert_eq!(decode_base64("").unwrap(), b"");
     assert_eq!(decode_base64("Zg==").unwrap(), b"f");

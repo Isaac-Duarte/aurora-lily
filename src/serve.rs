@@ -1910,6 +1910,10 @@ fn gguf_config(path: &Path) -> Result<Value> {
         config["eos_token_id"] = serde_json::json!(stops);
         config["max_position_embeddings"] =
             serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
+    } else if arch == crate::embeddinggemma2::config::ARCH {
+        config["eos_token_id"] = serde_json::json!(Vec::<u32>::new());
+        config["max_position_embeddings"] =
+            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
     }
     if crate::qwen36::config::is_arch(&arch) {
         let stops = crate::qwen36::tokenizer::stop_ids(&g)?;
@@ -2138,14 +2142,553 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
         crate::inkling2::config::ARCH_LOOP | crate::inkling2::config::ARCH_PLAIN => {
             run_with::<crate::inkling2::Inkling2Model>(model_dir, options, signals)
         }
+        crate::embeddinggemma2::config::ARCH => {
+            run_embeddings(model_dir, options, signals)
+        }
         other => anyhow::bail!(
             "unsupported model_type {other:?}; lily serves qwen4_exp \
              (Qwen3.8-Flash-Next), a glm5-next GGUF (GLM 5.3 Flash), a \
              deepseek4 GGUF (DeepSeek V4 Flash), a qwen35moe GGUF \
              (Qwen3.6-35B-A3B), a qwen35 GGUF (Agnes 3.0 Flash), a \
-             gemma4 GGUF (Gemma 4 26B-A4B) and an inkling2_loop/inkling2 GGUF \
-             (Inkling 2 Mini)"
+             gemma4 GGUF (Gemma 4 26B-A4B), an inkling2_loop/inkling2 GGUF \
+             (Inkling 2 Mini) and a gemma-embedding2 GGUF (EmbeddingGemma 2)"
         ),
+    }
+}
+
+enum EmbedCmd {
+    Job(EmbedJob),
+    Wake,
+}
+
+type EmbedError = (u16, &'static str, String);
+type EmbedResult = std::result::Result<Vec<Vec<f32>>, EmbedError>;
+
+struct EmbedJob {
+    prepared: api::PreparedEmbedding,
+    reply: Sender<EmbedResult>,
+}
+
+struct EmbedFront {
+    tokenizer: crate::embeddinggemma2::tokenizer::EmbeddingTokenizer,
+    cfg: crate::embeddinggemma2::config::Config,
+    jobs: SyncSender<EmbedCmd>,
+    queue: Arc<EngineQueue>,
+    lifecycle: Arc<Lifecycle>,
+    shutdown: Arc<Shutdown>,
+    model_id: &'static str,
+    loopback_listener: bool,
+    api_key: Option<ApiKey>,
+    max_body: usize,
+    bodies: BodyBudget,
+}
+
+fn refuse_embed_queued(
+    rx: &Receiver<EmbedCmd>,
+    pending: Option<EmbedJob>,
+    queue: &EngineQueue,
+    status: u16,
+    message: &'static str,
+) {
+    if let Some(job) = pending {
+        let _ = job.reply.send(Err((status, "server_error", message.to_owned())));
+    }
+    while let Ok(cmd) = rx.try_recv() {
+        if let EmbedCmd::Job(job) = cmd {
+            queue.left();
+            let _ = job.reply.send(Err((status, "server_error", message.to_owned())));
+        }
+    }
+}
+
+fn run_embeddings(
+    model_path: &Path,
+    options: ServeOptions,
+    signals: signal::Signals,
+) -> Result<()> {
+    let address = options
+        .bind
+        .to_socket_addrs()
+        .with_context(|| format!("resolving bind address {}", options.bind))?
+        .next()
+        .with_context(|| {
+            format!("bind address {} resolved to nothing", options.bind)
+        })?;
+    check_bind_auth(address, options.api_key.as_ref().map(ApiKey::as_str))?;
+
+    let gguf = crate::gguf::Gguf::open(model_path)?;
+    let cfg = crate::embeddinggemma2::config::Config::from_gguf(&gguf)?;
+    crate::embeddinggemma2::schema::validate_gguf(&cfg, &gguf)?;
+    let tokenizer =
+        crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::from_gguf(&gguf, &cfg)?;
+    drop(gguf);
+
+    let listener = TcpListener::bind(address)
+        .with_context(|| format!("binding http://{}", options.bind))?;
+    let queue = Arc::new(EngineQueue::new(options.queue));
+    let (jobs, job_rx) = mpsc::sync_channel::<EmbedCmd>(queue.capacity());
+    let lifecycle = Arc::new(Lifecycle::new(State::Loading));
+    let shutdown = Arc::new(Shutdown::default());
+
+    let engine_thread = {
+        let model_path = model_path.to_path_buf();
+        let cfg_engine = cfg.clone();
+        let queue = queue.clone();
+        let lifecycle = lifecycle.clone();
+        let shutdown = shutdown.clone();
+        std::thread::Builder::new()
+            .name("lily-embed-engine".into())
+            .spawn(move || {
+                let ctx = match if std::env::var_os("LILY_KERNEL_PROFILE").is_some() {
+                    MetalContext::new_with_profile(true)
+                } else {
+                    MetalContext::new()
+                } {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        eprintln!(
+                            "embedding engine failed to initialize GPU: {error:#}"
+                        );
+                        lifecycle.set(State::Stopping);
+                        refuse_embed_queued(
+                            &job_rx,
+                            None,
+                            &queue,
+                            500,
+                            "GPU initialization failed",
+                        );
+                        std::process::exit(crate::instance::exit_status(&error).into());
+                    }
+                };
+                let model =
+                    match crate::embeddinggemma2::model::EmbeddingGemma2Model::load(
+                        &ctx,
+                        &model_path,
+                    ) {
+                        Ok(m) => m,
+                        Err(error) => {
+                            eprintln!("embedding engine failed to start: {error:#}");
+                            lifecycle.set(State::Stopping);
+                            refuse_embed_queued(
+                                &job_rx,
+                                None,
+                                &queue,
+                                500,
+                                "the model failed to load",
+                            );
+                            std::process::exit(
+                                crate::instance::exit_status(&error).into(),
+                            );
+                        }
+                    };
+                let mut sc = match crate::embeddinggemma2::model::Scratch::new(
+                    &ctx,
+                    &cfg_engine,
+                    crate::embeddinggemma2::model::MAX_PACK_TOKENS,
+                    64,
+                ) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        eprintln!("embedding scratch allocation failed: {error:#}");
+                        lifecycle.set(State::Stopping);
+                        refuse_embed_queued(
+                            &job_rx,
+                            None,
+                            &queue,
+                            500,
+                            "the model failed to load",
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                let _ = model.embed_token_batches(
+                    &ctx,
+                    &mut sc,
+                    &[&[cfg_engine.bos, cfg_engine.eos]],
+                    None,
+                    false,
+                );
+                let _ = crate::metal::profile::take();
+                lifecycle.set(State::Ready);
+                eprintln!("ready: serving embeddinggemma-2 on http://{address}");
+
+                let mut pending_next: Option<EmbedJob> = None;
+                while !shutdown.requested() {
+                    let first = if let Some(job) = pending_next.take() {
+                        job
+                    } else {
+                        match job_rx.recv() {
+                            Ok(EmbedCmd::Wake) => continue,
+                            Ok(EmbedCmd::Job(job)) => {
+                                queue.left();
+                                job
+                            }
+                            Err(_) => break,
+                        }
+                    };
+                    if shutdown.requested() {
+                        let _ = first.reply.send(Err((
+                            503,
+                            "server_error",
+                            "the server is shutting down".to_owned(),
+                        )));
+                        break;
+                    }
+
+                    let mut batch_jobs = vec![first];
+                    let mut batch_tokens = batch_jobs[0].prepared.prompt_tokens;
+                    while let Ok(cmd) = job_rx.try_recv() {
+                        match cmd {
+                            EmbedCmd::Wake => {}
+                            EmbedCmd::Job(next) => {
+                                queue.left();
+                                if batch_tokens + next.prepared.prompt_tokens
+                                    <= crate::embeddinggemma2::model::MAX_PACK_TOKENS
+                                {
+                                    batch_tokens += next.prepared.prompt_tokens;
+                                    batch_jobs.push(next);
+                                } else {
+                                    pending_next = Some(next);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let total_seqs: usize =
+                        batch_jobs.iter().map(|j| j.prepared.sequences.len()).sum();
+                    let mut seq_refs = Vec::with_capacity(total_seqs);
+                    for job in &batch_jobs {
+                        for seq in &job.prepared.sequences {
+                            seq_refs.push(seq.as_slice());
+                        }
+                    }
+
+                    let result = model
+                        .embed_token_batches(&ctx, &mut sc, &seq_refs, None, false);
+                    let profiles = crate::metal::profile::take();
+                    if !profiles.is_empty() {
+                        print_kernel_profile(&profiles);
+                    }
+                    match result {
+                        Ok(raw_vecs) => {
+                            let mut offset = 0usize;
+                            for job in batch_jobs {
+                                let count = job.prepared.sequences.len();
+                                let dim = job
+                                    .prepared
+                                    .dimensions
+                                    .unwrap_or(cfg_engine.embd_out);
+                                let mut out_vecs = Vec::with_capacity(count);
+                                for raw in &raw_vecs[offset..offset + count] {
+                                    let mut v = raw[..dim].to_vec();
+                                    let norm = v
+                                        .iter()
+                                        .map(|&x| x * x)
+                                        .sum::<f32>()
+                                        .sqrt()
+                                        .max(1e-12);
+                                    let inv = 1.0 / norm;
+                                    for x in &mut v {
+                                        *x *= inv;
+                                    }
+                                    out_vecs.push(v);
+                                }
+                                offset += count;
+                                let _ = job.reply.send(Ok(out_vecs));
+                            }
+                        }
+                        Err(error) => {
+                            let msg = format!("{error:#}");
+                            for job in batch_jobs {
+                                let _ = job.reply.send(Err((
+                                    500,
+                                    "server_error",
+                                    msg.clone(),
+                                )));
+                            }
+                        }
+                    }
+                }
+                lifecycle.set(State::Stopping);
+                refuse_embed_queued(
+                    &job_rx,
+                    pending_next,
+                    &queue,
+                    503,
+                    "the server is shutting down",
+                );
+            })
+            .context("spawning the embedding engine thread")?
+    };
+
+    {
+        let shutdown = shutdown.clone();
+        let lifecycle = lifecycle.clone();
+        let jobs = jobs.clone();
+        signals.spawn_handler(move |signal| {
+            if shutdown.requested() {
+                eprintln!("second {signal}: exiting now");
+                std::process::exit(130);
+            }
+            eprintln!("{signal}: stopping embedding server");
+            shutdown.requested.store(true, Ordering::Release);
+            lifecycle.set(State::Stopping);
+            let _ = jobs.try_send(EmbedCmd::Wake);
+            let _ = TcpStream::connect_timeout(
+                &loopback_of(address),
+                Duration::from_secs(1),
+            );
+        })?;
+    }
+    eprintln!("listening on http://{address} (loading embeddinggemma-2)");
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connection_limit = max_connections(options.queue);
+    let mut busy_log = RefusalLog::default();
+    let max_body = BODY_BYTES_TEXT;
+    let front = Arc::new(EmbedFront {
+        tokenizer,
+        cfg,
+        jobs,
+        queue,
+        lifecycle,
+        shutdown: shutdown.clone(),
+        model_id: "embeddinggemma-2",
+        loopback_listener: address.ip().to_canonical().is_loopback(),
+        api_key: options.api_key.clone(),
+        max_body,
+        bodies: BodyBudget::new(max_body.saturating_mul(BODIES_IN_FLIGHT)),
+    });
+    for stream in listener.incoming() {
+        if shutdown.requested() {
+            break;
+        }
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("accept error: {error}");
+                continue;
+            }
+        };
+        let Some(slot) = take_connection_slot(&connections, connection_limit) else {
+            busy(stream, &mut busy_log);
+            continue;
+        };
+        let front = front.clone();
+        if let Err(error) =
+            std::thread::Builder::new().name("lily-http".into()).spawn(move || {
+                let _slot = slot;
+                handle_embed(&front, stream);
+            })
+        {
+            eprintln!("failed to spawn connection thread: {error}");
+        }
+    }
+    drop(listener);
+    let _ = engine_thread.join();
+    let deadline = Instant::now() + SHUTDOWN_DRAIN;
+    while connections.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("stopped");
+    Ok(())
+}
+
+fn handle_embed(front: &EmbedFront, stream: TcpStream) {
+    let (mut request, body) = match http::read_head_within(
+        &stream,
+        front.max_body,
+        http::Deadlines::default(),
+    ) {
+        Ok(head) => head,
+        Err(error) => {
+            refuse_unread(
+                stream,
+                "request",
+                unread_status(&error),
+                "invalid_request_error",
+                format!("{error:#}"),
+            );
+            return;
+        }
+    };
+    let (path, _) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    let path = path.to_owned();
+    let what = format!("{} {path}", request.method);
+    let state = if front.shutdown.requested() {
+        State::Stopping
+    } else {
+        front.lifecycle.get()
+    };
+
+    if is_api_route(&path) {
+        let local = stream.local_addr().ok();
+        let gate = ApiGate {
+            loopback_listener: front.loopback_listener,
+            local,
+            port: local.map_or(0, |a| a.port()),
+            api_key: front.api_key.as_ref().map(ApiKey::as_str),
+            peer: stream.peer_addr().ok(),
+        };
+        if let Err((status, why)) = api_guard(&request, &path, &gate) {
+            refuse_unread(stream, &what, status, "invalid_request_error", why);
+            return;
+        }
+    }
+
+    match (request.method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            let (code, status) = state.health();
+            send_json(
+                stream,
+                code,
+                &json!({
+                    "status": status,
+                    "state": state.as_str(),
+                    "model": front.model_id,
+                }),
+            );
+        }
+        ("GET", "/v1/models") => send_json(
+            stream,
+            200,
+            &json!({
+                "object": "list",
+                "data": [{"id": front.model_id, "object": "model", "created": 0, "owned_by": "lily"}]
+            }),
+        ),
+        ("POST", "/v1/embeddings") => {
+            match state {
+                State::Stopping => {
+                    refuse_unread(
+                        stream,
+                        &what,
+                        503,
+                        "server_error",
+                        "the server is shutting down",
+                    );
+                    return;
+                }
+                State::Loading => {
+                    refuse_unread(
+                        stream,
+                        &what,
+                        503,
+                        "server_error",
+                        "model is still loading",
+                    );
+                    return;
+                }
+                State::Ready | State::Idle | State::Reloading | State::Recovering => {}
+            }
+            if front.queue.full() {
+                refuse_unread(
+                    stream,
+                    &what,
+                    503,
+                    "server_error",
+                    "the request queue is full; retry later",
+                );
+                return;
+            }
+            let held = match read_body(&front.bodies, &mut request, body) {
+                Ok(held) => held,
+                Err((status, kind, why)) => {
+                    refuse_unread(stream, &what, status, kind, why);
+                    return;
+                }
+            };
+            let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
+                .context("parsing the embedding request")
+                .and_then(|r| api::prepare_embedding(r, &front.tokenizer, &front.cfg));
+            release_body(&mut request, held);
+            let prepared = match parsed {
+                Ok(p) => p,
+                Err(error) => {
+                    refuse(
+                        stream,
+                        &what,
+                        400,
+                        "invalid_request_error",
+                        format!("{error:#}"),
+                    );
+                    return;
+                }
+            };
+            let format = prepared.format;
+            let prompt_tokens = prepared.prompt_tokens;
+            let (tx, rx) = mpsc::channel();
+            if !front.queue.admit() {
+                refuse(
+                    stream,
+                    &what,
+                    503,
+                    "server_error",
+                    "the request queue is full; retry later",
+                );
+                return;
+            }
+            match front.jobs.try_send(EmbedCmd::Job(EmbedJob { prepared, reply: tx })) {
+                Ok(()) => match rx.recv() {
+                    Ok(Ok(vecs)) => send_json(
+                        stream,
+                        200,
+                        &api::embedding_response(
+                            front.model_id,
+                            vecs,
+                            format,
+                            prompt_tokens,
+                        ),
+                    ),
+                    Ok(Err((status, kind, msg))) => {
+                        refuse(stream, &what, status, kind, msg)
+                    }
+                    Err(_) => {
+                        refuse(stream, &what, 500, "server_error", "engine stopped")
+                    }
+                },
+                Err(TrySendError::Full(_)) => {
+                    front.queue.left();
+                    refuse(
+                        stream,
+                        &what,
+                        503,
+                        "server_error",
+                        "the request queue is full; retry later",
+                    );
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    front.queue.left();
+                    refuse(stream, &what, 500, "server_error", "engine stopped");
+                }
+            }
+        }
+        ("POST", "/v1/chat/completions" | "/v1/completions") => refuse_unread(
+            stream,
+            &what,
+            400,
+            "invalid_request_error",
+            "this embedding model supports /v1/embeddings only",
+        ),
+        (
+            _,
+            "/health"
+            | "/v1/models"
+            | "/v1/timings"
+            | "/v1/embeddings"
+            | "/v1/chat/completions"
+            | "/v1/completions",
+        ) => {
+            refuse_unread(
+                stream,
+                &what,
+                405,
+                "invalid_request_error",
+                "method not allowed",
+            );
+        }
+        _ => refuse_unread(stream, &what, 404, "invalid_request_error", "not found"),
     }
 }
 
@@ -3108,13 +3651,23 @@ fn handle(front: &Front, stream: TcpStream) {
                 }
             }
         }
+        ("POST", "/v1/embeddings") => {
+            refuse_unread(
+                stream,
+                &what,
+                400,
+                "invalid_request_error",
+                "this model does not support /v1/embeddings; load an embedding checkpoint",
+            );
+        }
         (
             _,
             "/health"
             | "/v1/models"
             | "/v1/timings"
             | "/v1/chat/completions"
-            | "/v1/completions",
+            | "/v1/completions"
+            | "/v1/embeddings",
         ) => {
             // The body such a request may carry was not read.
             refuse_unread(
@@ -3332,6 +3885,7 @@ fn is_api_route(path: &str) -> bool {
             | "/v1/timings"
             | "/v1/chat/completions"
             | "/v1/completions"
+            | "/v1/embeddings"
     )
 }
 

@@ -1464,4 +1464,6 @@ fn the_timings_of_every_client_answer_this_machine_only() {
     assert_eq!(status("/v1/timings", &ApiGate { peer: None, ..lan }), Err(403));
     let local = ApiGate { peer: LOCAL_PEER, ..lan };
     assert_eq!(status("/v1/timings", &local), Ok(()));
+    assert!(is_api_route("/v1/embeddings"));
+    assert_eq!(status("/v1/embeddings", &lan), Ok(()));
 }

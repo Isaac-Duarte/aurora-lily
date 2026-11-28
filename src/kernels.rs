@@ -3,6 +3,8 @@
 use crate::metal::Param;
 use crate::tensor::Tensor;
 
+#[cfg(target_os = "linux")]
+pub mod ane;
 pub mod attention;
 pub mod deepseek4;
 pub mod elementwise;

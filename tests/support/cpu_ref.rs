@@ -430,6 +430,108 @@ pub fn dequant_affine(
     out
 }
 
+/// Packs row-major F32 `[m, channels]` into ANE's `[1, channels, 1, chunk_m]`
+/// FP16 surface layout with `row_stride_u16` FP16 elements per channel row.
+pub fn ane_pack_f32_to_f16(
+    src: &[f32],
+    m: usize,
+    channels: usize,
+    row_stride_u16: usize,
+) -> Vec<u16> {
+    assert!(src.len() >= m * channels);
+    assert!(row_stride_u16 >= m);
+    let mut dst = vec![0u16; channels * row_stride_u16];
+    for c in 0..channels {
+        for r in 0..m {
+            dst[c * row_stride_u16 + r] =
+                half::f16::from_f32(src[r * channels + c]).to_bits();
+        }
+    }
+    dst
+}
+
+/// Zero-transpose SwiGLU directly between ANE FP16 surfaces:
+/// `dst[c, r] = fp16(silu(gate[c, r]) * up[up_ch_offset + c, r])`.
+#[allow(clippy::too_many_arguments)]
+pub fn ane_swiglu_f16(
+    gate: &[u16],
+    gate_stride_u16: usize,
+    up: &[u16],
+    up_stride_u16: usize,
+    up_ch_offset: usize,
+    m: usize,
+    ff: usize,
+    dst_stride_u16: usize,
+) -> Vec<u16> {
+    assert!(gate.len() >= ff * gate_stride_u16);
+    assert!(up.len() >= (up_ch_offset + ff) * up_stride_u16);
+    assert!(gate_stride_u16 >= m && up_stride_u16 >= m && dst_stride_u16 >= m);
+    let mut dst = vec![0u16; ff * dst_stride_u16];
+    for c in 0..ff {
+        for r in 0..m {
+            let g = half::f16::from_bits(gate[c * gate_stride_u16 + r]).to_f32();
+            let u = half::f16::from_bits(up[(up_ch_offset + c) * up_stride_u16 + r])
+                .to_f32();
+            dst[c * dst_stride_u16 + r] = half::f16::from_f32(silu(g) * u).to_bits();
+        }
+    }
+    dst
+}
+
+/// Zero-transpose GELU-ERF directly between ANE FP16 surfaces:
+/// `dst[c, r] = fp16(gelu_erf(src[c, r]))`.
+pub fn ane_gelu_erf_f16(
+    src: &[u16],
+    src_stride_u16: usize,
+    m: usize,
+    channels: usize,
+    dst_stride_u16: usize,
+) -> Vec<u16> {
+    assert!(src.len() >= channels * src_stride_u16);
+    assert!(src_stride_u16 >= m && dst_stride_u16 >= m);
+    let mut dst = vec![0u16; channels * dst_stride_u16];
+    for c in 0..channels {
+        for r in 0..m {
+            let x = half::f16::from_bits(src[c * src_stride_u16 + r]).to_f32();
+            let z = x * std::f32::consts::FRAC_1_SQRT_2;
+            let sign = if z < 0.0 { -1.0 } else { 1.0 };
+            let a = z.abs();
+            let t = 1.0 / (1.0 + 0.3275911 * a);
+            let poly = t
+                * (0.254829592
+                    + t * (-0.284496736
+                        + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            let erf = sign * (1.0 - poly * (-a * a).exp());
+            let y = 0.5 * x * (1.0 + erf);
+            dst[c * dst_stride_u16 + r] = half::f16::from_f32(y).to_bits();
+        }
+    }
+    dst
+}
+
+/// Unpacks channels `ch_offset..ch_offset + out_channels` from an ANE FP16
+/// surface (`[1, total_c, 1, chunk_m]`, stride `src_stride_u16`) into
+/// row-major F32 `[m, out_channels]`.
+pub fn ane_unpack_f16_to_f32(
+    src: &[u16],
+    src_stride_u16: usize,
+    ch_offset: usize,
+    m: usize,
+    out_channels: usize,
+) -> Vec<f32> {
+    assert!(src.len() >= (ch_offset + out_channels) * src_stride_u16);
+    assert!(src_stride_u16 >= m);
+    let mut dst = vec![0.0f32; m * out_channels];
+    for r in 0..m {
+        for c in 0..out_channels {
+            dst[r * out_channels + c] =
+                half::f16::from_bits(src[(ch_offset + c) * src_stride_u16 + r])
+                    .to_f32();
+        }
+    }
+    dst
+}
+
 /// Asserts element-wise `|a - e| <= atol + rtol * |e|`, reporting the first
 /// offending index.
 pub fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {

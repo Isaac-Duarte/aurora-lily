@@ -1,0 +1,257 @@
+use super::*;
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_fixed_str(out: &mut Vec<u8>, s: &str, width: usize) {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() < width);
+    out.extend_from_slice(bytes);
+    out.resize(out.len() + width - bytes.len(), 0);
+}
+
+fn build_synthetic_hwx(
+    subtype: u32,
+    bar_slots: &[u32],
+    with_kernel: bool,
+    with_scratch: bool,
+) -> Vec<u8> {
+    // Build a minimal valid __TEXT,__text task stream with one 11-word task
+    // referencing every BAR slot in `bar_slots` via non-masked register headers.
+    let mut text = vec![0u8; HWX_PROLOGUE_BYTES];
+    let hdr_words = 9u32;
+    let rec_words = (bar_slots.len() as u32) * 2; // 1 header + 1 value per BAR slot
+    let total_words = hdr_words + rec_words;
+    push_u32(&mut text, total_words << 16);
+    for _ in 1..hdr_words {
+        push_u32(&mut text, 0);
+    }
+    for &slot in bar_slots {
+        // Non-masked record (bit 31 = 0), BAR bit 29 = 1, slot in bits 28..23, count-1 = 0
+        let h = (1u32 << 29) | ((slot & 0x3f) << 23);
+        push_u32(&mut text, h);
+        push_u32(&mut text, 0);
+    }
+
+    // Build LC_SEGMENT_64 commands + descriptor (cmd=4, subtype=4).
+    let input_addr = 0x1000_0000u64;
+    let output_addr = 0x2000_0000u64;
+    let kernel_addr = 0x3000_0000u64;
+    let scratch_addr = 0x4000_0000u64;
+
+    let mut cmds = Vec::new();
+    let mut ncmds = 0u32;
+
+    let add_seg = |cmds: &mut Vec<u8>,
+                   ncmds: &mut u32,
+                   segname: &str,
+                   sectname: &str,
+                   vmaddr: u64,
+                   vmsize: u64,
+                   initprot: u32,
+                   fileoff: u32| {
+        let cmdsize = 72u32 + 80;
+        push_u32(cmds, HWX_LC_SEGMENT_64);
+        push_u32(cmds, cmdsize);
+        push_fixed_str(cmds, segname, 16);
+        push_u64(cmds, vmaddr);
+        push_u64(cmds, vmsize);
+        push_u64(cmds, u64::from(fileoff));
+        push_u64(cmds, vmsize);
+        push_u32(cmds, initprot); // maxprot
+        push_u32(cmds, initprot); // initprot
+        push_u32(cmds, 1); // nsects
+        push_u32(cmds, 0); // flags
+        // 80-byte section_64
+        push_fixed_str(cmds, sectname, 16);
+        push_fixed_str(cmds, segname, 16);
+        push_u64(cmds, vmaddr);
+        push_u64(cmds, vmsize);
+        push_u32(cmds, fileoff);
+        push_u32(cmds, 0); // align
+        push_u32(cmds, 0); // reloff
+        push_u32(cmds, 0); // nreloc
+        push_u32(cmds, 0); // flags
+        push_u32(cmds, 0);
+        push_u32(cmds, 0);
+        push_u32(cmds, 0);
+        *ncmds += 1;
+    };
+
+    // Place __text payload right after header + load commands (we patch fileoff after).
+    let text_seg_pos = cmds.len();
+    add_seg(&mut cmds, &mut ncmds, "__TEXT", "__text", 0x0, text.len() as u64, 5, 0);
+    add_seg(
+        &mut cmds,
+        &mut ncmds,
+        "__FVMLIB",
+        "__in0",
+        input_addr,
+        0x4000,
+        SURFACE_DIR_INPUT,
+        0,
+    );
+    add_seg(
+        &mut cmds,
+        &mut ncmds,
+        "__FVMLIB",
+        "__out0",
+        output_addr,
+        0x8000,
+        SURFACE_DIR_OUTPUT,
+        0,
+    );
+    if with_kernel {
+        add_seg(
+            &mut cmds,
+            &mut ncmds,
+            "__KERN_0",
+            "__kern_0",
+            kernel_addr,
+            0x4000,
+            1,
+            0,
+        );
+    }
+    if with_scratch {
+        add_seg(&mut cmds, &mut ncmds, "__DATA", "__bss", scratch_addr, 0x10000, 3, 0);
+    }
+
+    // Program descriptor: cmd=4, subtype=4, 16-byte entries indexed by (slot + 1).
+    let max_slot = bar_slots.iter().copied().max().unwrap_or(0) as usize;
+    let desc_size = 0x10 * (max_slot + 2);
+    let mut desc = vec![0u8; desc_size];
+    put_u32_le(&mut desc, 0, HWX_LC_DESCRIPTOR);
+    put_u32_le(&mut desc, 4, desc_size as u32);
+    put_u32_le(&mut desc, 8, 4);
+    for (idx, &slot) in bar_slots.iter().enumerate() {
+        let vm = match idx {
+            0 => output_addr,
+            1 => input_addr,
+            2 if with_kernel => kernel_addr,
+            _ if with_scratch => scratch_addr,
+            _ => input_addr,
+        };
+        put_u64_le(&mut desc, 0x10 * (slot as usize + 1), vm);
+    }
+    cmds.extend_from_slice(&desc);
+    ncmds += 1;
+
+    let text_fileoff = (32 + cmds.len()) as u32;
+    // Patch __TEXT segment fileoff (at +0x28) and section fileoff (at +72+0x30).
+    put_u64_le(&mut cmds, text_seg_pos + 0x28, u64::from(text_fileoff));
+    put_u32_le(&mut cmds, text_seg_pos + 72 + 0x30, text_fileoff);
+
+    let mut hwx = Vec::with_capacity(32 + cmds.len() + text.len());
+    push_u32(&mut hwx, HWX_MAGIC);
+    push_u32(&mut hwx, HWX_CPU_TYPE);
+    push_u32(&mut hwx, subtype);
+    push_u32(&mut hwx, HWX_FILE_TYPE);
+    push_u32(&mut hwx, ncmds);
+    push_u32(&mut hwx, cmds.len() as u32);
+    push_u32(&mut hwx, HWX_FLAGS);
+    push_u32(&mut hwx, 0);
+    hwx.extend_from_slice(&cmds);
+    hwx.extend_from_slice(&text);
+    hwx
+}
+
+#[test]
+fn uapi_ioctl_numbers_and_offsets() {
+    // Matches include/uapi/drm/ane_accel.h and include/uapi/drm/drm.h on 64-bit Linux:
+    // DRM_IOWR(0x40 + 0x00, 32) = (3 << 30) | (32 << 16) | ('d' << 8) | 0x40
+    assert_eq!(IOCTL_ANE_GET_CAPS, 0xc020_6440);
+    assert_eq!(IOCTL_ANE_BO_INIT, 0xc018_6441);
+    assert_eq!(IOCTL_ANE_BO_FREE, 0xc008_6442);
+    assert_eq!(IOCTL_ANE_SUBMIT, 0xc098_6443);
+    assert_eq!(IOCTL_ANE_H16_LOAD, 0xc058_6447);
+    assert_eq!(IOCTL_ANE_H16_EXEC, 0x4010_6448);
+    assert_eq!(IOCTL_ANE_H16_EXPORT_DMABUF, 0xc010_6449);
+    assert_eq!(IOCTL_ANE_H16_EXEC_SYNC, 0xc018_644a);
+    assert_eq!(IOCTL_ANE_SUBMIT_SYNC, 0xc0a8_644b);
+    assert_eq!(IOCTL_DRM_PRIME_HANDLE_TO_FD, 0xc00c_642d);
+    assert_eq!(IOCTL_DRM_PRIME_FD_TO_HANDLE, 0xc00c_642e);
+    assert_eq!(h16_mmap_offset(0), 1u64 << 32);
+    assert_eq!(h16_mmap_offset(3), 4u64 << 32);
+
+    let v3_m1 = AneDeviceInfo {
+        path: PathBuf::from("/dev/accel/accel0"),
+        driver_name: "ane".to_owned(),
+        driver_desc: String::new(),
+        drm_major: 3,
+        drm_minor: 1,
+        abi_version: DRM_ANE_ABI_V3,
+        chip_family: DRM_ANE_CHIP_H16,
+        wedged: Some(false),
+    };
+    assert!(v3_m1.supports_h16_in_place());
+    assert!(!v3_m1.supports_h16_dmabuf_sync());
+    assert!(!v3_m1.supports_v1_dmabuf_sync());
+
+    let mut v3_m2 = v3_m1.clone();
+    v3_m2.drm_minor = 2;
+    assert!(v3_m2.supports_h16_in_place());
+    assert!(v3_m2.supports_h16_dmabuf_sync());
+
+    let v1_m1 = AneDeviceInfo {
+        drm_major: 1,
+        drm_minor: 1,
+        abi_version: DRM_ANE_ABI_V1,
+        chip_family: DRM_ANE_CHIP_H13,
+        ..v3_m1
+    };
+    assert!(v1_m1.supports_v1_dmabuf_sync());
+    assert!(!v1_m1.supports_h16_dmabuf_sync());
+}
+
+#[test]
+fn build_sections_sorts_bar_slots_and_maps_kernel_and_scratch() {
+    // Pass BAR slots in descending order to verify canonical ascending sort in OPERATION.
+    let hwx = build_synthetic_hwx(7, &[9, 5, 2, 1], true, true);
+    assert_eq!(hwx_chip_family(&hwx).unwrap(), DRM_ANE_CHIP_H16);
+
+    let sec = build_sections_from_hwx(&hwx).unwrap();
+    // GENERIC: 2 surfaces + 1 scratch = 3 entries -> 0x208 + 3 * 0x30
+    assert_eq!(sec.generic.len(), 0x208 + 3 * 0x30);
+    assert_eq!(read_u32_le(&sec.generic, 0x204).unwrap(), 3);
+    // Input surface gets ID 5 (direction 1), output gets ID 4 (direction 2), scratch gets ID 6.
+    assert_eq!(read_u32_le(&sec.generic, 0x208 + 0x04).unwrap(), 5);
+    assert_eq!(read_u32_le(&sec.generic, 0x208 + 0x30 + 0x04).unwrap(), 4);
+    assert_eq!(read_u32_le(&sec.generic, 0x208 + 2 * 0x30 + 0x04).unwrap(), 6);
+
+    // OPERATION: 4 bindings sorted ascending by slot (1, 2, 5, 9).
+    assert_eq!(sec.operation.len(), 0x410);
+    assert_eq!(read_u32_le(&sec.operation, 0x0c).unwrap(), 4);
+    let pairs: Vec<(u32, u32)> = (0..4)
+        .map(|j| {
+            (
+                read_u32_le(&sec.operation, 0x10 + 8 * j).unwrap(),
+                read_u32_le(&sec.operation, 0x14 + 8 * j).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs, vec![(1, 6), (2, DRM_ANE_H16_RESOURCE_KERNEL), (5, 5), (9, 4)]);
+
+    // PROCEDURE & TEXT_PROPERTIES sizes and task count.
+    assert_eq!(sec.procedure.len(), 0x38);
+    assert_eq!(sec.text_properties.len(), 0x28);
+    assert_eq!(read_u32_le(&sec.text_properties, 0x0c).unwrap(), 1);
+}
+
+#[test]
+fn build_sections_rejects_bad_magic_and_missing_kernel_binding() {
+    let mut bad = build_synthetic_hwx(7, &[4, 5], false, false);
+    bad[0] = 0;
+    assert!(build_sections_from_hwx(&bad).is_err());
+
+    // __KERN_0 present, but only 2 BAR slots (output & input), so kernel is unbound.
+    let unbound = build_synthetic_hwx(9, &[4, 5], true, false);
+    assert_eq!(hwx_chip_family(&unbound).unwrap(), DRM_ANE_CHIP_H17);
+    let err = build_sections_from_hwx(&unbound).unwrap_err();
+    assert!(format!("{err:#}").contains("__KERN_0"));
+}

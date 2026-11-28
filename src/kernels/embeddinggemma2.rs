@@ -287,6 +287,7 @@ pub fn attention(
 
     if !force_scalar && ctx.matrix_units() {
         let name = match head_dim {
+            64 => "eg2_attn_mu_64",
             256 => "eg2_attn_mu_256",
             512 => "eg2_attn_mu_512",
             other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
@@ -305,6 +306,7 @@ pub fn attention(
         )
     } else {
         let name = match head_dim {
+            64 => "eg2_attn_scalar_64",
             256 => "eg2_attn_scalar_256",
             512 => "eg2_attn_scalar_512",
             other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),

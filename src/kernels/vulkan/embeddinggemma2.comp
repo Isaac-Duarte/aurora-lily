@@ -733,3 +733,59 @@ void main() {
     }
 }
 #endif
+
+#ifdef KERNEL_eg2_attn_scalar_64
+void main() {
+    const uint n_head = arg_u32(6);
+    const uint kvh = arg_u32(7);
+    const uint half_window = arg_u32(8);
+    const uint M = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= M) return;
+    const uint h = gl_WorkGroupID.y;
+    const uint kv = h / (n_head / kvh);
+    const uint lane = gl_SubgroupInvocationID;
+
+    U32 bounds = U32(arg(3));
+    const int seq_start = int(bounds.v[2u * row]);
+    const int seq_end = int(bounds.v[2u * row + 1u]);
+    const uint lo = uint(half_window > 0u ? max(seq_start, int(row) - int(half_window)) : seq_start);
+    const uint hi = uint(half_window > 0u ? min(seq_end, int(row) + int(half_window) + 1) : seq_end);
+
+    U32 qbuf = U32(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 64u));
+    const vec2 q = unpackHalf2x16(qbuf.v[lane]);
+
+    vec2 acc = vec2(0.0);
+    float mx = -1.0 / 0.0;
+    float sum = 0.0;
+
+    const uint kstride2 = (kvh * 64u) / 2u;
+    U32 kbuf = U32(arg(1) + 2u * uint64_t(kv) * 64u);
+    U32 vbuf = U32(arg(2) + 2u * uint64_t(kv) * 64u);
+
+    for (uint k = lo; k < hi; k++) {
+        const vec2 kv2 = unpackHalf2x16(kbuf.v[k * kstride2 + lane]);
+        const float score = subgroupAdd(dot(q, kv2));
+        const float new_mx = max(mx, score);
+        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
+        const float p = exp(score - new_mx);
+        sum = sum * alpha + p;
+        mx = new_mx;
+        const vec2 vv2 = unpackHalf2x16(vbuf.v[k * kstride2 + lane]);
+        acc = acc * alpha + p * vv2;
+    }
+
+    const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+    const vec2 res = acc * inv;
+    const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 64u;
+    if (want_f32 == 0u) {
+        U32(arg(4) + 2u * out_off).v[lane] =
+            uint(bf16_bits(res.x)) | (uint(bf16_bits(res.y)) << 16u);
+    } else {
+        F32(arg(5) + 4u * out_off).v[2u * lane] = res.x;
+        F32(arg(5) + 4u * out_off).v[2u * lane + 1u] = res.y;
+    }
+}
+#endif

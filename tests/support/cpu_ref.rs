@@ -557,3 +557,215 @@ pub fn eg2_l2_normalize(v: &mut [f32]) {
         *x *= inv;
     }
 }
+
+/// LayerNorm (mean-subtracted, weight only, no bias) over one row.
+pub fn eg2_layernorm_row(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    x.iter().zip(w).map(|(&v, &wi)| (v - mean) * inv * wi).collect()
+}
+
+/// 2D axial NeoX RoPE for `gemma4v` (`head_dim = 64`: `[0..32]` with `pos_x`,
+/// `[32..64]` with `pos_y`, NeoX pairs `(i, i + 16)` and `(32 + i, 48 + i)`).
+pub fn eg2_v_rope2d_64(head: &mut [f32], pos_x: u32, pos_y: u32, rope_theta: f32) {
+    assert_eq!(head.len(), 64);
+    for (axis, pos) in [(0usize, pos_x), (1usize, pos_y)] {
+        let base = axis * 32;
+        for i in 0..16 {
+            let inv_freq = 1.0 / rope_theta.powf((2 * i) as f32 / 32.0);
+            let theta = pos as f32 * inv_freq;
+            let (s, c) = theta.sin_cos();
+            let x0 = head[base + i];
+            let x1 = head[base + i + 16];
+            head[base + i] = x0 * c - x1 * s;
+            head[base + i + 16] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// Vision (`gemma4v`) 3x3 average pool + `sqrt(H)` scale + unweighted RMSNorm
+/// for one image (`[grid_h * grid_w, h]`) or packed meta entries `[patch_base, grid_w, ox, oy]`.
+pub fn eg2_v_pool_norm(
+    x: &[f32],
+    pool_meta: &[u32],
+    h: usize,
+    merge: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let total_soft = pool_meta.len() / 4;
+    let scale = (h as f32).sqrt() / ((merge * merge) as f32);
+    let mut out = Vec::with_capacity(total_soft * h);
+    for s in 0..total_soft {
+        let patch_base = pool_meta[4 * s] as usize;
+        let grid_w = pool_meta[4 * s + 1] as usize;
+        let ox = pool_meta[4 * s + 2] as usize;
+        let oy = pool_meta[4 * s + 3] as usize;
+        let mut pooled = vec![0.0f32; h];
+        for dy in 0..merge {
+            for dx in 0..merge {
+                let p = patch_base + (oy * merge + dy) * grid_w + (ox * merge + dx);
+                let row = &x[p * h..(p + 1) * h];
+                for c in 0..h {
+                    pooled[c] += row[c];
+                }
+            }
+        }
+        for c in &mut pooled {
+            *c *= scale;
+        }
+        out.extend(eg2_rmsnorm_row(&pooled, None, eps));
+    }
+    out
+}
+
+/// Audio (`gemma4a`) SSCP 3x3 stride-2 pad-1 Conv2D + per-channel LayerNorm + ReLU.
+#[allow(clippy::too_many_arguments)]
+pub fn eg2_a_sscp_conv2d(
+    x: &[f32],
+    conv_w: &[f32],
+    norm_w: &[f32],
+    t_in: usize,
+    f_in: usize,
+    c_in: usize,
+    c_out: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let t_out = (t_in - 1) / 2 + 1;
+    let f_out = (f_in - 1) / 2 + 1;
+    let mut out = Vec::with_capacity(t_out * f_out * c_out);
+    for ot in 0..t_out {
+        for of in 0..f_out {
+            let mut chans = vec![0.0f32; c_out];
+            for oc in 0..c_out {
+                let mut acc = 0.0f32;
+                for kt in 0..3usize {
+                    let ti = (2 * ot + kt) as isize - 1;
+                    if ti < 0 || ti >= t_in as isize {
+                        continue;
+                    }
+                    for kf in 0..3usize {
+                        let fi = (2 * of + kf) as isize - 1;
+                        if fi < 0 || fi >= f_in as isize {
+                            continue;
+                        }
+                        let xb = ((ti as usize) * f_in + (fi as usize)) * c_in;
+                        for ic in 0..c_in {
+                            let wb = ((oc * c_in + ic) * 3 + kt) * 3 + kf;
+                            acc += x[xb + ic] * conv_w[wb];
+                        }
+                    }
+                }
+                chans[oc] = acc;
+            }
+            let normed = eg2_layernorm_row(&chans, norm_w, eps);
+            for v in normed {
+                out.push(v.max(0.0));
+            }
+        }
+    }
+    out
+}
+
+/// Audio (`gemma4a`) causal depthwise Conv1D (`k = 5`, left-pad 4 zeros) +
+/// RMSNorm(`norm_w`) + SiLU + clamp.
+#[allow(clippy::too_many_arguments)]
+pub fn eg2_a_conv_dw5_norm_silu(
+    x: &[f32],
+    conv_w: &[f32],
+    norm_w: &[f32],
+    h: usize,
+    m: usize,
+    eps: f32,
+    inp_min: f32,
+    inp_max: f32,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(m * h);
+    for t in 0..m {
+        let mut row = vec![0.0f32; h];
+        for c in 0..h {
+            let mut acc = 0.0f32;
+            for j in 0..5usize {
+                if t + j >= 4 {
+                    let k = t + j - 4;
+                    acc += x[k * h + c] * conv_w[c * 5 + j];
+                }
+            }
+            row[c] = acc;
+        }
+        let normed = eg2_rmsnorm_row(&row, Some(norm_w), eps);
+        for v in normed {
+            let s = v / (1.0 + (-v.clamp(-80.0, 80.0)).exp());
+            out.push(s.clamp(inp_min, inp_max));
+        }
+    }
+    out
+}
+
+/// Audio (`gemma4a`) local causal RPE self-attention in F32 (`0 <= t - k < max_past`).
+#[allow(clippy::too_many_arguments)]
+pub fn eg2_a_attn_rpe_128(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    rpe_k: &[f32],
+    per_dim_scale: &[f32],
+    n_head: usize,
+    m: usize,
+    max_past: usize,
+    q_scale: f32,
+    k_scale: f32,
+    softcap: f32,
+    q_clamp: (f32, f32),
+    k_clamp: (f32, f32),
+    v_clamp: (f32, f32),
+    o_clamp: (f32, f32),
+) -> Vec<f32> {
+    let d_head = 128usize;
+    let h_tot = n_head * d_head;
+    let mut out = vec![0.0f32; m * h_tot];
+    for t in 0..m {
+        let k_lo = (t + 1).saturating_sub(max_past);
+        let k_hi = t;
+        for h in 0..n_head {
+            let hb = h * d_head;
+            let qv: Vec<f32> = (0..d_head)
+                .map(|d| {
+                    q[t * h_tot + hb + d].clamp(q_clamp.0, q_clamp.1)
+                        * q_scale
+                        * per_dim_scale[d]
+                })
+                .collect();
+            let mut scores = Vec::with_capacity(k_hi - k_lo + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for key in k_lo..=k_hi {
+                let dist = t - key;
+                let mut sc = 0.0f32;
+                for d in 0..d_head {
+                    let kv =
+                        k[key * h_tot + hb + d].clamp(k_clamp.0, k_clamp.1) * k_scale;
+                    let rv = rpe_k[(max_past - dist) * h_tot + hb + d];
+                    sc += qv[d] * (kv + rv);
+                }
+                let cap = softcap * (sc / softcap).clamp(-10.0, 10.0).tanh();
+                max_s = max_s.max(cap);
+                scores.push(cap);
+            }
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>();
+            for (idx, key) in (k_lo..=k_hi).enumerate() {
+                let p = exps[idx] * inv_sum;
+                for d in 0..d_head {
+                    let vv = v[key * h_tot + hb + d].clamp(v_clamp.0, v_clamp.1);
+                    out[t * h_tot + hb + d] += p * vv;
+                }
+            }
+            for d in 0..d_head {
+                out[t * h_tot + hb + d] =
+                    out[t * h_tot + hb + d].clamp(o_clamp.0, o_clamp.1);
+            }
+        }
+    }
+    out
+}

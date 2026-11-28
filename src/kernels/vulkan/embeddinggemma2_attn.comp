@@ -18,8 +18,10 @@
 #include "matmul.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-#if defined(KERNEL_eg2_attn_mu_256) || defined(KERNEL_eg2_attn_mu_512)
-#ifdef KERNEL_eg2_attn_mu_256
+#if defined(KERNEL_eg2_attn_mu_64) || defined(KERNEL_eg2_attn_mu_256) || defined(KERNEL_eg2_attn_mu_512)
+#if defined(KERNEL_eg2_attn_mu_64)
+#define AD 64u
+#elif defined(KERNEL_eg2_attn_mu_256)
 #define AD 256u
 #else
 #define AD 512u

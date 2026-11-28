@@ -1,0 +1,896 @@
+#version 460
+// EmbeddingGemma 2 multimodal kernels: soft-token scatter, vision (gemma4v),
+// and audio Conformer (gemma4a) (`src/kernels/embeddinggemma2_mm.rs`).
+#define GLM53_EXT_TYPES
+#include "common.glsl"
+#include "gemma4_half.glsl"
+
+bfloat16_t eg2_bf16(float f) {
+    uint u = floatBitsToUint(f);
+    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
+    r = (u & 0x7FFFFFFFu) > 0x7F800000u ? u : r;
+    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
+}
+
+uvec2 eg2_bf16_words(vec4 f) {
+    uvec4 u = floatBitsToUint(f);
+    uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
+    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
+    return uvec2((r.x >> 16) | (r.y & 0xFFFF0000u), (r.z >> 16) | (r.w & 0xFFFF0000u));
+}
+
+#define EG2_STORE_BF16_X4(addr, aligned, idx, f) \
+    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { BF16x4(addr).v[idx] = bf16(f); }
+
+float eg2_tanh_safe(float u) {
+    return u > 10.0 ? 1.0 : (u < -10.0 ? -1.0 : tanh(u));
+}
+
+float eg2_silu(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+// ---------------------------------------------------------------------------
+// 1. Overwrite soft-token rows in packed x_f32 [M, H] and x_bf16 [M, H].
+// Grid (n_soft, 1, 1), 128 threads.
+// Buffers: 0 src_soft_f32 [n_soft, H], 1 dst_rows (U32 [n_soft]),
+//          2 x_f32 [M, H], 3 x_bf16 [M, H].
+// Params: 4 H, 5 n_soft.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_scatter_soft_tokens
+void main() {
+    const uint s = gl_WorkGroupID.x;
+    const uint n_soft = arg_u32(5);
+    if (s >= n_soft) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint H = arg_u32(4);
+    const uint H4 = H >> 2u;
+    const uint dst_row = U32(arg(1)).v[s];
+
+    F32x4 src = F32x4(arg(0) + 4u * uint64_t(s) * uint64_t(H));
+    F32x4 xf = F32x4(arg(2) + 4u * uint64_t(dst_row) * uint64_t(H));
+    const uint64_t outb_addr = arg(3) + 2u * uint64_t(dst_row) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+
+    for (uint i = tid; i < H4; i += 128u) {
+        const vec4 v = src.v[i];
+        xf.v[i] = v;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, v)
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2. Vision (gemma4v): add tbl_x[pos_x] + tbl_y[pos_y] to x [M, H] in-place,
+//    then apply RMSNorm(ln1_w, eps) -> out_bf16 (and optionally out_f32).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x (inout F32 [M, H]), 1 pos_tbl (F32 [2*pos_size, H]),
+//          2 pos_x (U32 [M]), 3 pos_y (U32 [M]), 4 ln1_w (F32 [H]),
+//          5 out_bf16, 6 out_f32.
+// Params: 7 H, 8 pos_size, 9 eps (f32), 10 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_v_add_pos_norm
+shared float vp_partial[4];
+shared float vp_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(7);
+    const uint pos_size = arg_u32(8);
+    const float eps = arg_f32(9);
+    const uint want_f32 = arg_u32(10);
+    const uint H4 = H >> 2u;
+
+    const uint px = min(U32(arg(2)).v[r], pos_size - 1u);
+    const uint py = min(U32(arg(3)).v[r], pos_size - 1u);
+
+    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 tx = F32x4(arg(1) + 4u * uint64_t(px) * uint64_t(H));
+    F32x4 ty = F32x4(arg(1) + 4u * (uint64_t(pos_size) + uint64_t(py)) * uint64_t(H));
+    F32x4 nw = F32x4(arg(4));
+    const uint64_t outb_addr = arg(5) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(6) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 192u) {
+        const vec4 v0 = x.v[tid] + tx.v[tid] + ty.v[tid];
+        x.v[tid] = v0;
+        vec4 v1 = vec4(0.0);
+        if (tid < 64u) {
+            v1 = x.v[tid + 128u] + tx.v[tid + 128u] + ty.v[tid + 128u];
+            x.v[tid + 128u] = v1;
+        }
+        float acc = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+        if (lane == 0u) vp_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = vp_partial[0] + vp_partial[1] + vp_partial[2] + vp_partial[3];
+            vp_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = vp_inv;
+        const vec4 o0 = (v0 * inv) * nw.v[tid];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        if (want_f32 != 0u) outf.v[tid] = o0;
+        if (tid < 64u) {
+            const vec4 o1 = (v1 * inv) * nw.v[tid + 128u];
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+            if (want_f32 != 0u) outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = x.v[i] + tx.v[i] + ty.v[i];
+        x.v[i] = v;
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) vp_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = vp_partial[0] + vp_partial[1] + vp_partial[2] + vp_partial[3];
+        vp_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = vp_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 o = (x.v[i] * inv) * nw.v[i];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 3. Vision (gemma4v): fused Q/K/V per-head RMSNorm + 2D Axial NeoX RoPE -> F16.
+//    Dims 0..32 use NeoX pair (i, i+16) with pos_x; dims 32..64 use (32+i, 48+i) with pos_y.
+// Grid (3 * n_head, M, 1), 32 threads (1 subgroup).
+// Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 q_norm [64], 4 k_norm [64], 5 inv_freq [16],
+//          6 pos_x (U32 [M]), 7 pos_y (U32 [M]), 8 q_f16, 9 k_f16, 10 v_f16.
+// Params: 11 n_head, 12 eps (f32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_v_qkv_rope2d_64
+void main() {
+    const uint seg = gl_WorkGroupID.x;
+    const uint m = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_head = arg_u32(11);
+    const float eps = arg_f32(12);
+
+    const uint axis = lane >> 4u;
+    const uint idx = lane & 15u;
+    const uint d0 = axis * 32u + idx;
+    const uint d1 = d0 + 16u;
+
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t norm_addr = arg(3);
+    bool use_norm = true;
+    bool apply_rope = true;
+
+    if (seg < n_head) {
+        const uint h = seg;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+        src_addr = arg(0) + 4u * off;
+        dst_addr = arg(8) + 2u * off;
+    } else if (seg < 2u * n_head) {
+        const uint h = seg - n_head;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+        src_addr = arg(1) + 4u * off;
+        dst_addr = arg(9) + 2u * off;
+        norm_addr = arg(4);
+    } else {
+        const uint h = seg - 2u * n_head;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+        src_addr = arg(2) + 4u * off;
+        dst_addr = arg(10) + 2u * off;
+        use_norm = false;
+        apply_rope = false;
+    }
+
+    F32 src = F32(src_addr);
+    float v0 = src.v[d0];
+    float v1 = src.v[d1];
+    const float inv = inversesqrt(subgroupAdd(v0 * v0 + v1 * v1) / 64.0 + eps);
+    v0 *= inv;
+    v1 *= inv;
+    if (use_norm) {
+        F32 nw = F32(norm_addr);
+        v0 *= nw.v[d0];
+        v1 *= nw.v[d1];
+    }
+    if (apply_rope) {
+        const float pos = float(U32(arg(axis == 0u ? 6u : 7u)).v[m]);
+        const float theta = pos * F32(arg(5)).v[idx];
+        const float c = cos(theta);
+        const float s = sin(theta);
+        const float r0 = v0 * c - v1 * s;
+        const float r1 = v0 * s + v1 * c;
+        v0 = r0;
+        v1 = r1;
+    }
+    U16 dst = U16(dst_addr);
+    dst.v[d0] = uint16_t(g4_half(v0));
+    dst.v[d1] = uint16_t(g4_half(v1));
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4. Vision (gemma4v): packed multi-image 3x3 average pool, scale by sqrt(H),
+//    unweighted RMSNorm -> BF16 (and optionally F32).
+// Grid (total_soft, 1, 1), 128 threads.
+// Buffers: 0 x_f32 [total_patches, H], 1 pool_meta (U32 [4 * total_soft]),
+//          2 out_bf16 [total_soft, H], 3 out_f32 [total_soft, H].
+// Params: 4 H, 5 merge, 6 eps (f32), 7 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_v_pool_norm
+shared float vpn_partial[4];
+shared float vpn_inv;
+
+void main() {
+    const uint s = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(4);
+    const uint merge = arg_u32(5);
+    const float eps = arg_f32(6);
+    const uint want_f32 = arg_u32(7);
+    const uint H4 = H >> 2u;
+
+    U32 meta = U32(arg(1));
+    const uint patch_base = meta.v[4u * s];
+    const uint grid_w = meta.v[4u * s + 1u];
+    const uint ox = meta.v[4u * s + 2u];
+    const uint oy = meta.v[4u * s + 3u];
+    const float scale = sqrt(float(H)) / float(merge * merge);
+
+    F32x4 src = F32x4(arg(0));
+    const uint64_t outb_addr = arg(2) + 2u * uint64_t(s) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(3) + 4u * uint64_t(s) * uint64_t(H));
+
+    if (H4 == 192u) {
+        vec4 s0 = vec4(0.0);
+        vec4 s1 = vec4(0.0);
+        for (uint dy = 0u; dy < merge; dy++) {
+            const uint row_off = patch_base + (oy * merge + dy) * grid_w + ox * merge;
+            for (uint dx = 0u; dx < merge; dx++) {
+                const uint base4 = (row_off + dx) * H4;
+                s0 += src.v[base4 + tid];
+                if (tid < 64u) s1 += src.v[base4 + tid + 128u];
+            }
+        }
+        s0 *= scale;
+        s1 *= scale;
+        float acc = subgroupAdd(dot(s0, s0) + dot(s1, s1));
+        if (lane == 0u) vpn_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = vpn_partial[0] + vpn_partial[1] + vpn_partial[2] + vpn_partial[3];
+            vpn_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = vpn_inv;
+        const vec4 o0 = s0 * inv;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        if (want_f32 != 0u) outf.v[tid] = o0;
+        if (tid < 64u) {
+            const vec4 o1 = s1 * inv;
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+            if (want_f32 != 0u) outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = vec4(0.0);
+        for (uint dy = 0u; dy < merge; dy++) {
+            const uint row_off = patch_base + (oy * merge + dy) * grid_w + ox * merge;
+            for (uint dx = 0u; dx < merge; dx++) {
+                v += src.v[(row_off + dx) * H4 + i];
+            }
+        }
+        v *= scale;
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) vpn_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = vpn_partial[0] + vpn_partial[1] + vpn_partial[2] + vpn_partial[3];
+        vpn_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = vpn_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = vec4(0.0);
+        for (uint dy = 0u; dy < merge; dy++) {
+            const uint row_off = patch_base + (oy * merge + dy) * grid_w + ox * merge;
+            for (uint dx = 0u; dx < merge; dx++) {
+                v += src.v[(row_off + dx) * H4 + i];
+            }
+        }
+        const vec4 o = (v * scale) * inv;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5. Audio (gemma4a): SSCP 3x3 stride-2 pad-1 Conv2D + per-channel mean-subtracted
+//    LayerNorm (weight only, no bias) + ReLU -> F32 (and optionally BF16).
+// Grid (F_out, T_out, 1), 128 threads.
+// Buffers: 0 x_f32 [T_in, F_in, C_in], 1 conv_w [C_out, C_in, 3, 3], 2 norm_w [C_out],
+//          3 out_f32 [T_out, F_out, C_out], 4 out_bf16 [T_out, F_out, C_out].
+// Params: 5 T_in, 6 F_in, 7 C_in, 8 C_out, 9 eps (f32), 10 want_bf16 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_sscp_conv2d
+shared float sscp_in[128];
+shared float sscp_partial[4];
+shared float sscp_mean;
+shared float sscp_inv;
+
+void main() {
+    const uint of = gl_WorkGroupID.x;
+    const uint ot = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint T_in = arg_u32(5);
+    const uint F_in = arg_u32(6);
+    const uint C_in = arg_u32(7);
+    const uint C_out = arg_u32(8);
+    const float eps = arg_f32(9);
+    const uint want_bf16 = arg_u32(10);
+    const uint F_out = (F_in - 1u) / 2u + 1u;
+
+    F32 xin = F32(arg(0));
+    F32 cw = F32(arg(1));
+    float acc = 0.0;
+
+    for (uint kt = 0u; kt < 3u; kt++) {
+        const int ti = int(2u * ot) - 1 + int(kt);
+        for (uint kf = 0u; kf < 3u; kf++) {
+            const int fi = int(2u * of) - 1 + int(kf);
+            const bool inside = ti >= 0 && ti < int(T_in) && fi >= 0 && fi < int(F_in);
+            if (C_in <= 128u) {
+                if (tid < C_in) {
+                    sscp_in[tid] = inside
+                        ? xin.v[((uint(ti) * F_in + uint(fi)) * C_in) + tid]
+                        : 0.0;
+                }
+                barrier();
+                if (tid < C_out) {
+                    const uint w_base = ((tid * C_in) * 3u + kt) * 3u + kf;
+                    float s = 0.0;
+                    for (uint ic = 0u; ic < C_in; ic++) {
+                        s += sscp_in[ic] * cw.v[w_base + ic * 9u];
+                    }
+                    acc += s;
+                }
+                barrier();
+            } else if (tid < C_out && inside) {
+                const uint x_base = ((uint(ti) * F_in + uint(fi)) * C_in);
+                const uint w_base = ((tid * C_in) * 3u + kt) * 3u + kf;
+                for (uint ic = 0u; ic < C_in; ic++) {
+                    acc += xin.v[x_base + ic] * cw.v[w_base + ic * 9u];
+                }
+            }
+        }
+    }
+
+    // Per-channel LayerNorm (mean subtracted, eps, weight only, NO bias) + ReLU.
+    const float active_v = (tid < C_out) ? acc : 0.0;
+    const float psum = subgroupAdd(active_v);
+    if (lane == 0u) sscp_partial[sg] = psum;
+    barrier();
+    if (tid == 0u) {
+        const float tot = sscp_partial[0] + sscp_partial[1] + sscp_partial[2] + sscp_partial[3];
+        sscp_mean = tot / float(C_out);
+    }
+    barrier();
+
+    const float diff = (tid < C_out) ? (acc - sscp_mean) : 0.0;
+    const float psq = subgroupAdd(diff * diff);
+    if (lane == 0u) sscp_partial[sg] = psq;
+    barrier();
+    if (tid == 0u) {
+        const float tot = sscp_partial[0] + sscp_partial[1] + sscp_partial[2] + sscp_partial[3];
+        sscp_inv = inversesqrt(tot / float(C_out) + eps);
+    }
+    barrier();
+
+    if (tid < C_out) {
+        const float nw = F32(arg(2)).v[tid];
+        const float val = max(diff * sscp_inv * nw, 0.0);
+        const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out) + uint64_t(tid);
+        F32(arg(3) + 4u * out_off).v[0] = val;
+        if (want_bf16 != 0u) {
+            BF16(arg(4) + 2u * out_off).v[0] = eg2_bf16(val);
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 6. Audio (gemma4a): weighted/unweighted RMSNorm + input clamp -> BF16 (+ F32).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x_f32 [M, H], 1 w_f32 [H], 2 out_bf16, 3 out_f32.
+// Params: 4 H, 5 eps (f32), 6 cmin (f32), 7 cmax (f32), 8 use_w (u32), 9 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_rmsnorm_clamp
+shared float rc_partial[4];
+shared float rc_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(4);
+    const float eps = arg_f32(5);
+    const float cmin = arg_f32(6);
+    const float cmax = arg_f32(7);
+    const uint use_w = arg_u32(8);
+    const uint want_f32 = arg_u32(9);
+    const uint H4 = H >> 2u;
+
+    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 w = F32x4(arg(1));
+    const uint64_t outb_addr = arg(2) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 256u) {
+        const vec4 x0 = x.v[tid];
+        const vec4 x1 = x.v[tid + 128u];
+        float acc = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+        if (lane == 0u) rc_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = rc_partial[0] + rc_partial[1] + rc_partial[2] + rc_partial[3];
+            rc_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = rc_inv;
+        vec4 o0 = x0 * inv;
+        vec4 o1 = x1 * inv;
+        if (use_w != 0u) {
+            o0 *= w.v[tid];
+            o1 *= w.v[tid + 128u];
+        }
+        o0 = clamp(o0, vec4(cmin), vec4(cmax));
+        o1 = clamp(o1, vec4(cmin), vec4(cmax));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        const vec4 v = x.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) rc_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        const float tot = rc_partial[0] + rc_partial[1] + rc_partial[2] + rc_partial[3];
+        rc_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = rc_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 o = x.v[i] * inv;
+        if (use_w != 0u) o *= w.v[i];
+        o = clamp(o, vec4(cmin), vec4(cmax));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 7. Audio (gemma4a): clamp(silu(clamp(x, out_min, out_max)), inp_min, inp_max)
+//    -> out_bf16 (and optionally out_f32).
+// Grid::Threads (D, M, 1), 256 threads.
+// Buffers: 0 x_f32, 1 out_bf16, 2 out_f32.
+// Params: 3 D, 4 M, 5 out_min, 6 out_max, 7 inp_min, 8 inp_max, 9 want_f32.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_clamp_silu_clamp
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint D = arg_u32(3);
+    const uint want_f32 = arg_u32(9);
+    const uint64_t idx = uint64_t(row) * uint64_t(D) + uint64_t(col);
+    float v = clamp(F32(arg(0) + 4u * idx).v[0], arg_f32(5), arg_f32(6));
+    v = clamp(eg2_silu(v), arg_f32(7), arg_f32(8));
+    BF16(arg(1) + 2u * idx).v[0] = eg2_bf16(v);
+    if (want_f32 != 0u) F32(arg(2) + 4u * idx).v[0] = v;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 8. Audio (gemma4a): sub-layer clamp + optional post_norm + scaled residual add
+//    + optional output RMSNorm (ln2) -> x_f32 (inout) + optional out_bf16.
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 sub_f32, 1 post_w, 2 out_w, 3 x_f32 (inout), 4 out_bf16.
+// Params: 5 H, 6 eps, 7 sub_min, 8 sub_max, 9 res_scale,
+//         10 use_post_norm, 11 use_out_norm, 12 want_bf16.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_post_res
+shared float apr_partial[4];
+shared float apr_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(5);
+    const float eps = arg_f32(6);
+    const float sub_min = arg_f32(7);
+    const float sub_max = arg_f32(8);
+    const float res_scale = arg_f32(9);
+    const uint use_post = arg_u32(10);
+    const uint use_out = arg_u32(11);
+    const uint want_bf16 = arg_u32(12);
+    const uint H4 = H >> 2u;
+
+    F32x4 sub = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 pw = F32x4(arg(1));
+    F32x4 ow = F32x4(arg(2));
+    F32x4 x = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
+    const uint64_t outb_addr = arg(4) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+
+    if (H4 == 256u) {
+        vec4 s0 = clamp(sub.v[tid], vec4(sub_min), vec4(sub_max));
+        vec4 s1 = clamp(sub.v[tid + 128u], vec4(sub_min), vec4(sub_max));
+        if (use_post != 0u) {
+            const float acc = subgroupAdd(dot(s0, s0) + dot(s1, s1));
+            if (lane == 0u) apr_partial[sg] = acc;
+            barrier();
+            if (tid == 0u) {
+                const float tot = apr_partial[0] + apr_partial[1] + apr_partial[2] + apr_partial[3];
+                apr_inv = inversesqrt(tot / float(H) + eps);
+            }
+            barrier();
+            const float inv = apr_inv;
+            s0 = (s0 * inv) * pw.v[tid];
+            s1 = (s1 * inv) * pw.v[tid + 128u];
+        }
+        vec4 res0 = x.v[tid] + res_scale * s0;
+        vec4 res1 = x.v[tid + 128u] + res_scale * s1;
+        if (use_out != 0u) {
+            const float acc2 = subgroupAdd(dot(res0, res0) + dot(res1, res1));
+            if (lane == 0u) apr_partial[sg] = acc2;
+            barrier();
+            if (tid == 0u) {
+                const float tot = apr_partial[0] + apr_partial[1] + apr_partial[2] + apr_partial[3];
+                apr_inv = inversesqrt(tot / float(H) + eps);
+            }
+            barrier();
+            const float inv2 = apr_inv;
+            res0 = (res0 * inv2) * ow.v[tid];
+            res1 = (res1 * inv2) * ow.v[tid + 128u];
+        }
+        x.v[tid] = res0;
+        x.v[tid + 128u] = res1;
+        if (want_bf16 != 0u) {
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, res0)
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, res1)
+        }
+        return;
+    }
+
+    float inv1 = 1.0;
+    if (use_post != 0u) {
+        float acc = 0.0;
+        for (uint i = tid; i < H4; i += 128u) {
+            const vec4 v = clamp(sub.v[i], vec4(sub_min), vec4(sub_max));
+            acc += dot(v, v);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) apr_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = apr_partial[0] + apr_partial[1] + apr_partial[2] + apr_partial[3];
+            apr_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        inv1 = apr_inv;
+    }
+
+    float acc2 = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = clamp(sub.v[i], vec4(sub_min), vec4(sub_max));
+        if (use_post != 0u) v = (v * inv1) * pw.v[i];
+        const vec4 res = x.v[i] + res_scale * v;
+        x.v[i] = res;
+        if (use_out != 0u) {
+            acc2 += dot(res, res);
+        } else if (want_bf16 != 0u) {
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, i, res)
+        }
+    }
+    if (use_out != 0u) {
+        acc2 = subgroupAdd(acc2);
+        if (lane == 0u) apr_partial[sg] = acc2;
+        barrier();
+        if (tid == 0u) {
+            const float tot = apr_partial[0] + apr_partial[1] + apr_partial[2] + apr_partial[3];
+            apr_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv2 = apr_inv;
+        for (uint i = tid; i < H4; i += 128u) {
+            const vec4 o = (x.v[i] * inv2) * ow.v[i];
+            x.v[i] = o;
+            if (want_bf16 != 0u) EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 9. Audio (gemma4a): clamped GLU over [M, 2*H] -> [M, H] F32.
+// Grid::Threads (H, M, 1), 256 threads.
+// Buffers: 0 x_f32 [M, 2*H], 1 out_f32 [M, H].
+// Params: 2 H, 3 M, 4 cmin (f32), 5 cmax (f32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_clamp_glu
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint H = arg_u32(2);
+    const float cmin = arg_f32(4);
+    const float cmax = arg_f32(5);
+    const uint64_t row2 = uint64_t(row) * uint64_t(2u * H) + uint64_t(col);
+    const float a = clamp(F32(arg(0) + 4u * row2).v[0], cmin, cmax);
+    const float b = clamp(F32(arg(0) + 4u * (row2 + uint64_t(H))).v[0], cmin, cmax);
+    const float gate = 1.0 / (1.0 + exp(-clamp(b, -80.0, 80.0)));
+    F32(arg(1) + 4u * (uint64_t(row) * uint64_t(H) + uint64_t(col))).v[0] = a * gate;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 10. Audio (gemma4a): causal depthwise Conv1D (k=5, left-pad 4 zeros)
+//     followed by RMSNorm(norm_conv_w) + SiLU + clamp -> BF16 (+ F32).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x_f32 [M, H], 1 conv_w [5, H] (stride 5 per channel),
+//          2 norm_w [H], 3 out_bf16, 4 out_f32.
+// Params: 5 H, 6 M, 7 eps, 8 inp_min, 9 inp_max, 10 want_f32.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_conv_dw5_norm_silu
+shared float cdw_partial[4];
+shared float cdw_inv;
+
+vec4 cdw_conv5_vec4(F32x4 x, F32 w, uint H4, uint t, uint i) {
+    vec4 acc = vec4(0.0);
+    const uint c = 4u * i;
+    [[unroll]] for (uint j = 0u; j < 5u; j++) {
+        if (t + j >= 4u) {
+            const uint k = t + j - 4u;
+            const vec4 xv = x.v[k * H4 + i];
+            const vec4 wv = vec4(
+                w.v[c * 5u + j],
+                w.v[(c + 1u) * 5u + j],
+                w.v[(c + 2u) * 5u + j],
+                w.v[(c + 3u) * 5u + j]
+            );
+            acc += xv * wv;
+        }
+    }
+    return acc;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(5);
+    const float eps = arg_f32(7);
+    const float inp_min = arg_f32(8);
+    const float inp_max = arg_f32(9);
+    const uint want_f32 = arg_u32(10);
+    const uint H4 = H >> 2u;
+
+    F32x4 x = F32x4(arg(0));
+    F32 cw = F32(arg(1));
+    F32x4 nw = F32x4(arg(2));
+    const uint64_t outb_addr = arg(3) + 2u * uint64_t(t) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(4) + 4u * uint64_t(t) * uint64_t(H));
+
+    if (H4 == 256u) {
+        const vec4 y0 = cdw_conv5_vec4(x, cw, H4, t, tid);
+        const vec4 y1 = cdw_conv5_vec4(x, cw, H4, t, tid + 128u);
+        const float acc = subgroupAdd(dot(y0, y0) + dot(y1, y1));
+        if (lane == 0u) cdw_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = cdw_partial[0] + cdw_partial[1] + cdw_partial[2] + cdw_partial[3];
+            cdw_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = cdw_inv;
+        vec4 o0 = (y0 * inv) * nw.v[tid];
+        vec4 o1 = (y1 * inv) * nw.v[tid + 128u];
+        o0 = vec4(eg2_silu(o0.x), eg2_silu(o0.y), eg2_silu(o0.z), eg2_silu(o0.w));
+        o1 = vec4(eg2_silu(o1.x), eg2_silu(o1.y), eg2_silu(o1.z), eg2_silu(o1.w));
+        o0 = clamp(o0, vec4(inp_min), vec4(inp_max));
+        o1 = clamp(o1, vec4(inp_min), vec4(inp_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        const vec4 y = cdw_conv5_vec4(x, cw, H4, t, i);
+        acc += dot(y, y);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) cdw_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        const float tot = cdw_partial[0] + cdw_partial[1] + cdw_partial[2] + cdw_partial[3];
+        cdw_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = cdw_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 o = (cdw_conv5_vec4(x, cw, H4, t, i) * inv) * nw.v[i];
+        o = vec4(eg2_silu(o.x), eg2_silu(o.y), eg2_silu(o.z), eg2_silu(o.w));
+        o = clamp(o, vec4(inp_min), vec4(inp_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 11. Audio (gemma4a): fused local causal RPE self-attention (head_dim = 128,
+//     window 0 <= t - k < max_past, softcap = 50.0, per-dim Q scale, K scale,
+//     Q/K/V output clamps and attn_out input clamp).
+// Grid (M, n_head, 1), 32 threads (1 subgroup per (t, head), 4 dims/lane).
+// Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 rpe_k_f32 [max_past+1, n_head*128],
+//          4 per_dim_scale [128], 5 out_bf16, 6 out_f32.
+// Params: 7 n_head, 8 max_past, 9 q_scale, 10 k_scale, 11 softcap,
+//         12 q_min, 13 q_max, 14 k_min, 15 k_max, 16 v_min, 17 v_max,
+//         18 o_min, 19 o_max, 20 want_f32.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_attn_rpe_128
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_head = arg_u32(7);
+    const uint max_past = arg_u32(8);
+    const float q_scale = arg_f32(9);
+    const float k_scale = arg_f32(10);
+    const float softcap = arg_f32(11);
+    const vec4 qmin = vec4(arg_f32(12));
+    const vec4 qmax = vec4(arg_f32(13));
+    const vec4 kmin = vec4(arg_f32(14));
+    const vec4 kmax = vec4(arg_f32(15));
+    const vec4 vmin = vec4(arg_f32(16));
+    const vec4 vmax = vec4(arg_f32(17));
+    const vec4 omin = vec4(arg_f32(18));
+    const vec4 omax = vec4(arg_f32(19));
+    const uint want_f32 = arg_u32(20);
+
+    const uint H4 = n_head * 32u;
+    const uint h4 = h * 32u + lane;
+    F32x4 qbuf = F32x4(arg(0));
+    F32x4 kbuf = F32x4(arg(1));
+    F32x4 vbuf = F32x4(arg(2));
+    F32x4 rbuf = F32x4(arg(3));
+    F32x4 pds = F32x4(arg(4));
+
+    const vec4 qv = clamp(qbuf.v[t * H4 + h4], qmin, qmax) * (q_scale * pds.v[lane]);
+
+    const uint k_lo = (t + 1u > max_past) ? (t + 1u - max_past) : 0u;
+    const uint k_hi = t;
+
+    vec4 acc = vec4(0.0);
+    float mx = -1.0 / 0.0;
+    float sum = 0.0;
+
+    for (uint k = k_lo; k <= k_hi; k++) {
+        const uint d = t - k;
+        const vec4 kv = clamp(kbuf.v[k * H4 + h4], kmin, kmax) * k_scale;
+        const vec4 rv = rbuf.v[(max_past - d) * H4 + h4];
+        float sc = subgroupAdd(dot(qv, kv + rv));
+        sc = softcap * eg2_tanh_safe(sc / softcap);
+
+        const float new_mx = max(mx, sc);
+        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
+        const float p = exp(sc - new_mx);
+        sum = sum * alpha + p;
+        mx = new_mx;
+
+        const vec4 vv = clamp(vbuf.v[k * H4 + h4], vmin, vmax);
+        acc = acc * alpha + p * vv;
+    }
+
+    const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+    const vec4 res = clamp(acc * inv, omin, omax);
+    const uint64_t out_off = (uint64_t(t) * uint64_t(n_head) + uint64_t(h)) * 128u;
+    const uint64_t outb_addr = arg(5) + 2u * out_off;
+    U32x2(outb_addr).v[lane] = eg2_bf16_words(res);
+    if (want_f32 != 0u) {
+        F32x4(arg(6) + 4u * out_off).v[lane] = res;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 12. Audio (gemma4a): add F32 bias [D] then unweighted RMSNorm(eps) -> BF16 (+ F32).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x_f32 [M, D], 1 bias_f32 [D], 2 out_bf16, 3 out_f32.
+// Params: 4 D, 5 eps, 6 want_f32.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_bias_rmsnorm
+shared float abr_partial[4];
+shared float abr_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint D = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint want_f32 = arg_u32(6);
+    const uint D4 = D >> 2u;
+
+    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(D));
+    F32x4 b = F32x4(arg(1));
+    const uint64_t outb_addr = arg(2) + 2u * uint64_t(r) * uint64_t(D);
+    const bool b_aligned = (D & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(D));
+
+    float acc = 0.0;
+    for (uint i = tid; i < D4; i += 128u) {
+        const vec4 v = x.v[i] + b.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) abr_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        const float tot = abr_partial[0] + abr_partial[1] + abr_partial[2] + abr_partial[3];
+        abr_inv = inversesqrt(tot / float(D) + eps);
+    }
+    barrier();
+    const float inv = abr_inv;
+    for (uint i = tid; i < D4; i += 128u) {
+        const vec4 o = (x.v[i] + b.v[i]) * inv;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif

@@ -7,6 +7,7 @@ pub mod attention;
 pub mod deepseek4;
 pub mod elementwise;
 pub mod embeddinggemma2;
+pub mod embeddinggemma2_mm;
 pub mod gdn;
 pub mod gemm;
 pub mod gemma4;

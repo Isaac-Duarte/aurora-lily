@@ -2190,6 +2190,9 @@ struct EmbedFront {
     // shortcut: media requests run one at a time, with only CPU time bounding
     // a decode; budget decoded bytes instead if they need to overlap.
     media: Mutex<()>,
+    /// The longest sequence the loaded model takes; the engine lowers it
+    /// before it is ready.
+    max_seq: Arc<AtomicUsize>,
 }
 
 fn refuse_embed_queued(
@@ -2309,7 +2312,9 @@ fn run_embeddings(
     cfg.context_length = cfg.context_length.min(options.max_seq).min(32_768);
     ensure!(cfg.context_length > 1, "max_seq must be at least 2");
 
+    let max_seq = Arc::new(AtomicUsize::new(cfg.context_length));
     let engine_thread = {
+        let max_seq = max_seq.clone();
         let model_path = model_path.to_path_buf();
         let mmproj_engine = mmproj_path.clone();
         let cfg_engine = cfg.clone();
@@ -2391,6 +2396,7 @@ fn run_embeddings(
                     false,
                 );
                 let _ = crate::metal::profile::take();
+                max_seq.fetch_min(model.cfg.context_length, Ordering::AcqRel);
                 lifecycle.set(State::Ready);
                 if let Some(ref p) = mmproj_engine {
                     eprintln!(
@@ -2578,6 +2584,7 @@ fn run_embeddings(
         signals.spawn_handler(move |signal| {
             if shutdown.requested() {
                 eprintln!("second {signal}: exiting now");
+                crate::embeddinggemma2::media::remove_temp_media();
                 std::process::exit(130);
             }
             eprintln!("{signal}: stopping embedding server");
@@ -2611,6 +2618,7 @@ fn run_embeddings(
         max_body,
         bodies: BodyBudget::new(max_body.saturating_mul(BODIES_IN_FLIGHT)),
         media: Mutex::new(()),
+        max_seq: max_seq.clone(),
     });
     for stream in listener.incoming() {
         if shutdown.requested() {
@@ -2643,8 +2651,59 @@ fn run_embeddings(
     while connections.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // A decode that outlasted the drain would leave its client's bytes behind.
+    crate::embeddinggemma2::media::remove_temp_media();
     eprintln!("stopped");
     Ok(())
+}
+
+/// Prepares the request and has the engine embed it. The media lock lives
+/// only here, so no client's reading of an answer holds it.
+fn answer_embedding(
+    front: &EmbedFront,
+    request: &mut http::Request,
+    held: BodyHeld<'_>,
+) -> std::result::Result<Value, EmbedError> {
+    let refused = |status, kind, why: &str| (status, kind, why.to_owned());
+    let mut media = None;
+    let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
+        .context("parsing the embedding request")
+        .and_then(|r| {
+            media = r.may_decode_media().then(|| {
+                front.media.lock().unwrap_or_else(|poison| poison.into_inner())
+            });
+            // A request that waited through a shutdown decodes nothing.
+            ensure!(!front.shutdown.requested(), "the server is shutting down");
+            let mut cfg = front.cfg.clone();
+            cfg.context_length = front.max_seq.load(Ordering::Acquire);
+            api::prepare_embedding(r, &front.tokenizer, &cfg, &front.mm)
+        });
+    release_body(request, held);
+    if front.shutdown.requested() {
+        return Err(refused(503, "server_error", "the server is shutting down"));
+    }
+    let prepared =
+        parsed.map_err(|error| (400, "invalid_request_error", format!("{error:#}")))?;
+    let format = prepared.format;
+    let prompt_tokens = prepared.prompt_tokens;
+    let full =
+        || refused(503, "server_error", "the request queue is full; retry later");
+    let stopped = || refused(500, "server_error", "engine stopped");
+    let (tx, rx) = mpsc::channel();
+    if !front.queue.admit() {
+        return Err(full());
+    }
+    if let Err(error) =
+        front.jobs.try_send(EmbedCmd::Job(EmbedJob { prepared, reply: tx }))
+    {
+        front.queue.left();
+        return Err(match error {
+            TrySendError::Full(_) => full(),
+            TrySendError::Disconnected(_) => stopped(),
+        });
+    }
+    let vectors = rx.recv().map_err(|_| stopped())??;
+    Ok(api::embedding_response(front.model_id, vectors, format, prompt_tokens))
 }
 
 fn handle_embed(front: &EmbedFront, stream: TcpStream) {
@@ -2752,74 +2811,10 @@ fn handle_embed(front: &EmbedFront, stream: TcpStream) {
                     return;
                 }
             };
-            let mut media = None;
-            let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
-                .context("parsing the embedding request")
-                .and_then(|r| {
-                    media = r.may_decode_media().then(|| {
-                        front.media.lock().unwrap_or_else(|poison| poison.into_inner())
-                    });
-                    api::prepare_embedding(r, &front.tokenizer, &front.cfg, &front.mm)
-                });
-            release_body(&mut request, held);
-            let prepared = match parsed {
-                Ok(p) => p,
-                Err(error) => {
-                    refuse(
-                        stream,
-                        &what,
-                        400,
-                        "invalid_request_error",
-                        format!("{error:#}"),
-                    );
-                    return;
-                }
-            };
-            let format = prepared.format;
-            let prompt_tokens = prepared.prompt_tokens;
-            let (tx, rx) = mpsc::channel();
-            if !front.queue.admit() {
-                refuse(
-                    stream,
-                    &what,
-                    503,
-                    "server_error",
-                    "the request queue is full; retry later",
-                );
-                return;
-            }
-            match front.jobs.try_send(EmbedCmd::Job(EmbedJob { prepared, reply: tx })) {
-                Ok(()) => match rx.recv() {
-                    Ok(Ok(vecs)) => send_json(
-                        stream,
-                        200,
-                        &api::embedding_response(
-                            front.model_id,
-                            vecs,
-                            format,
-                            prompt_tokens,
-                        ),
-                    ),
-                    Ok(Err((status, kind, msg))) => {
-                        refuse(stream, &what, status, kind, msg)
-                    }
-                    Err(_) => {
-                        refuse(stream, &what, 500, "server_error", "engine stopped")
-                    }
-                },
-                Err(TrySendError::Full(_)) => {
-                    front.queue.left();
-                    refuse(
-                        stream,
-                        &what,
-                        503,
-                        "server_error",
-                        "the request queue is full; retry later",
-                    );
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    front.queue.left();
-                    refuse(stream, &what, 500, "server_error", "engine stopped");
+            match answer_embedding(front, &mut request, held) {
+                Ok(response) => send_json(stream, 200, &response),
+                Err((status, kind, why)) => {
+                    refuse(stream, &what, status, kind, why);
                 }
             }
         }

@@ -15,7 +15,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -41,6 +42,10 @@ const MAX_VIDEO_RAW_BYTES: usize = 1 << 30;
 const WAV_RATES: std::ops::RangeInclusive<u32> = 8_000..=384_000;
 /// CPU seconds one `ffmpeg` run may spend.
 const FFMPEG_CPU_SECONDS: &str = "120";
+/// Wall-clock time after which a child is killed: one that waits rather than
+/// computes would otherwise never end.
+const CHILD_WALL: Duration = Duration::from_secs(180);
+const PROBE_BYTES: usize = 1 << 20;
 /// Demuxers that read only the file they are given. Manifests (DASH, HLS,
 /// concat) name other files, which a client's bytes must not reach.
 const FFMPEG_FORMATS: &str = "mov,matroska,ogg,mp3,flac,wav,aac,avi,mpeg,mpegts,mpegvideo,gif,\
@@ -325,6 +330,15 @@ fn run_bounded(mut cmd: Command, limit: usize, what: &str) -> Result<Vec<u8>> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("running ffmpeg for {what}"))?;
+    let pid = child.id() as libc::pid_t;
+    let (done, finished) = mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(CHILD_WALL) == Err(RecvTimeoutError::Timeout) {
+            // SAFETY: the child is not reaped until this thread is joined, so
+            // `pid` still names it.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    });
     let mut stderr = child.stderr.take().context("ffmpeg stderr")?;
     // Drained beside stdout, so a noisy child cannot block on a full pipe.
     let errors = std::thread::spawn(move || {
@@ -343,6 +357,8 @@ fn run_bounded(mut cmd: Command, limit: usize, what: &str) -> Result<Vec<u8>> {
     if read.is_err() || out.len() > limit {
         let _ = child.kill();
     }
+    drop(done);
+    let _ = watchdog.join();
     let status = child.wait().context("waiting for ffmpeg")?;
     let errors = errors.join().unwrap_or_default();
     read.context("reading ffmpeg output")?;
@@ -758,6 +774,22 @@ pub fn format_video_timestamp(sec: f64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
+const TEMP_PREFIX: &str = "lily_eg2_media_";
+
+/// Removes this process's temporary media files: at exit, those of decodes
+/// that will not finish.
+pub fn remove_temp_media() {
+    let mine = format!("{TEMP_PREFIX}{}_", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&mine) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 struct TempMediaFile {
     path: PathBuf,
 }
@@ -770,7 +802,7 @@ impl TempMediaFile {
         let nanos =
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let path = std::env::temp_dir()
-            .join(format!("lily_eg2_media_{}_{id}_{nanos}.{ext}", std::process::id(),));
+            .join(format!("{TEMP_PREFIX}{}_{id}_{nanos}.{ext}", std::process::id(),));
         // Client media: owner-only, and never through a file already there.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -803,19 +835,14 @@ pub fn decode_video(
     ensure!(!bytes.is_empty(), "video data is empty");
     let tmp = TempMediaFile::write_new(bytes, "bin")?;
 
-    let probe = ff("ffprobe")
+    let mut probe = ff("ffprobe");
+    probe
         .args(["-print_format", "json", "-show_streams", "-show_format"])
-        .arg(&tmp.path)
-        .output()
-        .context("running ffprobe to inspect video")?;
-    ensure!(
-        probe.status.success(),
-        "ffprobe failed: {}",
-        String::from_utf8_lossy(&probe.stderr).trim()
-    );
+        .arg(&tmp.path);
+    let probed = run_bounded(probe, PROBE_BYTES, "video probe")?;
 
     let info: serde_json::Value =
-        serde_json::from_slice(&probe.stdout).context("parsing ffprobe JSON")?;
+        serde_json::from_slice(&probed).context("parsing ffprobe JSON")?;
     let streams = info
         .get("streams")
         .and_then(|v| v.as_array())
@@ -1015,7 +1042,8 @@ fn run_ffmpeg_raw_frames(
 
 fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbImage> {
     let tmp = TempMediaFile::write_new(bytes, "img")?;
-    let probe = ff("ffprobe")
+    let mut probe = ff("ffprobe");
+    probe
         .args([
             "-select_streams",
             "v:0",
@@ -1024,15 +1052,10 @@ fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbIma
             "-of",
             "csv=p=0:s=x",
         ])
-        .arg(&tmp.path)
-        .output()
-        .context("probing image with ffprobe")?;
-    ensure!(
-        probe.status.success(),
-        "unsupported or corrupt image: {}",
-        String::from_utf8_lossy(&probe.stderr).trim()
-    );
-    let dims = String::from_utf8_lossy(&probe.stdout);
+        .arg(&tmp.path);
+    let probed = run_bounded(probe, PROBE_BYTES, "image probe")
+        .context("unsupported or corrupt image")?;
+    let dims = String::from_utf8_lossy(&probed);
     let (w_s, h_s) = dims
         .trim()
         .split_once('x')

@@ -507,6 +507,10 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
         serde_json::json!({"input": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}],
             "video_max_frames": 128, "video_max_soft_tokens": 1120}),
         serde_json::json!({"input": vec!["a"; 2049]}),
+        // Content parts count over the whole request, media parts fewer.
+        serde_json::json!({"input": vec![serde_json::json!({"type": "text", "text": "a"}); 2049]}),
+        serde_json::json!({"image_max_soft_tokens": 1, "input":
+            vec![serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}); 129]}),
         serde_json::json!({"input": vec![[2u32]; 2049]}),
         // Media past the per-request token budget stops at the part that crosses it.
         serde_json::json!({"image_max_soft_tokens": 1120, "input":

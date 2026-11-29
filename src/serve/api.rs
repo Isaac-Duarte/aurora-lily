@@ -1513,6 +1513,42 @@ const MAX_REQUEST_MEDIA_TOKENS: usize = 32_768;
 /// Items in one `input` array (OpenAI's limit).
 const MAX_REQUEST_ITEMS: usize = 2048;
 
+/// Image, audio and video parts in one request: each costs a decode, during
+/// which other media requests wait.
+const MAX_REQUEST_MEDIA_PARTS: usize = 128;
+
+/// Bounds the content parts over all items, before any is decoded.
+fn ensure_part_counts(input: &EmbeddingInput) -> Result<()> {
+    let lists: Vec<&[EmbeddingContentPart]> = match input {
+        EmbeddingInput::ContentObj(obj) => vec![&obj.content],
+        EmbeddingInput::Parts(parts) => vec![parts],
+        EmbeddingInput::MixedBatch(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                EmbeddingBatchItem::Text(_) => None,
+                EmbeddingBatchItem::ContentObj(obj) => Some(obj.content.as_slice()),
+                EmbeddingBatchItem::Parts(parts) => Some(parts.as_slice()),
+            })
+            .collect(),
+        _ => return Ok(()),
+    };
+    let parts: usize = lists.iter().map(|l| l.len()).sum();
+    ensure!(
+        parts <= MAX_REQUEST_ITEMS,
+        "the request has more than {MAX_REQUEST_ITEMS} content parts"
+    );
+    let media = lists
+        .iter()
+        .flat_map(|l| l.iter())
+        .filter(|p| !matches!(p.kind.as_str(), "text" | "input_text"))
+        .count();
+    ensure!(
+        media <= MAX_REQUEST_MEDIA_PARTS,
+        "the request has more than {MAX_REQUEST_MEDIA_PARTS} media parts"
+    );
+    Ok(())
+}
+
 fn ensure_item_count(n: usize) -> Result<()> {
     ensure!(n <= MAX_REQUEST_ITEMS, "input has more than {MAX_REQUEST_ITEMS} items");
     Ok(())
@@ -1637,6 +1673,7 @@ pub fn prepare_embedding(
     let (format, dimensions, normalize) = validate_embedding_header(&request, cfg)?;
     let (image_max_soft, video_opts) = resolve_mm_options(&request, mm)?;
 
+    ensure_part_counts(&request.input)?;
     let mut media_left = MAX_REQUEST_MEDIA_TOKENS;
     let (kind, prompt_tokens) = match request.input {
         EmbeddingInput::Single(s) => {

@@ -114,6 +114,13 @@ impl PackedBatch {
     }
 }
 
+/// The longest sequence without matrix units: a global layer's scalar
+/// attention is one dispatch, quadratic in the length, and the driver gives a
+/// job about 2 s.
+// shortcut: not measured on such a GPU; split the dispatch by rows, or raise
+// this once a run on one shows the room.
+pub const MAX_SEQ_WITHOUT_MATRIX_UNITS: usize = 4096;
+
 /// Reusable GPU scratch workspace that grows lazily to fit larger batches.
 pub struct Scratch {
     pub max_tokens: usize,
@@ -260,9 +267,12 @@ impl EmbeddingGemma2Model {
         mmproj_path: Option<&Path>,
     ) -> Result<Self> {
         let gguf = Gguf::open(path)?;
-        let cfg = Config::from_gguf(&gguf)?;
+        let mut cfg = Config::from_gguf(&gguf)?;
         schema::validate_gguf(&cfg, &gguf)?;
         let tokenizer = EmbeddingTokenizer::from_gguf(&gguf, &cfg)?;
+        if !ctx.matrix_units() {
+            cfg.context_length = cfg.context_length.min(MAX_SEQ_WITHOUT_MATRIX_UNITS);
+        }
         let mapped = Mapped::map(ctx, &gguf)?;
         let mmproj = match mmproj_path {
             Some(mp) => Some(MmProj::load(ctx, mp, cfg.hidden)?),

@@ -831,3 +831,30 @@ fn a_mixed_projection_group_reads_only_the_inputs_it_asked_for() {
         }
     }
 }
+
+#[test]
+fn rows_a_gemv_refuses_take_the_gemm_on_both_sides_of_the_gemv_limit() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(13);
+    // 768 is 24 tasks of 32: the vision tower's width.
+    let (k, n, ty) = (768usize, 256usize, GgmlType::Q4K);
+    let raw = random_blocks(&mut rng, ty, n * k);
+    let w = glm53::QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+    let cpu = deq(&raw, ty, n * k);
+    let abs = |v: &[f32]| v.iter().map(|a| a.abs()).collect::<Vec<_>>();
+    for m in [1, glm53::GEMV_MAX_ROWS, glm53::GEMV_MAX_ROWS + 1] {
+        let x = bf16_round_vec(&f32s(&mut rng, m * k, -1.0, 1.0));
+        let xf = Tensor::from_f32(&ctx, &x, &[m, k]).unwrap();
+        let xb = bf16_tensor(&ctx, &x, &[m, k]);
+        let y = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        proj_sets(&ctx, &pass, &xf, &xb, &[(&w, &y)], m).unwrap();
+        pass.commit_wait().unwrap();
+        // The GEMM's operands are rounded, so its error follows the terms.
+        let (got, want) = (y.to_f32().unwrap(), matmul_f32(&cpu, &x, m, k, n));
+        let bound = matmul_f32(&abs(&cpu), &abs(&x), m, k, n);
+        for ((g, e), b) in got.iter().zip(&want).zip(&bound) {
+            assert!((g - e).abs() <= b * 2f32.powi(-8) + 1e-6, "{g} vs {e}, terms {b}");
+        }
+    }
+}

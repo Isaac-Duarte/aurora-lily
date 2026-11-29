@@ -228,6 +228,104 @@ pub fn qkv_rope(
     )
 }
 
+/// Work one job of scalar attention may carry, in query rows x keys x heads x
+/// `max(head_dim, 128)` (below 128 the per-key loop, not the head width,
+/// sets the cost). The kernel driver gives a GPU job about 2 s, and the
+/// scalar kernel's cost per row is linear in the keys it reads, so a global
+/// layer or a large image is quadratic in its length. An M1 (J313, the
+/// slowest GPU without matrix units) ran at most 3.4e-11 s a unit, from
+/// head_dim 64 (vision, 5,040 patches: 1.32 s a dispatch) to 512 (a global
+/// text layer, 2,048 tokens: 0.23 s), so this budget is about 0.25 s a job
+/// there, an eighth of the driver's time (measured 2026-11-29).
+pub const SCALAR_ATTN_JOB_UNITS: u64 = 7_000_000_000;
+
+/// Query rows of scalar attention one job takes within `budget` units (see
+/// [`SCALAR_ATTN_JOB_UNITS`]): a multiple of 8, the rows a workgroup covers,
+/// at least 8. `keys` bounds the keys a row reads.
+pub fn scalar_attention_job_rows(
+    keys: usize,
+    n_head: usize,
+    head_dim: usize,
+    budget: u64,
+) -> usize {
+    let per_row =
+        (keys.max(1) as u64) * (n_head.max(1) as u64) * (head_dim.max(128) as u64);
+    let rows = usize::try_from(budget / per_row).unwrap_or(usize::MAX);
+    (rows / 8 * 8).max(8)
+}
+
+/// [`attention`] over all `m` rows, as GPU jobs that each stay inside
+/// [`SCALAR_ATTN_JOB_UNITS`] when the scalar kernel runs (no matrix units):
+/// the work before it is committed and waited for, every chunk of rows goes
+/// as its own job, and a new pass is returned for the work after it. With
+/// matrix units, or when everything fits one job, it dispatches into `pass`
+/// and returns it.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_jobs<'c>(
+    ctx: &'c MetalContext,
+    pass: ComputePass<'c>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+) -> Result<ComputePass<'c>> {
+    // Keys a row reads: its window, or at most the whole packed batch.
+    let keys = if half_window > 0 { m.min(2 * half_window + 1) } else { m };
+    let chunk =
+        scalar_attention_job_rows(keys, n_head, head_dim, SCALAR_ATTN_JOB_UNITS);
+    if ctx.matrix_units() || chunk >= m {
+        attention(
+            ctx,
+            &pass,
+            q_f16,
+            k_f16,
+            v_f16,
+            seq_bounds,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+            false,
+        )?;
+        return Ok(pass);
+    }
+    pass.commit_wait()?;
+    let mut row0 = 0;
+    while row0 < m {
+        let rows = chunk.min(m - row0);
+        let job = ctx.begin_concurrent()?;
+        attention_rows(
+            ctx,
+            &job,
+            q_f16,
+            k_f16,
+            v_f16,
+            seq_bounds,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+            row0..row0 + rows,
+        )?;
+        job.commit_wait()?;
+        row0 += rows;
+    }
+    ctx.begin_concurrent()
+}
+
 /// Packed variable-length bidirectional sliding-window attention (F16 Q/K/V -> BF16 or F32 heads).
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -248,6 +346,24 @@ pub fn attention(
 ) -> Result<()> {
     if m == 0 {
         return Ok(());
+    }
+    if force_scalar || !ctx.matrix_units() {
+        return attention_rows(
+            ctx,
+            pass,
+            q_f16,
+            k_f16,
+            v_f16,
+            seq_bounds,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+            0..m,
+        );
     }
     check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
     check_dtype(&[seq_bounds], DType::U32, "eg2 attn bounds")?;
@@ -286,44 +402,111 @@ pub fn attention(
         &want_f32.to_le_bytes(),
     ];
 
-    if !force_scalar && ctx.matrix_units() {
-        let name = match head_dim {
-            64 => "eg2_attn_mu_64",
-            256 => "eg2_attn_mu_256",
-            512 => "eg2_attn_mu_512",
-            other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
-        };
-        let g = n_head / kvh;
-        let rows = m * g;
-        let bq = if head_dim == 64 { 32 } else { 16 };
-        let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &p,
-            &bindings,
-            &params,
-            Grid::Threadgroups {
-                groups: (rows.div_ceil(bq), kvh, 1),
-                threadgroup: (128, 1, 1),
-            },
-        )
-    } else {
-        let name = match head_dim {
-            64 => "eg2_attn_scalar_64",
-            256 => "eg2_attn_scalar_256",
-            512 => "eg2_attn_scalar_512",
-            other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
-        };
-        let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &p,
-            &bindings,
-            &params,
-            Grid::Threadgroups {
-                groups: (m.div_ceil(8), n_head, 1),
-                threadgroup: (256, 1, 1),
-            },
-        )
+    let name = match head_dim {
+        64 => "eg2_attn_mu_64",
+        256 => "eg2_attn_mu_256",
+        512 => "eg2_attn_mu_512",
+        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
+    };
+    let g = n_head / kvh;
+    let rows = m * g;
+    let bq = if head_dim == 64 { 32 } else { 16 };
+    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups {
+            groups: (rows.div_ceil(bq), kvh, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// The scalar attention kernel (no matrix units) for query rows `rows` of
+/// the `m` packed rows: each row reads only its own keys, so the rows can be
+/// split over several dispatches, and jobs, with the same result.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+    rows: std::ops::Range<usize>,
+) -> Result<()> {
+    ensure!(
+        rows.start <= rows.end && rows.end <= m,
+        "eg2 attn rows {rows:?} outside 0..{m}"
+    );
+    if rows.is_empty() {
+        return Ok(());
     }
+    // A workgroup covers 8 rows; a range that ends before `m` must end on a
+    // multiple of 8, or its last workgroup would also write the next range's rows.
+    ensure!(
+        rows.start.is_multiple_of(8) && (rows.end == m || rows.end.is_multiple_of(8)),
+        "eg2 attn rows {rows:?} not aligned to 8"
+    );
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
+    check_dtype(&[seq_bounds], DType::U32, "eg2 attn bounds")?;
+    check_bf16(&[out_bf16], "eg2 attn out_bf16")?;
+    if let Some(f) = out_f32 {
+        check_f32(&[f], "eg2 attn out_f32")?;
+        ensure!(f.numel() >= m * n_head * head_dim);
+    }
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let qn = m * n_head * head_dim;
+    let kvn = m * kvh * head_dim;
+    ensure!(
+        q_f16.numel() >= qn
+            && k_f16.numel() >= kvn
+            && v_f16.numel() >= kvn
+            && seq_bounds.numel() >= 2 * m
+            && out_bf16.numel() >= qn
+    );
+    let want_f32 = u32::from(out_f32.is_some());
+    let f32_ref = out_f32.unwrap_or(seq_bounds);
+    let bindings = [
+        q_f16.binding(),
+        k_f16.binding(),
+        v_f16.binding(),
+        seq_bounds.binding(),
+        out_bf16.binding(),
+        f32_ref.binding(),
+    ];
+    let params: [&[u8]; 6] = [
+        &u32_bytes(n_head),
+        &u32_bytes(kvh),
+        &u32_bytes(half_window),
+        &u32_bytes(m),
+        &want_f32.to_le_bytes(),
+        &u32_bytes(rows.start),
+    ];
+    let name = match head_dim {
+        64 => "eg2_attn_scalar_64",
+        256 => "eg2_attn_scalar_256",
+        512 => "eg2_attn_scalar_512",
+        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups {
+            groups: (rows.len().div_ceil(8), n_head, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
 }
 
 /// Post-attention residual (`r = rmsnorm(attn_out, post_attn_norm) + x`) +

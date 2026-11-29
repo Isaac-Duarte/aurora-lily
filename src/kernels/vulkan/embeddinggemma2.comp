@@ -648,10 +648,11 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 11. Scalar bidirectional sliding-window attention fallback (no matrix units).
-// Grid (ceil(M / 8), n_head, 1), 256 threads (8 subgroups, 1 subgroup/row).
+// Grid (ceil(rows / 8), n_head, 1) from row0, 256 threads (8 subgroups, 1 subgroup/row).
 // Buffers: 0 q_f16 [M, n_head, D], 1 k_f16 [M, kvh, D], 2 v_f16 [M, kvh, D],
 //          3 seq_bounds (U32 [2*M]), 4 out_bf16 [M, n_head, D], 5 out_f32 [M, n_head, D].
-// Params: 6 n_head, 7 kvh, 8 half_window, 9 M, 10 want_f32 (u32).
+// Params: 6 n_head, 7 kvh, 8 half_window, 9 M, 10 want_f32 (u32), 11 row0: the
+//         first query row, so the rows can go to the GPU as several jobs.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_eg2_attn_scalar_256) || defined(KERNEL_eg2_attn_scalar_512)
 #ifdef KERNEL_eg2_attn_scalar_256
@@ -668,7 +669,7 @@ void main() {
     const uint M = arg_u32(9);
     const uint want_f32 = arg_u32(10);
 
-    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint row = arg_u32(11) + gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (row >= M) return;
     const uint h = gl_WorkGroupID.y;
     const uint kv = h / (n_head / kvh);
@@ -745,7 +746,7 @@ void main() {
     const uint M = arg_u32(9);
     const uint want_f32 = arg_u32(10);
 
-    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint row = arg_u32(11) + gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (row >= M) return;
     const uint h = gl_WorkGroupID.y;
     const uint kv = h / (n_head / kvh);

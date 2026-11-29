@@ -477,7 +477,7 @@ impl AneVisionAccel {
                 &[(&tq, 0, h), (&tk, h, h), (&tv, 2 * h, h)],
                 |_| Ok(()),
             )?;
-            next.commit_wait()?;
+            ring.push(next.commit()?)?;
             ring.wait_all()?;
             let q_chunk = tq.to_f32()?;
             let k_chunk = tk.to_f32()?;
@@ -530,7 +530,7 @@ impl AneVisionAccel {
                 &[(&ty, 0, h)],
                 |_| Ok(()),
             )?;
-            next.commit_wait()?;
+            ring.push(next.commit()?)?;
             ring.wait_all()?;
             let y_chunk = ty.to_f32()?;
             out[start * h..(start + m) * h].copy_from_slice(&y_chunk[..m * h]);
@@ -580,7 +580,7 @@ impl AneVisionAccel {
                 &ty,
                 m,
             )?;
-            next.commit_wait()?;
+            ring.push(next.commit()?)?;
             ring.wait_all()?;
             let y_chunk = ty.to_f32()?;
             out[start * h..(start + m) * h].copy_from_slice(&y_chunk[..m * h]);
@@ -623,7 +623,7 @@ impl AneVisionAccel {
                 &ty,
                 n_merged,
             )?;
-            next.commit_wait()?;
+            ring.push(next.commit()?)?;
             ring.wait_all()?;
             return Ok(Some(ty));
         }
@@ -656,7 +656,7 @@ impl AneVisionAccel {
                 &ty,
                 m,
             )?;
-            next.commit_wait()?;
+            ring.push(next.commit()?)?;
             ring.wait_all()?;
             let y_chunk = ty.to_f32()?;
             out[start * proj_dim..(start + m) * proj_dim]

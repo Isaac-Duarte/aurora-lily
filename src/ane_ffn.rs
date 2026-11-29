@@ -109,6 +109,26 @@ pub fn parse_prefill_env(
     Some(AnePrefillConfig { quant, enable_mixer })
 }
 
+/// Resolves the effective ANE prefill configuration: explicit `LILY_ANE_PREFILL`
+/// always takes precedence (including `"0"`/`"off"` to disable); when unset,
+/// defaults to `all:int4` whenever the machine exposes supported hardware
+/// capabilities (`!matrix_units`, ABI v3 `dma-buf`+`SYNC_FD` ANE, and Borealis
+/// `dma-buf` + `VK_EXT_queue_family_foreign` + `SYNC_FILE` semaphores).
+pub fn resolve_prefill_config(
+    prefill: Option<&str>,
+    mixer: Option<&str>,
+    auto_supported: bool,
+) -> Option<AnePrefillConfig> {
+    if prefill.is_some() {
+        return parse_prefill_env(prefill, mixer);
+    }
+    if !auto_supported {
+        return None;
+    }
+    let enable_mixer = mixer.and_then(parse_bool_env).unwrap_or(true);
+    Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer })
+}
+
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
 const ANE_SYNC_WAIT_MS: i32 = 30_000;
 
@@ -177,33 +197,35 @@ impl<'a> PendingRing<'a> {
     }
 
     /// Records a submitted pass and waits on the oldest only when the ring
-    /// exceeds its in-flight cap.
+    /// exceeds its in-flight cap. Drains the oldest ANE fence before waiting on
+    /// GPU passes so a stalled ANE job trips `ANE_SYNC_WAIT_MS` immediately.
     pub fn push(&mut self, pending: PendingPass<'a>) -> Result<()> {
         self.in_flight.push_back(pending);
         while self.in_flight.len() > self.max_in_flight {
-            if let Some(oldest) = self.in_flight.pop_front() {
-                oldest.wait()?;
-            }
             if self.ane_fences.len() > self.max_in_flight
                 && let Some(entry) = self.ane_fences.pop_front()
             {
                 drain_ane_fence(entry)?;
             }
+            if let Some(oldest) = self.in_flight.pop_front() {
+                oldest.wait()?;
+            }
         }
         Ok(())
     }
 
-    /// Waits for every remaining in-flight GPU pass and checks every accepted
-    /// ANE `sync_file` fence status.
+    /// Checks every accepted ANE `sync_file` fence status first (enforcing
+    /// `ANE_SYNC_WAIT_MS` even when a GPU pass is waiting on it), then waits
+    /// for every remaining in-flight GPU pass.
     pub fn wait_all(mut self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
-        while let Some(p) = self.in_flight.pop_front() {
-            if let Err(e) = p.wait() {
+        while let Some(entry) = self.ane_fences.pop_front() {
+            if let Err(e) = drain_ane_fence(entry) {
                 first_err.get_or_insert(e);
             }
         }
-        while let Some(entry) = self.ane_fences.pop_front() {
-            if let Err(e) = drain_ane_fence(entry) {
+        while let Some(p) = self.in_flight.pop_front() {
+            if let Err(e) = p.wait() {
                 first_err.get_or_insert(e);
             }
         }
@@ -233,6 +255,9 @@ enum AneLinearBackend {
         out_gpu: Buffer,
         sem_gpu_to_ane: ExternalSemaphore,
         sem_ane_to_gpu: ExternalSemaphore,
+        /// True whenever `in_gpu` was released to `VK_QUEUE_FAMILY_FOREIGN_EXT`
+        /// and has not yet been reacquired onto the Vulkan compute queue.
+        in_foreign: bool,
     },
     /// CPU-mapped surfaces with synchronous `DRM_ANE_H16_EXEC_IN_PLACE`.
     MmapInPlace { in_map: AneSurfaceMapping, out_map: AneSurfaceMapping },
@@ -296,6 +321,7 @@ impl AneLinear {
                 out_gpu,
                 sem_gpu_to_ane,
                 sem_ane_to_gpu,
+                in_foreign: false,
             }
         } else {
             let in_map = prog.map_surface(in_desc.index)?;
@@ -364,14 +390,20 @@ impl AneLinear {
                     out_gpu: first_out,
                     sem_gpu_to_ane: first_sem_in,
                     sem_ane_to_gpu: first_sem_out,
+                    in_foreign: first_in_foreign,
                 },
                 AneLinearBackend::DmaBufSync {
                     in_gpu: second_in,
                     out_gpu: second_out,
                     sem_gpu_to_ane: second_sem_in,
                     sem_ane_to_gpu: second_sem_out,
+                    in_foreign: second_in_foreign,
                 },
             ) => {
+                if *first_in_foreign {
+                    pass.external_buffer_acquire(first_in)?;
+                    *first_in_foreign = false;
+                }
                 ane_k::pack_f32_to_f16(
                     ctx,
                     &pass,
@@ -384,6 +416,7 @@ impl AneLinear {
                 pass.external_buffer_release(first_in)?;
                 pass.signal_external_semaphore(first_sem_in)?;
                 let pending1 = pass.commit()?;
+                *first_in_foreign = true;
                 pending1.wait_submitted()?;
                 let in_fd = first_sem_in.export_sync_file()?;
                 let first_out_fd = first
@@ -400,6 +433,9 @@ impl AneLinear {
                 mid.wait_external_semaphore(first_sem_out)?;
                 mid.external_buffer_acquire(first_in)?;
                 mid.external_buffer_acquire(first_out)?;
+                if *second_in_foreign {
+                    mid.external_buffer_acquire(second_in)?;
+                }
                 ane_k::gelu_erf_f16(
                     ctx,
                     &mid,
@@ -414,6 +450,8 @@ impl AneLinear {
                 mid.external_buffer_release(second_in)?;
                 mid.signal_external_semaphore(second_sem_in)?;
                 let pending2 = mid.commit()?;
+                *first_in_foreign = false;
+                *second_in_foreign = true;
                 pending2.wait_submitted()?;
                 let second_in_fd = second_sem_in.export_sync_file()?;
                 let second_out_fd = second
@@ -428,6 +466,7 @@ impl AneLinear {
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
                 next.external_buffer_acquire(second_in)?;
+                *second_in_foreign = false;
                 next.external_buffer_acquire(second_out)?;
                 ane_k::unpack_f16_to_f32(
                     ctx,
@@ -525,7 +564,12 @@ impl AneLinear {
                 out_gpu,
                 sem_gpu_to_ane,
                 sem_ane_to_gpu,
+                in_foreign,
             } => {
+                if *in_foreign {
+                    pass.external_buffer_acquire(in_gpu)?;
+                    *in_foreign = false;
+                }
                 ane_k::pack_f32_to_f16(
                     ctx,
                     &pass,
@@ -538,6 +582,7 @@ impl AneLinear {
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
+                *in_foreign = true;
                 pending.wait_submitted()?;
                 let in_fd = sem_gpu_to_ane.export_sync_file()?;
                 let out_fd = self
@@ -553,6 +598,7 @@ impl AneLinear {
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
                 next.external_buffer_acquire(in_gpu)?;
+                *in_foreign = false;
                 next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_f32(
@@ -705,10 +751,12 @@ fn compile_weights(
 }
 
 impl AneDenseFfn {
-    /// Checks `LILY_ANE_PREFILL` (and `LILY_ANE_PREFILL_MIXER` / `LILY_ANE_NO_DMABUF`)
-    /// and, when requested on a machine with a healthy ABI v3 ANE node, compiles and
-    /// loads dense FFN layers first, followed by optional mixer dense projections
-    /// until all requested layers are loaded or `ANE_H16_PROGRAM_WINDOW` fills.
+    /// Probes device capabilities and honors `LILY_ANE_PREFILL` (and
+    /// `LILY_ANE_PREFILL_MIXER` / `LILY_ANE_NO_DMABUF`) overrides. When
+    /// `LILY_ANE_PREFILL` is unset, automatically enables `all:int4` prefill
+    /// offload on non-matrix-unit GPUs paired with a healthy ABI v3
+    /// `dma-buf`+`SYNC_FD` ANE node and Borealis `VK_EXT_queue_family_foreign`
+    /// + `SYNC_FILE` support; set `LILY_ANE_PREFILL=0` to stay on GPU.
     pub fn maybe_load(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -716,9 +764,46 @@ impl AneDenseFfn {
     ) -> Result<Option<Self>> {
         let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
         let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
-        let Some(prefill_cfg) =
-            parse_prefill_env(env_prefill.as_deref(), env_mixer.as_deref())
-        else {
+        if let Some(raw) = env_prefill.as_deref()
+            && parse_prefill_env(Some(raw), env_mixer.as_deref()).is_none()
+        {
+            return Ok(None);
+        }
+
+        let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+            .ok()
+            .and_then(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+
+        let dev = probe_devices()?.into_iter().find(|d| {
+            d.abi_version == DRM_ANE_ABI_V3
+                && d.supports_h16_in_place()
+                && d.wedged != Some(true)
+                && AneTarget::from_chip_family(d.chip_family).is_ok()
+        });
+        let Some(dev) = dev else {
+            if env_prefill.is_some() {
+                eprintln!(
+                    "ane_ffn: no healthy ABI v3 H16/H17 ANE node found; staying on GPU"
+                );
+            }
+            return Ok(None);
+        };
+
+        let vk_caps = ctx.external_interop_caps();
+        let dmabuf_sync = !no_dmabuf
+            && dev.supports_h16_dmabuf_sync()
+            && vk_caps.dma_buf
+            && vk_caps.queue_family_foreign
+            && vk_caps.sync_file_import
+            && vk_caps.sync_file_export;
+
+        let auto_supported = !ctx.matrix_units() && dmabuf_sync;
+        let Some(prefill_cfg) = resolve_prefill_config(
+            env_prefill.as_deref(),
+            env_mixer.as_deref(),
+            auto_supported,
+        ) else {
             return Ok(None);
         };
         let quant = prefill_cfg.quant;
@@ -746,31 +831,6 @@ impl AneDenseFfn {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(max_layers)
             .min(n_layer);
-        let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
-            .ok()
-            .and_then(|v| parse_bool_env(&v))
-            .unwrap_or(false);
-
-        let dev = probe_devices()?.into_iter().find(|d| {
-            d.abi_version == DRM_ANE_ABI_V3
-                && d.supports_h16_in_place()
-                && d.wedged != Some(true)
-                && AneTarget::from_chip_family(d.chip_family).is_ok()
-        });
-        let Some(dev) = dev else {
-            eprintln!(
-                "ane_ffn: no healthy ABI v3 H16/H17 ANE node found; staying on GPU"
-            );
-            return Ok(None);
-        };
-
-        let vk_caps = ctx.external_interop_caps();
-        let dmabuf_sync = !no_dmabuf
-            && dev.supports_h16_dmabuf_sync()
-            && vk_caps.dma_buf
-            && vk_caps.queue_family_foreign
-            && vk_caps.sync_file_import
-            && vk_caps.sync_file_export;
 
         let t0 = Instant::now();
         let mut file = File::open(&gguf.path).with_context(|| {
@@ -1332,7 +1392,8 @@ impl AneDenseFfn {
                 out_gpu: down_out_gpu,
                 sem_gpu_to_ane: down_sem_in,
                 sem_ane_to_gpu: down_sem_out,
-            } = &down.backend
+                in_foreign: down_in_foreign,
+            } = &mut down.backend
             else {
                 bail!("unexpected ANE backend mismatch on down projection");
             };
@@ -1346,10 +1407,15 @@ impl AneDenseFfn {
                         out_gpu: gu_out_gpu,
                         sem_gpu_to_ane: gu_sem_in,
                         sem_ane_to_gpu: gu_sem_out,
-                    } = &gu.backend
+                        in_foreign: gu_in_foreign,
+                    } = &mut gu.backend
                     else {
                         bail!("unexpected ANE backend mismatch on fused gate_up");
                     };
+                    if *gu_in_foreign {
+                        pass.external_buffer_acquire(gu_in_gpu)?;
+                        *gu_in_foreign = false;
+                    }
                     ane_k::pack_f32_to_f16(
                         ctx,
                         &pass,
@@ -1362,6 +1428,7 @@ impl AneDenseFfn {
                     pass.external_buffer_release(gu_in_gpu)?;
                     pass.signal_external_semaphore(gu_sem_in)?;
                     let pending1 = pass.commit()?;
+                    *gu_in_foreign = true;
                     pending1.wait_submitted()?;
                     let in_fd = gu_sem_in.export_sync_file()?;
                     let out_fd =
@@ -1377,7 +1444,12 @@ impl AneDenseFfn {
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
                     mid.external_buffer_acquire(gu_in_gpu)?;
+                    *gu_in_foreign = false;
                     mid.external_buffer_acquire(gu_out_gpu)?;
+                    if *down_in_foreign {
+                        mid.external_buffer_acquire(down_in_gpu)?;
+                        *down_in_foreign = false;
+                    }
                     ane_k::swiglu_f16(
                         ctx,
                         &mid,
@@ -1403,17 +1475,27 @@ impl AneDenseFfn {
                             out_gpu: gate_out_gpu,
                             sem_gpu_to_ane: gate_sem_in,
                             sem_ane_to_gpu: gate_sem_out,
+                            in_foreign: gate_in_foreign,
                         },
                         AneLinearBackend::DmaBufSync {
                             in_gpu: up_in_gpu,
                             out_gpu: up_out_gpu,
                             sem_gpu_to_ane: up_sem_in,
                             sem_ane_to_gpu: up_sem_out,
+                            in_foreign: up_in_foreign,
                         },
-                    ) = (&gate.backend, &up.backend)
+                    ) = (&mut gate.backend, &mut up.backend)
                     else {
                         bail!("unexpected ANE backend mismatch on split gate/up");
                     };
+                    if *gate_in_foreign {
+                        pass.external_buffer_acquire(gate_in_gpu)?;
+                        *gate_in_foreign = false;
+                    }
+                    if *up_in_foreign {
+                        pass.external_buffer_acquire(up_in_gpu)?;
+                        *up_in_foreign = false;
+                    }
                     ane_k::pack_f32_to_f16(
                         ctx,
                         &pass,
@@ -1437,6 +1519,8 @@ impl AneDenseFfn {
                     pass.signal_external_semaphore(gate_sem_in)?;
                     pass.signal_external_semaphore(up_sem_in)?;
                     let pending1 = pass.commit()?;
+                    *gate_in_foreign = true;
+                    *up_in_foreign = true;
                     pending1.wait_submitted()?;
                     let gate_in_fd = gate_sem_in.export_sync_file()?;
                     let up_in_fd = up_sem_in.export_sync_file()?;
@@ -1463,9 +1547,15 @@ impl AneDenseFfn {
                     mid.wait_external_semaphore(gate_sem_out)?;
                     mid.wait_external_semaphore(up_sem_out)?;
                     mid.external_buffer_acquire(gate_in_gpu)?;
+                    *gate_in_foreign = false;
                     mid.external_buffer_acquire(up_in_gpu)?;
+                    *up_in_foreign = false;
                     mid.external_buffer_acquire(gate_out_gpu)?;
                     mid.external_buffer_acquire(up_out_gpu)?;
+                    if *down_in_foreign {
+                        mid.external_buffer_acquire(down_in_gpu)?;
+                        *down_in_foreign = false;
+                    }
                     ane_k::swiglu_f16(
                         ctx,
                         &mid,
@@ -1489,6 +1579,7 @@ impl AneDenseFfn {
 
             // 2. Kick `down` on ANE waiting on SwiGLU's fence, then unpack `down` -> `sout`.
             let pending2 = mid.commit()?;
+            *down_in_foreign = true;
             pending2.wait_submitted()?;
             let down_in_fd = down_sem_in.export_sync_file()?;
             let down_out_fd = down
@@ -1503,6 +1594,7 @@ impl AneDenseFfn {
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;
             next.external_buffer_acquire(down_in_gpu)?;
+            *down_in_foreign = false;
             next.external_buffer_acquire(down_out_gpu)?;
             ane_k::unpack_f16_to_f32(
                 ctx,

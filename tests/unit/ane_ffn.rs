@@ -197,3 +197,31 @@ fn inkling2_vision_shapes_compile_fp16_with_bias_for_h16() {
         assert_eq!(sections.operation.len(), 0x410, "{label} operation section size");
     }
 }
+
+#[test]
+fn resolve_prefill_config_auto_enables_and_respects_overrides() {
+    // Unset env auto-enables `all:int4` when hardware supports zero-copy ANE.
+    assert_eq!(
+        resolve_prefill_config(None, None, true),
+        Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer: true })
+    );
+    assert_eq!(
+        resolve_prefill_config(None, Some("0"), true),
+        Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer: false })
+    );
+    assert_eq!(resolve_prefill_config(None, None, false), None);
+
+    // Explicit env disables even when hardware supports auto-enable.
+    assert_eq!(resolve_prefill_config(Some("0"), None, true), None);
+    assert_eq!(resolve_prefill_config(Some("off"), None, true), None);
+
+    // Explicit env selects quant/mode regardless of `auto_supported`.
+    assert_eq!(
+        resolve_prefill_config(Some("int8"), None, false),
+        Some(AnePrefillConfig { quant: AneQuant::Int8, enable_mixer: false })
+    );
+    assert_eq!(
+        resolve_prefill_config(Some("all:int8"), None, true),
+        Some(AnePrefillConfig { quant: AneQuant::Int8, enable_mixer: true })
+    );
+}

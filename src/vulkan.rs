@@ -454,6 +454,9 @@ struct Dev {
     /// VK_KHR_external_semaphore_fd, when the device has it: cross-device
     /// `SYNC_FILE` / `OPAQUE_FD` semaphore import/export for in-kernel fencing.
     ext_sem_fd: Option<ExtSemaphoreFd>,
+    /// Number of submitted Vulkan batches currently waiting on an external
+    /// semaphore (`WaitExternal`), decremented once the batch's fence completes.
+    ext_wait_in_flight: AtomicUsize,
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
@@ -925,6 +928,7 @@ impl Dev {
                 dma_buf,
                 queue_family_foreign,
                 ext_sem_fd,
+                ext_wait_in_flight: AtomicUsize::new(0),
                 priority,
                 matrix_units,
                 cooperative_matrix_register_ops,
@@ -1805,6 +1809,10 @@ impl ExternalSemaphore {
             state.in_flight == 0,
             "cannot import into ExternalSemaphore while a prior GPU submission is still in flight"
         );
+        ensure!(
+            !state.exportable_signal,
+            "cannot import into ExternalSemaphore while an unexported signal payload is pending"
+        );
         let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
             anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
         })?;
@@ -1957,10 +1965,10 @@ enum Then {
     Signal(SharedEvent, u64),
     /// A pass's end: its feedback, the host time of its first submission
     /// (none for a pass without command buffers), its fence value, and any
-    /// submitted `(vk::Fence, external semaphores)` batches retained until each
-    /// batch's fence confirms every wait and signal semaphore operation has
-    /// completed.
-    Fence(Arc<Feedback>, Option<f64>, u64, Vec<(vk::Fence, Vec<ExternalSemaphore>)>),
+    /// submitted `(vk::Fence, has_wait, external semaphores)` batches retained
+    /// until each batch's fence confirms every wait and signal semaphore
+    /// operation has completed.
+    Fence(Arc<Feedback>, Option<f64>, u64, Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)>),
     /// The trace: the command buffer of this slot completed.
     Seen(u32),
 }
@@ -2145,7 +2153,7 @@ impl Submitter {
             let pass = submission.pass;
             trace::event("taken", "", pass, 0, 0);
             let mut pending_waits: Vec<ExternalSemaphore> = Vec::new();
-            let mut ext_batches: Vec<(vk::Fence, Vec<ExternalSemaphore>)> = Vec::new();
+            let mut ext_batches: Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)> = Vec::new();
             let mut idx = 0usize;
             while idx < submission.items.len() {
                 if self.fault.is_set() {
@@ -2274,7 +2282,7 @@ impl Submitter {
         slot: u32,
         ext_waits: &[ExternalSemaphore],
         ext_signals: &[ExternalSemaphore],
-    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         let slot = u64::from(slot);
         if self.serial >= self.window {
             trace::event("window", "", pass, slot, self.serial + 1);
@@ -2294,7 +2302,7 @@ impl Submitter {
         pass: u64,
         ext_waits: &[ExternalSemaphore],
         ext_signals: &[ExternalSemaphore],
-    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         self.fault.check()?;
         self.serial += 1;
         trace::event("submit", "", pass, u64::from(NO_SLOT), self.serial);
@@ -2308,7 +2316,7 @@ impl Submitter {
         cmds: &[vk::CommandBuffer],
         ext_waits: &[ExternalSemaphore],
         ext_signals: &[ExternalSemaphore],
-    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         if ext_waits.is_empty() && ext_signals.is_empty() {
             let values = [self.serial];
             let mut timeline =
@@ -2351,8 +2359,8 @@ impl Submitter {
             let guard = sem.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if is_signal {
                 ensure!(
-                    guard.in_flight == 0 && !guard.exportable_signal,
-                    "cannot signal ExternalSemaphore while still in flight or holding an unexported signal"
+                    guard.in_flight == 0 && !guard.exportable_signal && !guard.wait_ready,
+                    "cannot signal ExternalSemaphore while still in flight, holding an unexported signal, or holding an imported wait payload"
                 );
             } else {
                 ensure!(
@@ -2402,6 +2410,10 @@ impl Submitter {
         let submit_res = unsafe { self.dev.device.queue_submit(self.dev.queue, &info, fence) };
         match submit_res {
             Ok(()) => {
+                let has_wait = !ext_waits.is_empty();
+                if has_wait {
+                    self.dev.ext_wait_in_flight.fetch_add(1, Ordering::AcqRel);
+                }
                 for (is_signal, guard) in &mut guards {
                     guard.in_flight += 1;
                     if *is_signal {
@@ -2413,7 +2425,7 @@ impl Submitter {
                 }
                 let batch_sems: Vec<ExternalSemaphore> =
                     locked_order.into_iter().map(|(_, _, s)| s.clone()).collect();
-                Ok(Some((fence, batch_sems)))
+                Ok(Some((fence, has_wait, batch_sems)))
             }
             Err(e) => {
                 // SAFETY: `fence` was never submitted to any queue.
@@ -2454,16 +2466,33 @@ impl Submitter {
 }
 
 /// Blocks until the queue has completed `serial` command buffers; a device
-/// error becomes the context's fault, which also ends the wait.
-fn wait_completed(dev: &Dev, fault: &Fault, serial: u64) {
+/// error becomes the context's fault, which also ends the wait. While an
+/// external semaphore wait is in flight, bounds waiting by `GATE_PATIENCE` so a
+/// stalled external fence cannot hang inference or context teardown.
+fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) {
     let semaphores = [dev.completed];
     let values = [serial];
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+    let started = Instant::now();
     while !fault.is_set() {
         // SAFETY: a valid timeline semaphore.
         match unsafe { dev.device.wait_semaphores(&info, 1_000_000_000) } {
             Ok(()) => return,
-            Err(vk::Result::TIMEOUT) => {}
+            Err(vk::Result::TIMEOUT) => {
+                if dev.ext_wait_in_flight.load(Ordering::Acquire) > 0
+                    && started.elapsed() > GATE_PATIENCE
+                {
+                    let message = format!(
+                        "waiting for GPU completion behind an external semaphore timed out after {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    eprintln!("vulkan: {message}");
+                    fault.record(message);
+                    // Keep the Vulkan device alive while the stalled wait may still be live.
+                    std::mem::forget(dev.clone());
+                    return;
+                }
+            }
             Err(e) => {
                 let message = format!("waiting for the GPU failed: {e}");
                 eprintln!("vulkan: {message}");
@@ -2517,15 +2546,23 @@ fn watch(
             Then::Fence(feedback, first, value, ext_batches) => {
                 // Retire every submitted external-semaphore batch only after its
                 // own `vk::Fence` confirms all wait and binary signal semaphore
-                // operations have finished, even if a later submit set `fault`.
-                for (vk_fence, batch_sems) in ext_batches {
+                // operations have finished. Bound waiting by `GATE_PATIENCE` (and
+                // shorten once another submit has faulted) so a stalled external
+                // fence cannot hang inference or context teardown; if completion
+                // cannot be confirmed, retain both handles and `Dev` so Vulkan
+                // never destroys an in-use semaphore, fence, or device.
+                for (vk_fence, has_wait, batch_sems) in ext_batches {
+                    let wait_start = Instant::now();
                     let wait_res = loop {
+                        let slice_ns = if fault.is_set() { 50_000_000 } else { 1_000_000_000 };
                         // SAFETY: `vk_fence` was submitted by `Submitter::queue_submit`.
-                        match unsafe {
-                            dev.device.wait_for_fences(&[vk_fence], true, 1_000_000_000)
-                        } {
+                        match unsafe { dev.device.wait_for_fences(&[vk_fence], true, slice_ns) } {
                             Ok(()) => break Ok(()),
-                            Err(vk::Result::TIMEOUT) => {}
+                            Err(vk::Result::TIMEOUT) => {
+                                if fault.is_set() || wait_start.elapsed() > GATE_PATIENCE {
+                                    break Err(vk::Result::TIMEOUT);
+                                }
+                            }
                             Err(e) => break Err(e),
                         }
                     };
@@ -2535,6 +2572,9 @@ fn watch(
                                 fault.record(format!(
                                     "waiting for external-semaphore fence failed: {e}"
                                 ));
+                            }
+                            if has_wait {
+                                dev.ext_wait_in_flight.fetch_sub(1, Ordering::AcqRel);
                             }
                             // SAFETY: fence signaled (or device lost so queue execution stopped).
                             unsafe { dev.device.destroy_fence(vk_fence, None) };
@@ -2550,11 +2590,13 @@ fn watch(
                         }
                         Err(e) => {
                             fault.record(format!(
-                                "waiting for external-semaphore fence failed: {e}"
+                                "waiting for external-semaphore fence timed out or failed: {e}"
                             ));
-                            // Queue completion is unconfirmed: keep handles alive
-                            // rather than destroying an in-use Vulkan semaphore/fence.
+                            // Queue completion is unconfirmed: keep the semaphores,
+                            // fence, and device alive rather than destroying in-use
+                            // Vulkan handles or blocking context teardown forever.
                             std::mem::forget(batch_sems);
+                            std::mem::forget(dev.clone());
                         }
                     }
                 }

@@ -872,6 +872,13 @@ mod linux {
                         "zero-copy dma-buf+sync_file GPU->ANE->GPU output mismatched"
                     );
 
+                    // `run_chained` reacquired `gpu_ane_in` onto Vulkan; release it back to
+                    // `VK_QUEUE_FAMILY_FOREIGN_EXT` before the ANE-only benchmark reads it.
+                    let p_rel = ctx.begin()?;
+                    p_rel.set_short();
+                    p_rel.external_buffer_release(&gpu_ane_in)?;
+                    p_rel.commit_wait()?;
+
                     // Benchmark ANE->GPU zero-copy handoff (H16_EXEC_SYNC -> SYNC_FILE -> GPU read).
                     let run_ane_to_gpu = || -> Result<()> {
                         let fd_out = prog.exec_sync(None, true)?.ok_or_else(|| {

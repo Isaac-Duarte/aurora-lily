@@ -1053,7 +1053,7 @@ impl Qwen36Model {
 
         self.encode_head(ctx, &pass, sc, m, logits)?;
         tail(&pass)?;
-        pass.commit_wait()?;
+        ring.push(pass.commit()?)?;
         ring.wait_all()
     }
 

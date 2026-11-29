@@ -1318,6 +1318,8 @@ fn local_multimodal_parity_matches_llama_server() {
 
     let ctx = MetalContext::new().expect("MetalContext");
     let dir = Path::new("/tmp/eg2_mm_fixtures");
+    let models = std::env::var("LILY_EG2_DIR").expect("LILY_EG2_DIR");
+    let models = Path::new(&models);
     let png_bytes = std::fs::read(dir.join("768x768.png")).unwrap();
     let png_640_bytes = std::fs::read(dir.join("640x480.png")).unwrap();
     let jpg_bytes = std::fs::read(dir.join("640x480.jpg")).unwrap();
@@ -1328,25 +1330,22 @@ fn local_multimodal_parity_matches_llama_server() {
     for (tag, m_path, mm_path, ref_path) in [
         (
             "BF16",
-            "/home/isaac/aurora/models/embeddinggemma2/embeddinggemma-2-BF16.gguf",
-            "/home/isaac/aurora/models/embeddinggemma2/mmproj-embeddinggemma-2-BF16.gguf",
+            models.join("embeddinggemma-2-BF16.gguf"),
+            models.join("mmproj-embeddinggemma-2-BF16.gguf"),
             dir.join("refs_bf16.json"),
         ),
         (
             "Q8_0",
-            "/home/isaac/aurora/models/embeddinggemma2/embeddinggemma-2-Q8_0.gguf",
-            "/home/isaac/aurora/models/embeddinggemma2/mmproj-embeddinggemma-2-Q8_0.gguf",
+            models.join("embeddinggemma-2-Q8_0.gguf"),
+            models.join("mmproj-embeddinggemma-2-Q8_0.gguf"),
             dir.join("refs_q8_0.json"),
         ),
     ] {
         let refs: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&ref_path).unwrap()).unwrap();
-        let model = EmbeddingGemma2Model::load_with_mmproj(
-            &ctx,
-            Path::new(m_path),
-            Some(Path::new(mm_path)),
-        )
-        .unwrap();
+        let model =
+            EmbeddingGemma2Model::load_with_mmproj(&ctx, &m_path, Some(&mm_path))
+                .unwrap();
         let mm = model.mmproj.as_ref().unwrap();
         let vcfg = mm.vision.as_ref().unwrap().cfg.clone();
         let acfg = mm.audio.as_ref().unwrap().cfg.clone();

@@ -654,6 +654,14 @@ pub fn proj_sets(
     let uniform = sets.iter().all(|(w, _)| {
         w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes
     });
+    // A mixed group goes one weight at a time, so each reads the input that
+    // `needs_f32` said would be written for it.
+    if !uniform {
+        for set in sets {
+            proj_sets(ctx, pass, x_f32, x_bf16, std::slice::from_ref(set), m)?;
+        }
+        return Ok(());
+    }
     if ctx.matrix_units() && sets.len() <= 3 && uniform {
         let total_n: usize = sets.iter().map(|(w, _)| w.rows).sum();
         if w0.ty == GgmlType::Bf16 && w0.cols.is_multiple_of(64) {

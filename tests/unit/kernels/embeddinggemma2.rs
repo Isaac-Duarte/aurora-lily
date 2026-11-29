@@ -783,3 +783,29 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
         }
     }
 }
+
+#[test]
+fn a_mixed_projection_group_reads_only_the_inputs_it_asked_for() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(11);
+    let (k, n, m) = (512usize, 512usize, 4usize);
+    let x = bf16_round_vec(&f32s(&mut rng, m * k, -1.0, 1.0));
+    let xb = bf16_tensor(&ctx, &x, &[m, k]);
+    // `needs_f32` is false for both weights, so the F32 input is never written.
+    let unwritten = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
+    let raw = [GgmlType::Bf16, GgmlType::Q8_0]
+        .map(|ty| (ty, random_blocks(&mut rng, ty, n * k)));
+    let w = raw
+        .each_ref()
+        .map(|(ty, r)| glm53::QWeight::from_bytes(&ctx, r, *ty, k, n).unwrap());
+    let y = [(); 2].map(|()| Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap());
+    let pass = ctx.begin().unwrap();
+    proj_sets(&ctx, &pass, &unwritten, &xb, &[(&w[0], &y[0]), (&w[1], &y[1])], m)
+        .unwrap();
+    pass.commit_wait().unwrap();
+    if ctx.matrix_units() {
+        for y in &y {
+            assert!(y.to_f32().unwrap().iter().any(|&v| v != 0.0));
+        }
+    }
+}

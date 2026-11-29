@@ -638,7 +638,7 @@ pub fn eg2_a_sscp_conv2d(
     for ot in 0..t_out {
         for of in 0..f_out {
             let mut chans = vec![0.0f32; c_out];
-            for oc in 0..c_out {
+            for (oc, chan) in chans.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for kt in 0..3usize {
                     let ti = (2 * ot + kt) as isize - 1;
@@ -657,7 +657,7 @@ pub fn eg2_a_sscp_conv2d(
                         }
                     }
                 }
-                chans[oc] = acc;
+                *chan = acc;
             }
             let normed = eg2_layernorm_row(&chans, norm_w, eps);
             for v in normed {

@@ -104,15 +104,9 @@ enum Cmd {
         video_timestamps: bool,
         #[arg(long)]
         video_include_audio: bool,
-        #[arg(
-            long,
-            default_value = "/home/isaac/aurora/build/llama-vk/bin/llama-embedding"
-        )]
+        #[arg(long, default_value = "llama-embedding")]
         llama_embedding: PathBuf,
-        #[arg(
-            long,
-            default_value = "/home/isaac/aurora/build/llama-vk/bin/llama-tokenize"
-        )]
+        #[arg(long, default_value = "llama-tokenize")]
         llama_tokenize: PathBuf,
         #[arg(long, default_value = "/tmp/eg2_long.txt")]
         long_file: PathBuf,

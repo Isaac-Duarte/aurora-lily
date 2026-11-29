@@ -2221,7 +2221,7 @@ fn run_embeddings(
     check_bind_auth(address, options.api_key.as_ref().map(ApiKey::as_str))?;
 
     let gguf = crate::gguf::Gguf::open(model_path)?;
-    let cfg = crate::embeddinggemma2::config::Config::from_gguf(&gguf)?;
+    let mut cfg = crate::embeddinggemma2::config::Config::from_gguf(&gguf)?;
     crate::embeddinggemma2::schema::validate_gguf(&cfg, &gguf)?;
     let tokenizer =
         crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::from_gguf(&gguf, &cfg)?;
@@ -2297,6 +2297,12 @@ fn run_embeddings(
     let (jobs, job_rx) = mpsc::sync_channel::<EmbedCmd>(queue.capacity());
     let lifecycle = Arc::new(Lifecycle::new(State::Loading));
     let shutdown = Arc::new(Shutdown::default());
+
+    // shortcut: scratch grows by about 150 KB per token and the checkpoint
+    // declares 262144, so the server stops at 32768 (about 5 GB); raise it
+    // once the scratch is planned against the machine's memory.
+    cfg.context_length = cfg.context_length.min(options.max_seq).min(32_768);
+    ensure!(cfg.context_length > 1, "max_seq must be at least 2");
 
     let engine_thread = {
         let model_path = model_path.to_path_buf();
@@ -2499,6 +2505,16 @@ fn run_embeddings(
                     let profiles = crate::metal::profile::take();
                     if !profiles.is_empty() {
                         print_kernel_profile(&profiles);
+                    }
+                    // A long input's scratch is not kept for the next request.
+                    let pack = crate::embeddinggemma2::model::MAX_PACK_TOKENS;
+                    if sc.text.max_tokens > pack {
+                        match model.new_scratch(&ctx, pack, 64) {
+                            Ok(fresh) => sc.text = fresh,
+                            Err(error) => {
+                                eprintln!("embedding scratch not shrunk: {error:#}")
+                            }
+                        }
                     }
                     match result {
                         Ok(raw_vecs) => {

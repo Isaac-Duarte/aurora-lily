@@ -10,9 +10,12 @@
 //!   `EmbeddingGemma2VideoProcessor` (`fps=1`, `max_frames=32`, uniform/truncate
 //!   overflow, `max_soft_tokens=140`, optional `mm:ss` timestamps).
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -28,6 +31,31 @@ pub const DEFAULT_VIDEO_MAX_SOFT_TOKENS: usize = 140;
 pub const DEFAULT_VIDEO_FPS: f32 = 1.0;
 /// Default maximum sampled frames per video clip.
 pub const DEFAULT_VIDEO_MAX_FRAMES: usize = 32;
+/// Upper bounds on what a request may ask for or carry: every one of these
+/// sizes an allocation, so an unbounded value kills the process.
+pub const MAX_SOFT_TOKENS: usize = 1120;
+pub const MAX_VIDEO_FPS: f32 = 60.0;
+pub const MAX_VIDEO_FRAMES: usize = 128;
+pub const MAX_AUDIO_SECONDS: usize = 20 * 60;
+const MAX_VIDEO_RAW_BYTES: usize = 1 << 30;
+const WAV_RATES: std::ops::RangeInclusive<u32> = 8_000..=384_000;
+/// CPU seconds one `ffmpeg` run may spend.
+const FFMPEG_CPU_SECONDS: &str = "120";
+/// Demuxers that read only the file they are given. Manifests (DASH, HLS,
+/// concat) name other files, which a client's bytes must not reach.
+const FFMPEG_FORMATS: &str = "mov,matroska,ogg,mp3,flac,wav,aac,avi,mpeg,mpegts,gif,\
+                              webp_pipe,bmp_pipe,tiff_pipe";
+
+/// `ffmpeg`/`ffprobe` restricted to [`FFMPEG_FORMATS`] and local files.
+fn ff(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(["-v", "error", "-format_whitelist", FFMPEG_FORMATS]);
+    cmd.args(["-protocol_whitelist", "file"]);
+    if program == "ffmpeg" {
+        cmd.args(["-timelimit", FFMPEG_CPU_SECONDS]);
+    }
+    cmd
+}
 
 /// Preprocessed vision input ready for GPU `VisionTower::encode_batch`.
 #[derive(Clone, Debug, PartialEq)]
@@ -321,7 +349,11 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
 
     let (tag, channels, sample_rate, bits) = fmt.context("WAV missing fmt chunk")?;
     let pcm = data.context("WAV missing data chunk")?;
-    ensure!(channels > 0 && sample_rate > 0, "WAV has 0 channels or 0 Hz rate");
+    ensure!(channels > 0, "WAV has 0 channels");
+    ensure!(
+        WAV_RATES.contains(&sample_rate),
+        "WAV sample rate {sample_rate} Hz is outside {WAV_RATES:?}"
+    );
     let ch = channels as usize;
 
     let mut mono = match (tag, bits) {
@@ -393,10 +425,19 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
         _ => bail!("unsupported WAV format tag {tag} with {bits} bits/sample"),
     };
 
+    ensure_audio_length(mono.len(), sample_rate as usize)?;
     if sample_rate != 16_000 {
         mono = resample_sinc_lanczos(&mono, sample_rate, 16_000);
     }
     Ok(mono)
+}
+
+fn ensure_audio_length(samples: usize, rate: usize) -> Result<()> {
+    ensure!(
+        samples <= MAX_AUDIO_SECONDS * rate,
+        "audio is longer than {MAX_AUDIO_SECONDS} s"
+    );
+    Ok(())
 }
 
 fn resample_sinc_lanczos(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
@@ -625,39 +666,34 @@ pub fn sample_video_frame_indices(
     overflow: VideoOverflow,
 ) -> Result<Vec<usize>> {
     ensure!(total_src_frames > 0, "video has 0 frames");
-    let mut indices: Vec<usize> = match target_fps {
+    let step = match target_fps {
         Some(fps) if fps > 0.0 && src_fps > 0.0 && duration_s > 0.0 => {
-            let step = src_fps / fps;
-            let n = ((duration_s * fps) as usize).max(1);
-            (0..n)
-                .map(|i| ((i as f64 * step) as usize).min(total_src_frames - 1))
-                .collect()
+            Some((src_fps / fps, ((duration_s * fps) as usize).max(1)))
         }
-        _ => (0..total_src_frames).collect(),
+        _ => None,
     };
-
-    if let Some(cap) = max_frames {
-        ensure!(cap > 0, "max_frames must be positive");
-        if indices.len() > cap {
-            match overflow {
-                VideoOverflow::Truncate => indices.truncate(cap),
-                VideoOverflow::Uniform => {
-                    let last = (indices.len() - 1) as f64;
-                    let mut picked = Vec::with_capacity(cap);
-                    for i in 0..cap {
-                        let pos = if cap == 1 {
-                            0
-                        } else {
-                            ((i as f64) * last / ((cap - 1) as f64)) as usize
-                        };
-                        picked.push(indices[pos]);
-                    }
-                    indices = picked;
-                }
-            }
+    let n = step.map_or(total_src_frames, |(_, n)| n);
+    let take = match max_frames {
+        Some(cap) => {
+            ensure!(cap > 0, "max_frames must be positive");
+            n.min(cap)
         }
-    }
-    Ok(indices)
+        None => n,
+    };
+    Ok((0..take)
+        .map(|i| {
+            let pos = if take == n || overflow == VideoOverflow::Truncate {
+                i
+            } else if take == 1 {
+                0
+            } else {
+                ((i as f64) * ((n - 1) as f64) / ((take - 1) as f64)) as usize
+            };
+            step.map_or(pos, |(step, _)| {
+                ((pos as f64 * step) as usize).min(total_src_frames - 1)
+            })
+        })
+        .collect())
 }
 
 /// Formats seconds as `"mm:ss"` matching `EmbeddingGemma2Processor::timestamp_fmt`.
@@ -674,16 +710,22 @@ impl TempMediaFile {
     fn write_new(bytes: &[u8], ext: &str) -> Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "lily_eg2_media_{}_{}_{}.{}",
-            std::process::id(),
-            id,
-            bytes.len(),
-            ext
-        ));
-        std::fs::write(&path, bytes)
-            .with_context(|| format!("writing temp media {}", path.display()))?;
-        Ok(Self { path })
+        // The clock keeps a file a killed process left behind from colliding.
+        let nanos =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir()
+            .join(format!("lily_eg2_media_{}_{id}_{nanos}.{ext}", std::process::id(),));
+        // Client media: owner-only, and never through a file already there.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("creating temp media {}", path.display()))?;
+        let tmp = Self { path };
+        file.write_all(bytes)
+            .with_context(|| format!("writing temp media {}", tmp.path.display()))?;
+        Ok(tmp)
     }
 }
 
@@ -705,8 +747,8 @@ pub fn decode_video(
     ensure!(!bytes.is_empty(), "video data is empty");
     let tmp = TempMediaFile::write_new(bytes, "bin")?;
 
-    let probe = Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
+    let probe = ff("ffprobe")
+        .args(["-print_format", "json", "-show_streams", "-show_format"])
         .arg(&tmp.path)
         .output()
         .context("running ffprobe to inspect video")?;
@@ -747,6 +789,17 @@ pub fn decode_video(
         limits.max_source_pixels
     );
 
+    let rotation = vstream
+        .get("side_data_list")
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.iter().find_map(|d| d.get("rotation")?.as_f64()))
+        .unwrap_or(0.0);
+    let (width, height) = if (rotation.abs() % 180.0 - 90.0).abs() < 1.0 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+
     let src_fps = parse_ffprobe_rate(
         vstream
             .get("avg_frame_rate")
@@ -779,10 +832,15 @@ pub fn decode_video(
 
     let frame_bytes = (width as usize) * (height as usize) * 3;
     // When metadata lacks exact frame count or fps, extract directly at target fps up to cap.
-    let (selected_indices, timestamps_s, raw_rgb) = if nb_frames > 0 && src_fps > 0.0 {
+    ensure!(
+        frame_bytes.saturating_mul(opts.max_frames) <= MAX_VIDEO_RAW_BYTES,
+        "video_max_frames {} at {width}x{height} exceeds {MAX_VIDEO_RAW_BYTES} decoded bytes",
+        opts.max_frames
+    );
+    let (timestamps_s, raw_rgb) = if nb_frames > 0 && src_fps > 0.0 {
         let dur =
             if duration_s > 0.0 { duration_s } else { nb_frames as f64 / src_fps };
-        let target_indices = sample_video_frame_indices(
+        let mut target_indices = sample_video_frame_indices(
             nb_frames,
             src_fps,
             dur,
@@ -790,6 +848,8 @@ pub fn decode_video(
             Some(opts.max_frames),
             opts.overflow,
         )?;
+        // `select` emits a source frame once, so repeats would shift timestamps.
+        target_indices.dedup();
         let select_expr = format!(
             "select='{}'",
             target_indices
@@ -800,7 +860,14 @@ pub fn decode_video(
         );
         let raw = run_ffmpeg_raw_frames(
             &tmp.path,
-            &["-vf", &select_expr, "-vsync", "0"],
+            &[
+                "-vf",
+                &select_expr,
+                "-vsync",
+                "0",
+                "-frames:v",
+                &target_indices.len().to_string(),
+            ],
             target_indices.len(),
             frame_bytes,
         )?;
@@ -809,7 +876,7 @@ pub fn decode_video(
             .iter()
             .map(|&idx| (idx as f64 / src_fps) as f32)
             .collect();
-        (target_indices[..count].to_vec(), ts, raw)
+        (ts, raw)
     } else {
         let vf = format!("fps={}", opts.fps.max(0.1));
         let max_s = opts.max_frames.to_string();
@@ -821,9 +888,8 @@ pub fn decode_video(
         )?;
         let count = raw.len() / frame_bytes;
         let ts: Vec<f32> = (0..count).map(|i| i as f32 / opts.fps.max(0.1)).collect();
-        ((0..count).collect(), ts, raw)
+        (ts, raw)
     };
-    let _ = selected_indices;
     let n_frames = raw_rgb.len() / frame_bytes;
     ensure!(n_frames > 0, "ffmpeg decoded 0 video frames");
 
@@ -881,8 +947,8 @@ fn run_ffmpeg_raw_frames(
     expected_frames: usize,
     frame_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-i"]).arg(path);
+    let mut cmd = ff("ffmpeg");
+    cmd.arg("-i").arg(path);
     cmd.args(extra_args);
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
     let out = cmd.output().context("running ffmpeg to decode video frames")?;
@@ -903,10 +969,8 @@ fn run_ffmpeg_raw_frames(
 
 fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbImage> {
     let tmp = TempMediaFile::write_new(bytes, "img")?;
-    let probe = Command::new("ffprobe")
+    let probe = ff("ffprobe")
         .args([
-            "-v",
-            "error",
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -939,8 +1003,9 @@ fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbIma
         u64::from(w) * u64::from(h),
         limits.max_source_pixels
     );
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    // `-noautorotate` keeps the probed size, as the PNG/JPEG decoders do.
+    let out = ff("ffmpeg")
+        .args(["-noautorotate", "-i"])
         .arg(&tmp.path)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
         .output()
@@ -961,9 +1026,11 @@ fn decode_audio_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
 }
 
 fn run_ffmpeg_audio_path(path: &std::path::Path) -> Result<Vec<f32>> {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    // One second past the limit, so a longer clip is refused rather than cut.
+    let out = ff("ffmpeg")
+        .arg("-i")
         .arg(path)
+        .args(["-t", &(MAX_AUDIO_SECONDS + 1).to_string()])
         .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
         .output()
         .context("running ffmpeg for audio decode")?;
@@ -973,6 +1040,7 @@ fn run_ffmpeg_audio_path(path: &std::path::Path) -> Result<Vec<f32>> {
         String::from_utf8_lossy(&out.stderr).trim()
     );
     ensure!(out.stdout.len().is_multiple_of(4), "odd f32le byte count");
+    ensure_audio_length(out.stdout.len() / 4, 16_000)?;
     Ok(out
         .stdout
         .chunks_exact(4)

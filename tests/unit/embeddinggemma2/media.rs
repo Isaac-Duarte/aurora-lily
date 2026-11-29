@@ -106,12 +106,12 @@ fn wav_decode_fft_and_gemma4a_log_mel_match_sine_peak() {
 }
 
 #[test]
-#[ignore = "requires local mmproj GGUF checkpoints"]
+#[ignore = "requires LILY_EG2_DIR"]
 fn local_mmproj_ggufs_validate() {
     for q in ["BF16", "Q8_0"] {
-        let model_p = std::path::PathBuf::from(format!(
-            "/home/isaac/aurora/models/embeddinggemma2/embeddinggemma-2-{q}.gguf"
-        ));
+        let dir = std::env::var("LILY_EG2_DIR").expect("LILY_EG2_DIR");
+        let model_p =
+            std::path::PathBuf::from(dir).join(format!("embeddinggemma-2-{q}.gguf"));
         let found = crate::embeddinggemma2::mmproj::find_mmproj_beside(&model_p, 512)
             .unwrap()
             .expect("mmproj found");
@@ -177,4 +177,79 @@ fn mmproj_config_validates_defaults_and_rejects_mismatch() {
     };
     let _ = cfg;
     let _: BTreeMap<String, GgmlType> = BTreeMap::new();
+}
+
+#[test]
+fn manifests_cannot_name_other_files() {
+    let name = format!("lily_eg2_secret_{}.wav", std::process::id());
+    let secret = std::env::temp_dir().join(&name);
+    std::fs::write(&secret, encode_pcm16_wav(16_000, 1, &[1000; 1600])).unwrap();
+    // `concat` resolves the name beside the manifest, which lands in temp_dir.
+    let manifest = format!("ffconcat version 1.0\nfile {name}\n");
+    let got = decode_audio_pcm16k(manifest.as_bytes());
+    std::fs::remove_file(&secret).unwrap();
+    assert!(got.is_err(), "a concat manifest read another file");
+}
+
+#[test]
+fn hostile_media_parameters_are_bounded() {
+    let err = decode_audio_pcm16k(&encode_pcm16_wav(1, 1, &[0; 16])).unwrap_err();
+    assert!(err.to_string().contains("sample rate"), "{err}");
+
+    let picked = sample_video_frame_indices(
+        90,
+        30.0,
+        3.0,
+        Some(1e12),
+        Some(4),
+        VideoOverflow::Uniform,
+    )
+    .unwrap();
+    assert_eq!(picked.len(), 4);
+    assert_eq!(picked.last(), Some(&89));
+}
+
+#[test]
+fn rotated_video_keeps_its_displayed_shape() {
+    let dir = std::env::temp_dir().join(format!("lily_eg2_rot_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (flat, turned) = (dir.join("flat.mp4"), dir.join("turned.mp4"));
+    let ffmpeg = |args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let os = std::ffi::OsStr::new;
+    ffmpeg(&[
+        os("-f"),
+        os("lavfi"),
+        os("-i"),
+        os("testsrc=size=192x96:rate=1:duration=1"),
+        flat.as_os_str(),
+    ]);
+    ffmpeg(&[
+        os("-display_rotation"),
+        os("90"),
+        os("-i"),
+        flat.as_os_str(),
+        os("-c"),
+        os("copy"),
+        turned.as_os_str(),
+    ]);
+    let bytes = std::fs::read(&turned).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let video = decode_video(
+        &bytes,
+        &VideoOptions::default(),
+        &ImageLimits::default(),
+        &VisionConfig::embeddinggemma_2(),
+        None,
+        None,
+    )
+    .unwrap();
+    let frame = &video.frames[0];
+    assert!(frame.grid_h > frame.grid_w, "{} x {}", frame.grid_w, frame.grid_h);
 }

@@ -429,7 +429,8 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
         ..EmbeddingMmPolicy::text_only("enabled below")
     };
 
-    let png_uri = format!("data:image/png;base64,{}", encode_base64(&minimal_1x1_png()));
+    let png_uri =
+        format!("data:image/png;base64,{}", encode_base64(&minimal_1x1_png()));
     let wav_b64 = encode_base64(&minimal_wav_16k(16_000));
     let wav_uri = format!("data:audio/wav;base64,{wav_b64}");
 
@@ -466,7 +467,9 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
     }))
     .unwrap();
     let p2 = prepare_embedding(parts_req, &tok, &cfg, &mm).unwrap();
-    assert!(matches!(p2.kind, PreparedEmbeddingKind::Multimodal(ref v) if v.len() == 1));
+    assert!(
+        matches!(p2.kind, PreparedEmbeddingKind::Multimodal(ref v) if v.len() == 1)
+    );
 
     // 3. Mixed batch combining text strings, parts array, and content object.
     let mixed_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
@@ -499,6 +502,12 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
         serde_json::json!({"input": "hi", "video_fps": 0.0}),
         serde_json::json!({"input": "hi", "video_max_frames": 0}),
         serde_json::json!({"input": "hi", "image_max_soft_tokens": 0}),
+        serde_json::json!({"input": "hi", "image_max_soft_tokens": 10_000_000}),
+        serde_json::json!({"input": "hi", "video_fps": 1e9}),
+        serde_json::json!({"input": "hi", "video_max_frames": 128, "video_max_soft_tokens": 1120}),
+        // Media past the per-request token budget stops at the part that crosses it.
+        serde_json::json!({"image_max_soft_tokens": 1120, "input":
+            vec![serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}); 40]}),
     ] {
         let req: EmbeddingRequest = serde_json::from_value(bad).unwrap();
         assert!(prepare_embedding(req, &tok, &cfg, &mm).is_err());

@@ -32,8 +32,9 @@ use super::data_uri::{
 use super::timings::Speculation;
 use super::tools::{ToolSchema, template_tool_calls};
 use crate::embeddinggemma2::media::{
-    DEFAULT_IMAGE_MAX_SOFT_TOKENS, VideoOptions, compute_gemma4a_log_mel,
-    decode_audio_pcm16k, decode_video, preprocess_image_bytes,
+    DEFAULT_IMAGE_MAX_SOFT_TOKENS, MAX_SOFT_TOKENS, MAX_VIDEO_FPS, MAX_VIDEO_FRAMES,
+    VideoOptions, compute_gemma4a_log_mel, decode_audio_pcm16k, decode_video,
+    preprocess_image_bytes,
 };
 use crate::embeddinggemma2::mmproj::{AudioConfig, VisionConfig};
 use crate::embeddinggemma2::multimodal::{
@@ -1453,25 +1454,43 @@ fn resolve_mm_options(
 ) -> Result<(usize, VideoOptions)> {
     let image_max_soft =
         request.image_max_soft_tokens.unwrap_or(mm.default_image_max_soft_tokens);
-    ensure!(image_max_soft >= 1, "image_max_soft_tokens must be >= 1");
+    ensure!(
+        (1..=MAX_SOFT_TOKENS).contains(&image_max_soft),
+        "image_max_soft_tokens must be in 1..={MAX_SOFT_TOKENS}"
+    );
 
     let fps = request.video_fps.unwrap_or(mm.default_video.fps);
-    ensure!(fps.is_finite() && fps > 0.0, "video_fps must be finite and > 0");
+    ensure!(
+        fps > 0.0 && fps <= MAX_VIDEO_FPS,
+        "video_fps must be > 0 and <= {MAX_VIDEO_FPS}"
+    );
 
     let max_frames = request.video_max_frames.unwrap_or(mm.default_video.max_frames);
-    ensure!(max_frames >= 1, "video_max_frames must be >= 1");
+    ensure!(
+        (1..=MAX_VIDEO_FRAMES).contains(&max_frames),
+        "video_max_frames must be in 1..={MAX_VIDEO_FRAMES}"
+    );
 
     let max_soft_tokens_per_frame = request
         .video_max_soft_tokens
         .unwrap_or(mm.default_video.max_soft_tokens_per_frame);
-    ensure!(max_soft_tokens_per_frame >= 1, "video_max_soft_tokens must be >= 1");
+    ensure!(
+        (1..=MAX_SOFT_TOKENS).contains(&max_soft_tokens_per_frame),
+        "video_max_soft_tokens must be in 1..={MAX_SOFT_TOKENS}"
+    );
+    ensure!(
+        max_frames * max_soft_tokens_per_frame <= MAX_REQUEST_MEDIA_TOKENS,
+        "video_max_frames * video_max_soft_tokens exceeds {MAX_REQUEST_MEDIA_TOKENS}"
+    );
 
     let video_opts = VideoOptions {
         fps,
         max_frames,
         overflow: mm.default_video.overflow,
         max_soft_tokens_per_frame,
-        add_timestamps: request.video_timestamps.unwrap_or(mm.default_video.add_timestamps),
+        add_timestamps: request
+            .video_timestamps
+            .unwrap_or(mm.default_video.add_timestamps),
         include_audio: request
             .video_include_audio
             .unwrap_or(mm.default_video.include_audio),
@@ -1479,11 +1498,31 @@ fn resolve_mm_options(
     Ok((image_max_soft, video_opts))
 }
 
+/// Media tokens one request may decode to, over all its items. Each costs up
+/// to 28 KB of host memory before the engine sees it.
+const MAX_REQUEST_MEDIA_TOKENS: usize = 32_768;
+/// Items in one `input` array (OpenAI's limit).
+const MAX_REQUEST_ITEMS: usize = 2048;
+
+/// Soft tokens a decoded media part puts into its sequence.
+fn media_tokens(part: &MultimodalPart) -> usize {
+    match part {
+        MultimodalPart::Text(_) => 0,
+        MultimodalPart::Image(v) => v.soft_tokens,
+        MultimodalPart::Audio(chunks) => chunks.iter().map(|c| c.n_out_tokens).sum(),
+        MultimodalPart::Video { decoded, .. } => {
+            decoded.frames.iter().map(|f| f.soft_tokens).sum::<usize>()
+                + decoded.audio.iter().map(|c| c.n_out_tokens).sum::<usize>()
+        }
+    }
+}
+
 fn prepare_mm_item(
     parts: Vec<EmbeddingContentPart>,
     mm: &EmbeddingMmPolicy,
     image_max_soft: usize,
     video_opts: &VideoOptions,
+    media_left: &mut usize,
 ) -> Result<MultimodalInput> {
     ensure!(!parts.is_empty(), "content parts must not be empty");
     let mut out = Vec::with_capacity(parts.len());
@@ -1493,7 +1532,8 @@ fn prepare_mm_item(
                 out.push(MultimodalPart::Text(part.text.unwrap_or_default()));
             }
             "image_url" | "input_image" => {
-                let vcfg = mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let vcfg =
+                    mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
                 let url = part.image_url.with_context(|| {
                     format!("content part type {:?} has no image_url", part.kind)
                 })?;
@@ -1509,8 +1549,9 @@ fn prepare_mm_item(
             }
             "input_audio" => {
                 let acfg = mm.audio.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
-                let ia =
-                    part.input_audio.context("content part type \"input_audio\" has no input_audio")?;
+                let ia = part
+                    .input_audio
+                    .context("content part type \"input_audio\" has no input_audio")?;
                 let bytes = decode_audio_input(&ia.data, ia.format.as_deref())?;
                 let pcm = decode_audio_pcm16k(&bytes)?;
                 let chunks = compute_gemma4a_log_mel(&pcm, acfg)?;
@@ -1527,7 +1568,8 @@ fn prepare_mm_item(
                 out.push(MultimodalPart::Audio(chunks));
             }
             "video_url" => {
-                let vcfg = mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
+                let vcfg =
+                    mm.vision.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
                 let url = part
                     .video_url
                     .context("content part type \"video_url\" has no video_url")?;
@@ -1551,6 +1593,15 @@ fn prepare_mm_item(
                  image_url, input_image, input_audio, audio_url, and video_url)"
             ),
         }
+        // Checked part by part, so decoding stops at the limit.
+        if let Some(part) = out.last() {
+            *media_left =
+                media_left.checked_sub(media_tokens(part)).with_context(|| {
+                    format!(
+                        "the request's media exceeds {MAX_REQUEST_MEDIA_TOKENS} tokens"
+                    )
+                })?;
+        }
     }
     Ok(MultimodalInput { parts: out })
 }
@@ -1566,6 +1617,7 @@ pub fn prepare_embedding(
     let (format, dimensions, normalize) = validate_embedding_header(&request, cfg)?;
     let (image_max_soft, video_opts) = resolve_mm_options(&request, mm)?;
 
+    let mut media_left = MAX_REQUEST_MEDIA_TOKENS;
     let (kind, prompt_tokens) = match request.input {
         EmbeddingInput::Single(s) => {
             let seqs = vec![tokenizer.encode(&s)?];
@@ -1592,7 +1644,13 @@ pub fn prepare_embedding(
             (PreparedEmbeddingKind::Tokens(batches), pt)
         }
         EmbeddingInput::ContentObj(obj) => {
-            let mm_in = prepare_mm_item(obj.content, mm, image_max_soft, &video_opts)?;
+            let mm_in = prepare_mm_item(
+                obj.content,
+                mm,
+                image_max_soft,
+                &video_opts,
+                &mut media_left,
+            )?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
                 pt <= cfg.context_length,
@@ -1602,7 +1660,13 @@ pub fn prepare_embedding(
             (PreparedEmbeddingKind::Multimodal(vec![mm_in]), pt)
         }
         EmbeddingInput::Parts(parts) => {
-            let mm_in = prepare_mm_item(parts, mm, image_max_soft, &video_opts)?;
+            let mm_in = prepare_mm_item(
+                parts,
+                mm,
+                image_max_soft,
+                &video_opts,
+                &mut media_left,
+            )?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
                 pt <= cfg.context_length,
@@ -1613,6 +1677,10 @@ pub fn prepare_embedding(
         }
         EmbeddingInput::MixedBatch(items) => {
             ensure!(!items.is_empty(), "input must not be empty");
+            ensure!(
+                items.len() <= MAX_REQUEST_ITEMS,
+                "input has more than {MAX_REQUEST_ITEMS} items"
+            );
             let mut mm_inputs = Vec::with_capacity(items.len());
             let mut prompt_tokens = 0usize;
             for (idx, item) in items.into_iter().enumerate() {
@@ -1620,12 +1688,20 @@ pub fn prepare_embedding(
                     EmbeddingBatchItem::Text(s) => {
                         MultimodalInput { parts: vec![MultimodalPart::Text(s)] }
                     }
-                    EmbeddingBatchItem::ContentObj(obj) => {
-                        prepare_mm_item(obj.content, mm, image_max_soft, &video_opts)?
-                    }
-                    EmbeddingBatchItem::Parts(parts) => {
-                        prepare_mm_item(parts, mm, image_max_soft, &video_opts)?
-                    }
+                    EmbeddingBatchItem::ContentObj(obj) => prepare_mm_item(
+                        obj.content,
+                        mm,
+                        image_max_soft,
+                        &video_opts,
+                        &mut media_left,
+                    )?,
+                    EmbeddingBatchItem::Parts(parts) => prepare_mm_item(
+                        parts,
+                        mm,
+                        image_max_soft,
+                        &video_opts,
+                        &mut media_left,
+                    )?,
                 };
                 let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
                 ensure!(

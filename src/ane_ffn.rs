@@ -37,9 +37,9 @@ use crate::ane::{
     sync_file_is_signaled, sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
-    AneTarget, compile_linear_fp16, compile_linear_int4, compile_linear_int8,
-    quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
-    surface_row_stride,
+    AneTarget, WeightMatrix, compile_gelu_mlp, compile_linear_fp16, compile_linear_int4,
+    compile_linear_int8, compile_swiglu_ffn, quantize_weights_per_channel_int4,
+    quantize_weights_per_channel_int8, surface_row_stride,
 };
 use crate::gguf::Gguf;
 use crate::kernels::ane as ane_k;
@@ -666,9 +666,13 @@ enum GateUpProj {
     Split { gate: AneLinear, up: AneLinear },
 }
 
-struct AneFfnLayer {
-    gate_up: GateUpProj,
-    down: AneLinear,
+enum AneFfnLayer {
+    /// Single fused SwiGLU subgraph (`gate -> SiLU -> up -> PE mul -> down`)
+    /// executing entirely on ANE with L2-resident intermediates and `__DATA,__bss`
+    /// scratch.
+    FusedSubgraph(AneLinear),
+    /// Split fallback (`gate_up` -> GPU/CPU SwiGLU -> `down`).
+    Split { gate_up: GateUpProj, down: AneLinear },
 }
 
 struct AneMixerLayer {
@@ -742,6 +746,190 @@ fn compile_weights(
     compile_weights_with_bias(chip, quant, m, k, n, w_f32, None)
 }
 
+/// Compiles a full dense SwiGLU FFN (`gate`, `up`, `down`) into a single
+/// multi-op ABI v3 `.hwx` subgraph program.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_swiglu_ffn_weights(
+    chip: u32,
+    quant: AneQuant,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate_f32: &[f32],
+    up_f32: &[f32],
+    down_f32: &[f32],
+) -> Result<Vec<u8>> {
+    ensure!(
+        m > 0 && hidden > 0 && ff > 0,
+        "SwiGLU FFN dimensions must be non-zero (m={m}, hidden={hidden}, ff={ff})"
+    );
+    let expected = ff
+        .checked_mul(hidden)
+        .ok_or_else(|| anyhow!("SwiGLU FFN weight size overflow ({ff} x {hidden})"))?;
+    ensure!(
+        gate_f32.len() == expected && up_f32.len() == expected && down_f32.len() == expected,
+        "SwiGLU FFN weight len mismatch (gate={}, up={}, down={}, expected={expected})",
+        gate_f32.len(),
+        up_f32.len(),
+        down_f32.len(),
+    );
+    let compiled = match quant {
+        AneQuant::Int4 => {
+            let (g_c, g_s) = quantize_weights_per_channel_int4(gate_f32, ff, hidden)?;
+            let (u_c, u_s) = quantize_weights_per_channel_int4(up_f32, ff, hidden)?;
+            let (d_c, d_s) = quantize_weights_per_channel_int4(down_f32, hidden, ff)?;
+            compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int4 { codes: &g_c, scales: &g_s, bias: None },
+                WeightMatrix::Int4 { codes: &u_c, scales: &u_s, bias: None },
+                WeightMatrix::Int4 { codes: &d_c, scales: &d_s, bias: None },
+            )?
+        }
+        AneQuant::Int8 => {
+            let (g_c, g_s) = quantize_weights_per_channel_int8(gate_f32, ff, hidden)?;
+            let (u_c, u_s) = quantize_weights_per_channel_int8(up_f32, ff, hidden)?;
+            let (d_c, d_s) = quantize_weights_per_channel_int8(down_f32, hidden, ff)?;
+            compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int8 { codes: &g_c, scales: &g_s, bias: None },
+                WeightMatrix::Int8 { codes: &u_c, scales: &u_s, bias: None },
+                WeightMatrix::Int8 { codes: &d_c, scales: &d_s, bias: None },
+            )?
+        }
+        AneQuant::Fp16 => {
+            let g_f16: Vec<u16> =
+                gate_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let u_f16: Vec<u16> =
+                up_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let d_f16: Vec<u16> =
+                down_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Fp16 { weights: &g_f16, bias: None },
+                WeightMatrix::Fp16 { weights: &u_f16, bias: None },
+                WeightMatrix::Fp16 { weights: &d_f16, bias: None },
+            )?
+        }
+    };
+    Ok(compiled.hwx)
+}
+
+/// Compiles a full GELU-ERF MLP (`up` + optional bias -> GELU -> `down` +
+/// optional bias) into a single multi-op ABI v3 `.hwx` subgraph program.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_gelu_mlp_weights(
+    chip: u32,
+    quant: AneQuant,
+    m: usize,
+    in_c: usize,
+    mid_c: usize,
+    out_c: usize,
+    up_f32: &[f32],
+    up_bias_f32: Option<&[f32]>,
+    down_f32: &[f32],
+    down_bias_f32: Option<&[f32]>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        m > 0 && in_c > 0 && mid_c > 0 && out_c > 0,
+        "GELU MLP dimensions must be non-zero (m={m}, in_c={in_c}, mid_c={mid_c}, out_c={out_c})"
+    );
+    let up_expected = mid_c
+        .checked_mul(in_c)
+        .ok_or_else(|| anyhow!("GELU MLP up weight size overflow ({mid_c} x {in_c})"))?;
+    let down_expected = out_c
+        .checked_mul(mid_c)
+        .ok_or_else(|| anyhow!("GELU MLP down weight size overflow ({out_c} x {mid_c})"))?;
+    ensure!(
+        up_f32.len() == up_expected,
+        "GELU MLP up weight len {} != {up_expected}",
+        up_f32.len()
+    );
+    ensure!(
+        down_f32.len() == down_expected,
+        "GELU MLP down weight len {} != {down_expected}",
+        down_f32.len()
+    );
+    if let Some(b) = up_bias_f32 {
+        ensure!(b.len() == mid_c, "GELU MLP up bias len {} != {mid_c}", b.len());
+    }
+    if let Some(b) = down_bias_f32 {
+        ensure!(b.len() == out_c, "GELU MLP down bias len {} != {out_c}", b.len());
+    }
+    let up_bias_f16: Option<Vec<u16>> =
+        up_bias_f32.map(|b| b.iter().map(|&v| f16::from_f32(v).to_bits()).collect());
+    let down_bias_f16: Option<Vec<u16>> =
+        down_bias_f32.map(|b| b.iter().map(|&v| f16::from_f32(v).to_bits()).collect());
+    let compiled = match quant {
+        AneQuant::Int4 => {
+            let (u_c, u_s) = quantize_weights_per_channel_int4(up_f32, mid_c, in_c)?;
+            let (d_c, d_s) = quantize_weights_per_channel_int4(down_f32, out_c, mid_c)?;
+            compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Int4 {
+                    codes: &u_c,
+                    scales: &u_s,
+                    bias: up_bias_f16.as_deref(),
+                },
+                WeightMatrix::Int4 {
+                    codes: &d_c,
+                    scales: &d_s,
+                    bias: down_bias_f16.as_deref(),
+                },
+            )?
+        }
+        AneQuant::Int8 => {
+            let (u_c, u_s) = quantize_weights_per_channel_int8(up_f32, mid_c, in_c)?;
+            let (d_c, d_s) = quantize_weights_per_channel_int8(down_f32, out_c, mid_c)?;
+            compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Int8 {
+                    codes: &u_c,
+                    scales: &u_s,
+                    bias: up_bias_f16.as_deref(),
+                },
+                WeightMatrix::Int8 {
+                    codes: &d_c,
+                    scales: &d_s,
+                    bias: down_bias_f16.as_deref(),
+                },
+            )?
+        }
+        AneQuant::Fp16 => {
+            let u_f16: Vec<u16> =
+                up_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let d_f16: Vec<u16> =
+                down_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Fp16 { weights: &u_f16, bias: up_bias_f16.as_deref() },
+                WeightMatrix::Fp16 { weights: &d_f16, bias: down_bias_f16.as_deref() },
+            )?
+        }
+    };
+    Ok(compiled.hwx)
+}
+
 impl AneDenseFfn {
     /// Probes device capabilities and honors `LILY_ANE_PREFILL` (and
     /// `LILY_ANE_PREFILL_MIXER` / `LILY_ANE_NO_DMABUF`) overrides. When
@@ -763,6 +951,10 @@ impl AneDenseFfn {
         }
 
         let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+            .ok()
+            .and_then(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+        let no_subgraph = std::env::var("LILY_ANE_NO_SUBGRAPH")
             .ok()
             .and_then(|v| parse_bool_env(&v))
             .unwrap_or(false);
@@ -840,6 +1032,7 @@ impl AneDenseFfn {
             format!("opening {} for ANE weights", gguf.path.display())
         })?;
         let mut ffn_layers = Vec::with_capacity(max_layers);
+        let mut fused_ffn_layers = 0usize;
 
         for il in 0..max_layers {
             let gate_f32 =
@@ -855,8 +1048,46 @@ impl AneDenseFfn {
                 "layer {il} dense FFN weight shape mismatch"
             );
 
-            // Try fused [gate; up] first (1 ANE call instead of 2); fall back to split
-            // gate + up if 2*ff exceeds the compiler's task/chunk limits.
+            // Prefer compiling the full SwiGLU FFN (`gate -> SiLU -> up -> mul -> down`)
+            // into a single multi-op HWX subgraph with on-chip L2 intermediates and
+            // `__DATA,__bss` scratch: 1 ANE program slot, 1 launch, 0 GPU SwiGLU passes.
+            if !no_subgraph
+                && let Ok(subgraph_hwx) = compile_swiglu_ffn_weights(
+                    dev.chip_family,
+                    quant,
+                    chunk_m,
+                    hidden,
+                    ff,
+                    &gate_f32,
+                    &up_f32,
+                    &down_f32,
+                )
+            {
+                match AneLinear::load_hwx(
+                    ctx,
+                    &dev.path,
+                    &subgraph_hwx,
+                    chunk_m,
+                    hidden,
+                    hidden,
+                    dmabuf_sync,
+                ) {
+                    Ok(prog) => {
+                        ffn_layers.push(std::cell::RefCell::new(
+                            AneFfnLayer::FusedSubgraph(prog),
+                        ));
+                        fused_ffn_layers += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ane_ffn: layer {il}/{max_layers} fused subgraph load failed ({e:#}); trying split fallback"
+                        );
+                    }
+                }
+            }
+
+            // Fallback: fused [gate; up] (or split gate + up) -> GPU SwiGLU -> down.
             let mut fused_w = Vec::with_capacity(2 * ff * hidden);
             fused_w.extend_from_slice(&gate_f32);
             fused_w.extend_from_slice(&up_f32);
@@ -993,7 +1224,10 @@ impl AneDenseFfn {
                 }
             };
 
-            ffn_layers.push(std::cell::RefCell::new(AneFfnLayer { gate_up, down }));
+            ffn_layers.push(std::cell::RefCell::new(AneFfnLayer::Split {
+                gate_up,
+                down,
+            }));
         }
 
         if ffn_layers.is_empty() {
@@ -1058,10 +1292,11 @@ impl AneDenseFfn {
 
         let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         eprintln!(
-            "ane_ffn: loaded {}/{} FFN layers, {}/{} mixer layers ({} mixer projs) on {} \
+            "ane_ffn: loaded {}/{} FFN layers ({} fused subgraphs), {}/{} mixer layers ({} mixer projs) on {} \
              ({}, {}, {}, chunk_m={}, min_rows={}) in {:.2}s",
             ffn_layers.len(),
             n_layer,
+            fused_ffn_layers,
             mixer_loaded_layers,
             if prefill_cfg.enable_mixer { max_mixer_layers } else { 0 },
             mixer_loaded_projs,
@@ -1403,7 +1638,21 @@ impl AneDenseFfn {
 
         let ff = self.ff;
         let hidden = self.hidden;
-        let AneFfnLayer { gate_up, down } = &mut *layer;
+        let (gate_up, down) = match &mut *layer {
+            AneFfnLayer::FusedSubgraph(prog) => {
+                return prog.run(
+                    ctx,
+                    pass,
+                    ring,
+                    begin_pass,
+                    xn,
+                    m,
+                    &[(sout, 0, hidden)],
+                    |_| Ok(()),
+                );
+            }
+            AneFfnLayer::Split { gate_up, down } => (gate_up, down),
+        };
 
         if down.is_dmabuf_sync() {
             down.ensure_healthy()?;

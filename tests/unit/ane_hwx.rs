@@ -162,6 +162,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     let mut file_ranges = Vec::new();
     let mut all_sects = Vec::new();
     let mut guard = false;
+    let mut scratch: Option<(Sect, u64)> = None;
     let mut text = Sect::default();
     let mut constants = Sect::default();
     let mut kernel = Sect::default();
@@ -200,7 +201,16 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
                     assert_eq!(flags, 4);
                     guard = true;
                 } else {
-                    if seg == "__FVMLIB" {
+                    if seg == "__DATA" {
+                        assert_eq!(file, 0);
+                        assert_eq!(filesz, 0);
+                        assert_eq!(vm % 0x4000, 0);
+                        assert_eq!(size % 0x4000, 0);
+                        assert_eq!(prot, 3);
+                        assert_eq!(nsects, 1);
+                        assert!(size <= MAX_SEGMENT_VM_BYTES as u64);
+                        assert_eq!(flags, 4);
+                    } else if seg == "__FVMLIB" {
                         assert_eq!(file, 0);
                         assert_eq!(filesz, 0);
                         assert_eq!(vm % 0x4000, 0);
@@ -218,7 +228,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
                         if seg == "__TEXT" {
                             assert_eq!(prot, 5);
                             assert_eq!(nsects, 2);
-                            assert_eq!(flags, 0);
+                            assert_eq!(flags, if scratch.is_some() { 4 } else { 0 });
                         } else if seg == "__KERN_0" {
                             assert_eq!(prot, 1);
                             assert_eq!(nsects, 1);
@@ -248,7 +258,15 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
                         assert!(sect.vm >= vm && sect.vm - vm + sect.size <= size);
                         sect_vm_ranges.push((sect.vm, sect.size));
 
-                        if seg == "__FVMLIB" {
+                        if seg == "__DATA" {
+                            assert_eq!(sname, "__bss");
+                            assert_eq!(sect.offset, 0);
+                            assert_eq!(sect.reloff, 0);
+                            assert_eq!(sect.nreloc, 0);
+                            assert_eq!(sect.vm, vm);
+                            assert_eq!(sflags, 0x25);
+                            scratch = Some((sect, size));
+                        } else if seg == "__FVMLIB" {
                             assert_eq!(sect.offset, 0);
                             assert_eq!(sect.reloff, 0);
                             assert_eq!(sect.nreloc, 0);
@@ -403,8 +421,21 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
 
     // Program descriptor exact check
     let poff = prog_off.expect("missing program descriptor");
-    assert_eq!(rd_u32(hwx, poff + 4), 0x8a0);
-    assert_eq!(rd_u32(hwx, poff + 0x0c), 0x222);
+    if let Some((sc, _)) = scratch {
+        assert_eq!(rd_u32(hwx, poff + 4), 0x8c0);
+        assert_eq!(rd_u32(hwx, poff + 0x0c), 0x22a);
+        assert_eq!(rd_u64(hwx, poff + 0x40), sc.vm);
+        assert_eq!(rd_u32(hwx, poff + 0x858), sc.size as u32);
+        assert_eq!(rd_u32(hwx, poff + 0x870), 4);
+        assert_eq!(rd_u32(hwx, poff + 0x8a0), 0x461c_4000);
+        assert_eq!(&hwx[poff + 0x8b8..poff + 0x8bd], b"main\0");
+    } else {
+        assert_eq!(rd_u32(hwx, poff + 4), 0x8a0);
+        assert_eq!(rd_u32(hwx, poff + 0x0c), 0x222);
+        assert_eq!(rd_u32(hwx, poff + 0x870), 2);
+        assert_eq!(rd_u32(hwx, poff + 0x880), 0x461c_4000);
+        assert_eq!(&hwx[poff + 0x898..poff + 0x89d], b"main\0");
+    }
     assert_eq!(rd_u64(hwx, poff + 0x10), text.vm);
     assert_eq!(rd_u64(hwx, poff + 0x20), constants.vm);
     assert_eq!(rd_u64(hwx, poff + 0x70), surfaces[0].sect.vm);
@@ -416,9 +447,6 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     let expected_tasks = rd_u32(hwx, poff + 0x830);
     let expected_records = rd_u32(hwx, poff + 0x860);
     assert_eq!(rd_u32(hwx, poff + 0x868), 4);
-    assert_eq!(rd_u32(hwx, poff + 0x870), 2);
-    assert_eq!(rd_u32(hwx, poff + 0x880), 0x461c_4000);
-    assert_eq!(&hwx[poff + 0x898..poff + 0x89d], b"main\0");
 
     // Task stream + relocation + DMA bounds validation (ane_h16_tasks.h)
     let text_bytes =
@@ -428,6 +456,9 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     assert!(text_bytes[4..16].iter().all(|&b| b == 0));
 
     let mut bound = [0u64; 64];
+    if let Some((sc, sc_vm)) = scratch {
+        bound[3] = sc.size.min(sc_vm);
+    }
     bound[6] = surfaces[0].alloc;
     bound[7] = surfaces[1].alloc;
     bound[8] = kernel.size;
@@ -435,6 +466,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     let mut payload_sites = vec![false; text_bytes.len() / 4];
     let mut tpos = 16usize;
     let mut task_count = 0u32;
+    let mut expected_relocs = 0u32;
     let mut record_limit = 0u32;
     let mut final_end = 0usize;
 
@@ -530,42 +562,59 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
         assert_eq!(img[dma_index(0x5138).unwrap()] & !0x0f30_3031, 0);
         assert!((img[dma_index(0x40).unwrap()] & 7) <= 5);
 
-        // Input tile extent (base 0 = 0x4d10)
-        assert_ne!(written & (1 << 0), 0);
-        let in_w = img[dma_index(0x04).unwrap()] as u64;
-        let in_h = img[dma_index(0x08).unwrap()] as u64;
-        let in_c = img[dma_index(0x0c).unwrap()] as u64;
-        let in_rs = img[dma_index(0x4d18).unwrap()] as u64;
-        let in_ps = img[dma_index(0x4d1c).unwrap()] as u64;
-        let in_ext = in_w * 2 + (in_h - 1) * in_rs + (in_c - 1) * in_ps;
-        let in_last = (offsets[0] + in_ext + 63) & !63;
-        assert!(in_last <= bound[slots[0] as usize], "input DMA out of bounds");
+        // Input tile extent (base 0 = 0x4d10) when DMA-backed
+        if (written & (1 << 0)) != 0 {
+            let in_w = img[dma_index(0x04).unwrap()] as u64;
+            let in_h = img[dma_index(0x08).unwrap()] as u64;
+            let in_c = img[dma_index(0x0c).unwrap()] as u64;
+            let in_rs = img[dma_index(0x4d18).unwrap()] as u64;
+            let in_ps = img[dma_index(0x4d1c).unwrap()] as u64;
+            let in_ext = in_w * 2 + (in_h - 1) * in_rs + (in_c - 1) * in_ps;
+            let in_last = (offsets[0] + in_ext + 63) & !63;
+            assert!(in_last <= bound[slots[0] as usize], "input DMA out of bounds");
+        }
 
-        // Output tile extent (base 2 = 0x5108)
-        assert_ne!(written & (1 << 2), 0);
-        let out_w = img[dma_index(0x14).unwrap()] as u64;
-        let out_h = img[dma_index(0x18).unwrap()] as u64;
-        let out_c = img[dma_index(0x1c).unwrap()] as u64;
-        let out_rs = img[dma_index(0x5110).unwrap()] as u64;
-        let out_ps = img[dma_index(0x5114).unwrap()] as u64;
-        let out_ext = out_w * 2 + (out_h - 1) * out_rs + (out_c - 1) * out_ps;
-        let out_last = (offsets[2] + out_ext + 63) & !63;
-        assert!(out_last <= bound[slots[2] as usize], "output DMA out of bounds");
+        // Output tile extent (base 2 = 0x5108) when DMA-backed
+        if (written & (1 << 2)) != 0 {
+            let out_w = img[dma_index(0x14).unwrap()] as u64;
+            let out_h = img[dma_index(0x18).unwrap()] as u64;
+            let out_c = img[dma_index(0x1c).unwrap()] as u64;
+            let out_rs = img[dma_index(0x5110).unwrap()] as u64;
+            let out_ps = img[dma_index(0x5114).unwrap()] as u64;
+            let out_ext = out_w * 2 + (out_h - 1) * out_rs + (out_c - 1) * out_ps;
+            let out_last = (offsets[2] + out_ext + 63) & !63;
+            assert!(out_last <= bound[slots[2] as usize], "output DMA out of bounds");
+        }
 
         // Kernel DMA extent (base 3 = 0x5510)
-        assert_ne!(written & (1 << 3), 0);
-        let mut lanes = 0u64;
-        for s in 0..16 {
-            let sz = u64::from(img[dma_index(0x55a0 + 4 * s).unwrap()]);
-            assert!(sz > 0);
-            lanes = lanes.max(u64::from(img[dma_index(0x5560 + 4 * s).unwrap()]) + sz);
+        if (written & (1 << 3)) != 0 {
+            expected_relocs += 1;
+            let mut lanes = 0u64;
+            for s in 0..16 {
+                let sz = u64::from(img[dma_index(0x55a0 + 4 * s).unwrap()]);
+                assert!(sz > 0);
+                lanes = lanes.max(u64::from(img[dma_index(0x5560 + 4 * s).unwrap()]) + sz);
+            }
+            let kern_last = (offsets[3] + lanes + 63) & !63;
+            assert!(
+                kern_last <= bound[slots[3] as usize],
+                "kernel DMA out of bounds: {kern_last} > {}",
+                bound[slots[3] as usize]
+            );
         }
-        let kern_last = (offsets[3] + lanes + 63) & !63;
-        assert!(
-            kern_last <= bound[slots[3] as usize],
-            "kernel DMA out of bounds: {kern_last} > {}",
-            bound[slots[3] as usize]
-        );
+
+        // Standalone LUT DMA extent (base 4 = 0x5618)
+        if (written & (1 << 4)) != 0 {
+            expected_relocs += 1;
+            let lut_sz = u64::from(img[dma_index(0x5614).unwrap()]);
+            assert_eq!(lut_sz, 128);
+            let lut_last = (offsets[4] + lut_sz + 63) & !63;
+            assert!(
+                lut_last <= bound[slots[4] as usize],
+                "LUT DMA out of bounds: {lut_last} > {}",
+                bound[slots[4] as usize]
+            );
+        }
 
         task_count += 1;
         final_end = end;
@@ -581,7 +630,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     }
 
     // Relocations check
-    assert_eq!(text.nreloc, expected_tasks);
+    assert_eq!(text.nreloc, expected_relocs);
     let mut seen_reloc = vec![false; text_bytes.len() / 4];
     for i in 0..text.nreloc as usize {
         let roff = text.reloff as usize + i * 8;
@@ -710,4 +759,133 @@ fn quantize_per_channel_bounds_and_accuracy() {
     }
     assert!(max_err_i8 < 0.01);
     assert!(max_err_i4 < 0.08);
+}
+
+#[test]
+fn compile_swiglu_ffn_small_and_qwen35_shapes() {
+    let shapes = [
+        (32, 64, 128),
+        (256, 2560, 9216), // Qwen3.5-4B full dense FFN
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, hidden, ff) in &shapes {
+            // INT4
+            let codes_g = vec![3i8; ff * hidden];
+            let codes_u = vec![-2i8; ff * hidden];
+            let codes_d = vec![2i8; hidden * ff];
+            let scales_ff = vec![0.02f32; ff];
+            let scales_h = vec![0.02f32; hidden];
+            let c4 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int4 { codes: &codes_g, scales: &scales_ff, bias: None },
+                WeightMatrix::Int4 { codes: &codes_u, scales: &scales_ff, bias: None },
+                WeightMatrix::Int4 { codes: &codes_d, scales: &scales_h, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c4.target, target);
+            assert_eq!(c4.quant, LinearQuant::Int4);
+            assert!(c4.task_count <= MAX_SPLIT_TASKS);
+            assert!(c4.l2_peak_bytes <= L2_CAPACITY_BYTES);
+            assert!(c4.scratch_bytes >= ff * surface_row_stride(m));
+            validate_hwx_like_kernel(&c4.hwx, target);
+
+            // INT8
+            let c8 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int8 { codes: &codes_g, scales: &scales_ff, bias: None },
+                WeightMatrix::Int8 { codes: &codes_u, scales: &scales_ff, bias: None },
+                WeightMatrix::Int8 { codes: &codes_d, scales: &scales_h, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c8.quant, LinearQuant::Int8);
+            assert!(c8.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c8.hwx, target);
+
+            // FP16 (fused SiLU LUT in gate conv1x1)
+            let w_g = vec![0x3400u16; ff * hidden];
+            let w_u = vec![0x3400u16; ff * hidden];
+            let w_d = vec![0x3400u16; hidden * ff];
+            let c16 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Fp16 { weights: &w_g, bias: None },
+                WeightMatrix::Fp16 { weights: &w_u, bias: None },
+                WeightMatrix::Fp16 { weights: &w_d, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c16.quant, LinearQuant::Fp16);
+            assert!(c16.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c16.hwx, target);
+        }
+    }
+}
+
+#[test]
+fn compile_gelu_mlp_vit_and_projector_shapes() {
+    let shapes = [
+        (32, 64, 128, 64, true),
+        (256, 1024, 4096, 1024, true),  // Inkling2Vision ViT block MLP
+        (256, 4096, 4096, 2304, false), // Inkling2Vision 2-layer projector
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, in_c, mid_c, out_c, with_bias) in &shapes {
+            let w_up = vec![0x3400u16; mid_c * in_c];
+            let w_dn = vec![0x3400u16; out_c * mid_c];
+            let b_up = with_bias.then(|| vec![0x3000u16; mid_c]);
+            let b_dn = with_bias.then(|| vec![0x3000u16; out_c]);
+            let c16 = compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Fp16 { weights: &w_up, bias: b_up.as_deref() },
+                WeightMatrix::Fp16 { weights: &w_dn, bias: b_dn.as_deref() },
+            )
+            .unwrap();
+            assert_eq!(c16.target, target);
+            assert_eq!(c16.quant, LinearQuant::Fp16);
+            assert!(c16.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c16.hwx, target);
+
+            // Also test quantized INT4 GELU MLP (L2-chained standalone NE GELU LUT).
+            let codes_up = vec![3i8; mid_c * in_c];
+            let codes_dn = vec![-2i8; out_c * mid_c];
+            let s_mid = vec![0.02f32; mid_c];
+            let s_out = vec![0.02f32; out_c];
+            let c4 = compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Int4 {
+                    codes: &codes_up,
+                    scales: &s_mid,
+                    bias: b_up.as_deref(),
+                },
+                WeightMatrix::Int4 {
+                    codes: &codes_dn,
+                    scales: &s_out,
+                    bias: b_dn.as_deref(),
+                },
+            )
+            .unwrap();
+            assert_eq!(c4.quant, LinearQuant::Int4);
+            assert!(c4.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c4.hwx, target);
+        }
+    }
 }

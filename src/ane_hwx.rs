@@ -1,14 +1,44 @@
-//! Pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler for Linux `accel/ane`.
+//! Pure-Rust H16/H17 dense linear (`conv1x1`) and multi-op subgraph HWX compiler
+//! for Linux `accel/ane`.
 //!
 //! Compiles dense `[M, K] -> [M, N]` linear projections (`Y = X W^T + b`, lowered
-//! to 1x1 dense convolutions `[1, K, 1, M] -> [1, N, 1, M]`) directly into
-//! Mach-O `.hwx` containers accepted by `drivers/accel/ane/ane_h16_hwx.c` and
+//! to 1x1 dense convolutions `[1, K, 1, M] -> [1, N, 1, M]`) as well as fused
+//! SwiGLU FFN and GELU-ERF MLP subgraphs directly into Mach-O `.hwx` containers
+//! accepted by `drivers/accel/ane/ane_h16_hwx.c` and
 //! [`crate::ane::build_sections_from_hwx`], with no external toolchain.
 //!
 //! Supports FP16, native signed INT8, and native signed INT4 weights with
 //! per-tensor or per-channel FP16 scales and optional FP16 bias, automatically
 //! splitting wide `N` across multiple NE tasks when single-task channel coverage
 //! or 64 KiB per-group kernel chunk limits are exceeded.
+//!
+//! Portions of the multi-op subgraph lowering, NE LUT table layout, PE2 tiling
+//! restrictions, monotone synchronization fixpoint, and whole-program S5 hazard
+//! verifier are ported from `aurora-silicon/vane` at revision
+//! `fdc23a62965053a698b3a0cf23840d7dbaa89a76` (`Vane/Graph.lean`, `Vane/Lut.lean`,
+//! `Vane/Pe.lean`, `Vane/Verify.lean`), used under the MIT License:
+//!
+//!   MIT License
+//!
+//!   Copyright (c) 2026 Bartosz Nitka
+//!
+//!   Permission is hereby granted, free of charge, to any person obtaining a copy
+//!   of this software and associated documentation files (the "Software"), to deal
+//!   in the Software without restriction, including without limitation the rights
+//!   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//!   copies of the Software, and to permit persons to whom the Software is
+//!   furnished to do so, subject to the following conditions:
+//!
+//!   The above copyright notice and this permission notice shall be included in all
+//!   copies or substantial portions of the Software.
+//!
+//!   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//!   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//!   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//!   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//!   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//!   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//!   SOFTWARE.
 
 use anyhow::{Result, anyhow, bail, ensure};
 use half::f16;
@@ -57,9 +87,11 @@ const LC_BUF_REF: u32 = 0x40;
 const DESC_SUBTYPE_TENSOR: u32 = 3;
 const DESC_SUBTYPE_PROGRAM: u32 = 4;
 const PROG_DESC_LINEAR_SIZE: usize = 0x8a0;
+const PROG_DESC_SCRATCH_SIZE: usize = 0x8c0;
 const BAR_TABLE_OFFSET_SLOT6: usize = 0x70;
 
 const FP16_ONE_BITS: u32 = 0x3c00;
+const LUT_TABLE_BYTES: usize = 128;
 const MAX_QUANT_SCALE_PEXP: usize = 30;
 const MAX_QUANT_BIAS_SHIFT: usize = 15;
 
@@ -92,6 +124,7 @@ struct TargetProfile {
     direct_mode_uses_fat: bool,
     conv1x1_cout_shift_bonus: usize,
     replicate_kernel_chunk_slots: bool,
+    pe_forbid_k5_last_strip_24: bool,
 }
 
 impl TargetProfile {
@@ -148,6 +181,7 @@ impl AneTarget {
                 direct_mode_uses_fat: false,
                 conv1x1_cout_shift_bonus: 0,
                 replicate_kernel_chunk_slots: true,
+                pe_forbid_k5_last_strip_24: true,
             },
             Self::H17 => TargetProfile {
                 name: "h17",
@@ -163,6 +197,7 @@ impl AneTarget {
                 direct_mode_uses_fat: true,
                 conv1x1_cout_shift_bonus: 1,
                 replicate_kernel_chunk_slots: false,
+                pe_forbid_k5_last_strip_24: false,
             },
         }
     }
@@ -373,10 +408,15 @@ const REG_CIN: usize = 0x000c;
 const REG_WOUT: usize = 0x0014;
 const REG_HOUT: usize = 0x0018;
 const REG_COUT: usize = 0x001c;
+const REG_BATCH_N: usize = 0x0024;
 const REG_CONV_CFG: usize = 0x0028;
+const REG_DW_GROUPS: usize = 0x0030;
 const REG_TH: usize = 0x0034;
 const REG_NE_COMMON: usize = 0x003c;
+const REG_PE_COMMON: usize = 0x003c;
 const REG_NE_TILE: usize = 0x0040;
+const REG_PE_TILE: usize = 0x0044;
+const REG_PE_BCAST: usize = 0x0048;
 const REG_TARGET_CFG: usize = 0x004c;
 
 const REG_SRC1_CFG: usize = 0x4104;
@@ -386,6 +426,11 @@ const REG_SRC1_CHAN_STRIDE: usize = 0x4114;
 const REG_SRC1_ROW_STRIDE: usize = 0x4118;
 const REG_SRC1_ROW_BYTES_A: usize = 0x411c;
 const REG_SRC1_ROW_BYTES_B: usize = 0x4120;
+const REG_SRC2_BASE: usize = 0x4124;
+const REG_SRC2_CHAN_STRIDE: usize = 0x4128;
+const REG_SRC2_ROW_STRIDE: usize = 0x412c;
+const REG_SRC2_ROW_BYTES_A: usize = 0x4130;
+const REG_SRC2_ROW_BYTES_B: usize = 0x4134;
 const REG_RES_CFG: usize = 0x4148;
 const REG_RES_BASE: usize = 0x414c;
 const REG_RES_CHAN_STRIDE: usize = 0x4150;
@@ -393,17 +438,25 @@ const REG_RES_ROW_STRIDE: usize = 0x4154;
 const REG_RES_ROW_BYTES_A: usize = 0x4158;
 const REG_RES_ROW_BYTES_B: usize = 0x415c;
 
+const REG_PE_OP: usize = 0x4500;
+
 const REG_NE_CFG: usize = 0x4900;
 const REG_NE_OP: usize = 0x4904;
 const REG_SCALAR_BIAS: usize = 0x490c;
 const REG_NE_SCALE: usize = 0x4910;
 
 const REG_SRC1_DEP: usize = 0x4d00;
+const REG_SRC2_DEP: usize = 0x4d04;
 const REG_SRC1_DMA_CFG: usize = 0x4d08;
+const REG_SRC2_DMA_CFG: usize = 0x4d0c;
 const REG_SRC1_BASE_LO: usize = 0x4d10;
 const REG_SRC1_DMA_ROW_STRIDE: usize = 0x4d18;
 const REG_SRC1_DMA_PLANE_STRIDE: usize = 0x4d1c;
+const REG_SRC2_BASE_LO: usize = 0x4d28;
+const REG_SRC2_DMA_ROW_STRIDE: usize = 0x4d30;
+const REG_SRC2_DMA_PLANE_STRIDE: usize = 0x4d34;
 const REG_SRC1_FMT: usize = 0x4d68;
+const REG_SRC2_FMT: usize = 0x4d6c;
 
 const REG_RES_DEP: usize = 0x5100;
 const REG_RES_BASE_LO: usize = 0x5108;
@@ -422,6 +475,9 @@ const fn reg_chunk_offset(s: usize) -> usize {
 const fn reg_chunk_size(s: usize) -> usize {
     0x55a0 + 4 * s
 }
+const REG_LUT_CFG: usize = 0x5610;
+const REG_LUT_SIZE: usize = 0x5614;
+const REG_LUT_BASE_LO: usize = 0x5618;
 
 const REG_OUT0: usize = 0x5900;
 const REG_OUT1: usize = 0x5904;
@@ -430,7 +486,10 @@ const REG_OUT3: usize = 0x5918;
 const REG_OUT4: usize = 0x5928;
 const REG_OUT5: usize = 0x592c;
 
+const PORT_MODE_L2: u32 = 0;
 const PORT_MODE_DMA: u32 = 2;
+const CFG_HANDOFF_NE: u32 = 1 << 2;
+const CFG_HANDOFF_PE: u32 = 1 << 3;
 const CFG_WAIT_NE4: u32 = 1 << 4;
 const CFG_WAIT_NE5: u32 = 1 << 5;
 const CFG_DMA_FLAG: u32 = 1 << 6;
@@ -444,6 +503,11 @@ const SRC1_DMA_CFG_VALUE: u32 = 0x0000_00ce;
 const SRC_FMT_WORD_P1: u32 = (1 << 24) | 0x002031;
 const RES_FMT_WORD_P1: u32 = (1 << 24) | 0x302031;
 const SRC_DEP_CODE_DMA: u32 = 0x21;
+const RES_DEP_SCRATCH_FLAGS: u32 = 0xc0;
+const NE_ACT_CFG_VALUE: u32 = 0x0001_0082;
+const KERNEL_STAGE_NO_KERN_VALUE: u32 = 0x0000_0080;
+const PE_COMMON_TWO_SRC_VALUE: u32 = 0x0000_0030;
+const PE_OP_MUL_VALUE: u32 = 0x0008_0004;
 
 const OUT0_VALUE: u32 = 0x0000_0012;
 const OUT1_VALUE: u32 = 0x00a0_00a0;
@@ -452,6 +516,7 @@ const OUT3_VALUE: u32 = 0x0000_0000;
 const OUT4_VALUE: u32 = 0x007f_0000;
 const OUT5_VALUE: u32 = 0x2001_0701;
 
+const BAR_SLOT_SCRATCH: u8 = 3;
 const BAR_SLOT_CONFIG_ZERO: u8 = 4;
 const BAR_SLOT_INPUT: u8 = 6;
 const BAR_SLOT_OUTPUT: u8 = 7;
@@ -670,7 +735,7 @@ fn max_tile_height_1x1(target: AneTarget, sh: Conv1x1Shape, probe: Tiling) -> us
 
 #[derive(Clone, Copy, Debug)]
 enum ChunkSizing {
-    Fp16 { bias_in_kernel: bool },
+    Fp16 { bias_in_kernel: bool, extra_lut_bytes: usize },
     Quant { w_kind: u32, w_width: usize, per_lane_scale: bool, bias_in_kernel: bool },
 }
 
@@ -693,10 +758,10 @@ fn group_chunk_bytes_1x1(
         return 0;
     }
     match sizing {
-        ChunkSizing::Fp16 { bias_in_kernel } => {
+        ChunkSizing::Fp16 { bias_in_kernel, extra_lut_bytes } => {
             let words_per_out = sh.cin + usize::from(bias_in_kernel);
             let group_outs: usize = blocks.iter().map(|&(_, n)| n).sum();
-            align_up(2 * group_outs * words_per_out, DMA_LINE_BYTES)
+            align_up(extra_lut_bytes + 2 * group_outs * words_per_out, DMA_LINE_BYTES)
         }
         ChunkSizing::Quant { w_kind, w_width, per_lane_scale, bias_in_kernel } => {
             let mut body = quant_table_bytes(w_kind);
@@ -882,6 +947,7 @@ struct PackedFp16Kernel {
     slots: Vec<KernelChunkSlot>,
     bias_in_kernel: bool,
     scalar_bias_bits: u16,
+    has_lut: bool,
 }
 
 fn pack_fp16_kernel(
@@ -890,6 +956,7 @@ fn pack_fp16_kernel(
     tiling: Tiling,
     weights: &[u16],
     bias: Option<&[u16]>,
+    fused_lut: Option<&[u8; LUT_TABLE_BYTES]>,
 ) -> Result<PackedFp16Kernel> {
     let expected_w =
         sh.cout.checked_mul(sh.cin).ok_or_else(|| anyhow!("weight size overflow"))?;
@@ -911,8 +978,10 @@ fn pack_fp16_kernel(
     } else {
         0
     };
+    let extra_lut_bytes = if fused_lut.is_some() { LUT_TABLE_BYTES } else { 0 };
+    let sizing = ChunkSizing::Fp16 { bias_in_kernel, extra_lut_bytes };
 
-    validate_tiling_1x1(target, sh, tiling, ChunkSizing::Fp16 { bias_in_kernel })?;
+    validate_tiling_1x1(target, sh, tiling, sizing)?;
 
     let groups = 1usize << tiling.f;
     let rep = (1usize << tiling.log_ne) >> tiling.f;
@@ -926,9 +995,11 @@ fn pack_fp16_kernel(
         if blocks.is_empty() {
             continue;
         }
-        let est =
-            group_chunk_bytes_1x1(sh, tiling, g, ChunkSizing::Fp16 { bias_in_kernel });
+        let est = group_chunk_bytes_1x1(sh, tiling, g, sizing);
         let mut chunk = Vec::with_capacity(est);
+        if let Some(lut) = fused_lut {
+            chunk.extend_from_slice(lut);
+        }
         for &(o0, n) in &blocks {
             if bias_in_kernel && let Some(b) = bias {
                 for k in 0..n {
@@ -974,7 +1045,13 @@ fn pack_fp16_kernel(
         slots.push(KernelChunkSlot { slot: s, offset, size });
     }
 
-    Ok(PackedFp16Kernel { bytes, slots, bias_in_kernel, scalar_bias_bits })
+    Ok(PackedFp16Kernel {
+        bytes,
+        slots,
+        bias_in_kernel,
+        scalar_bias_bits,
+        has_lut: fused_lut.is_some(),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1277,6 +1354,10 @@ enum RegRecord {
 struct TaskDesc {
     task_id: usize,
     log_ne: usize,
+    /// Explicit `header[8]` `ene` field (`Some(0)` for PE tasks, `None` -> `log_ne + 1`).
+    ene_override: Option<usize>,
+    /// `header[7]` 64 KiB live-L2 block mask (forced 0 on `is_last`).
+    live_l2_mask: u32,
     is_first: bool,
     is_last: bool,
     plain_writes: Vec<RegWrite>,
@@ -1406,16 +1487,18 @@ fn encode_reg_record(rec: &RegRecord) -> Result<(u32, &[u32])> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_task_header(
     target: AneTarget,
     task_id: usize,
     total_words: usize,
-    log_ne: usize,
+    ene: usize,
+    live_l2_mask: u32,
     is_first: bool,
     is_last: bool,
 ) -> Result<[u32; 9]> {
     ensure!(task_id <= 0xffff, "taskId {task_id} > 0xffff");
-    ensure!(log_ne <= 4, "logNE {log_ne} > 4");
+    ensure!(ene <= 5, "ene {ene} > 5");
     ensure!(
         (9..=0x7ff).contains(&total_words),
         "task total words {total_words} outside 9..=0x7ff"
@@ -1426,9 +1509,9 @@ fn encode_task_header(
     let w4 = prof.task_header4_base
         | (if is_first { 0x8 } else { 0 })
         | (if is_first || is_last { prof.task_header4_edge_bits } else { 0 });
-    let ene = (log_ne + 1) as u32;
-    let w8 = 1 | (if is_last { 8 } else { 0 }) | (ene << 16);
-    Ok([w0, 0, w2, 0, w4, 0, 0, 0, w8])
+    let w7 = if is_last { 0 } else { live_l2_mask };
+    let w8 = 1 | (if is_last { 8 } else { 0 }) | ((ene as u32) << 16);
+    Ok([w0, 0, w2, 0, w4, 0, 0, w7, w8])
 }
 
 struct EncodedTaskStream {
@@ -1488,11 +1571,19 @@ fn encode_tasks(target: AneTarget, tasks: &[TaskDesc]) -> Result<EncodedTaskStre
             })
             .sum();
         let total_words = 9 + rec_words;
+        let ene = match td.ene_override {
+            Some(e) => e,
+            None => {
+                ensure!(td.log_ne <= 4, "logNE {} > 4", td.log_ne);
+                td.log_ne + 1
+            }
+        };
         let hdr = encode_task_header(
             target,
             td.task_id,
             total_words,
-            td.log_ne,
+            ene,
+            td.live_l2_mask,
             td.is_first,
             td.is_last,
         )?;
@@ -1768,6 +1859,8 @@ fn lower_linear_task_fp16(
     Ok(TaskDesc {
         task_id,
         log_ne: tiling.log_ne,
+        ene_override: None,
+        live_l2_mask: 0,
         is_first,
         is_last,
         plain_writes: plain,
@@ -1956,6 +2049,8 @@ fn lower_linear_task_quant(
     Ok(TaskDesc {
         task_id,
         log_ne: tiling.log_ne,
+        ene_override: None,
+        live_l2_mask: 0,
         is_first,
         is_last,
         plain_writes: plain,
@@ -2149,20 +2244,28 @@ fn build_tensor_descriptor(s: &SurfaceSpec) -> Result<Vec<u8>> {
 fn build_program_descriptor(
     text_addr: u64,
     const_addr: u64,
+    scratch_addr: Option<u64>,
     surface_addrs: &[u64; 2],
     kernel_addr: u64,
     text_words: u32,
     task_count: u32,
     record_count: u32,
     work_hint: u32,
+    scratch_usable: Option<u32>,
 ) -> Vec<u8> {
-    let mut buf = vec![0u8; PROG_DESC_LINEAR_SIZE];
+    let has_scratch = scratch_addr.is_some();
+    let cmdsize = if has_scratch { PROG_DESC_SCRATCH_SIZE } else { PROG_DESC_LINEAR_SIZE };
+    let mut buf = vec![0u8; cmdsize];
     put_u32(&mut buf, 0x00, LC_DESCRIPTOR);
-    put_u32(&mut buf, 0x04, PROG_DESC_LINEAR_SIZE as u32);
+    put_u32(&mut buf, 0x04, cmdsize as u32);
     put_u32(&mut buf, 0x08, DESC_SUBTYPE_PROGRAM);
-    put_u32(&mut buf, 0x0c, 0x222);
+    put_u32(&mut buf, 0x0c, if has_scratch { 0x22a } else { 0x222 });
     put_u64(&mut buf, 0x10, text_addr);
     put_u64(&mut buf, 0x20, const_addr);
+    if let Some(sc_addr) = scratch_addr {
+        // BAR slot 3 at +0x40
+        put_u64(&mut buf, 0x40, sc_addr);
+    }
 
     // BAR slots 6, 7, 8 at +0x70, +0x80, +0x90
     put_u64(&mut buf, BAR_TABLE_OFFSET_SLOT6, surface_addrs[0]);
@@ -2176,17 +2279,39 @@ fn build_program_descriptor(
     put_u32(&mut buf, 0x838, u32::MAX);
     put_u32(&mut buf, 0x83c, u32::MAX);
     put_u32(&mut buf, 0x844, 0xffff);
-    put_u32(&mut buf, 0x848, 0x898);
+    put_u32(&mut buf, 0x848, if has_scratch { 0x8b8 } else { 0x898 });
+    let usable_val = scratch_usable.unwrap_or(0);
+    if has_scratch {
+        put_u32(&mut buf, 0x858, usable_val);
+    }
     put_u32(&mut buf, 0x860, record_count);
     put_u32(&mut buf, 0x868, 4); // trailer_bar
-    put_u32(&mut buf, 0x870, 2); // trailer record count (perf + work_hint)
-    put_u32(&mut buf, 0x878, 7);
-    put_u32(&mut buf, 0x87c, 8);
-    put_u32(&mut buf, 0x880, 0x461c_4000); // 10000.0f
-    put_u32(&mut buf, 0x888, 9);
-    put_u32(&mut buf, 0x88c, 8);
-    put_u32(&mut buf, 0x890, work_hint);
-    buf[0x898..0x89c].copy_from_slice(b"main");
+    if !has_scratch {
+        put_u32(&mut buf, 0x870, 2); // trailer record count (perf + work_hint)
+        put_u32(&mut buf, 0x878, 7);
+        put_u32(&mut buf, 0x87c, 8);
+        put_u32(&mut buf, 0x880, 0x461c_4000); // 10000.0f
+        put_u32(&mut buf, 0x888, 9);
+        put_u32(&mut buf, 0x88c, 8);
+        put_u32(&mut buf, 0x890, work_hint);
+        buf[0x898..0x89c].copy_from_slice(b"main");
+    } else {
+        put_u32(&mut buf, 0x870, 4); // scratch_usable + scratch_cfg + perf + work_hint
+        put_u32(&mut buf, 0x878, 2);
+        put_u32(&mut buf, 0x87c, 8);
+        put_u32(&mut buf, 0x880, usable_val);
+        put_u32(&mut buf, 0x888, 3);
+        put_u32(&mut buf, 0x88c, 8);
+        put_u32(&mut buf, 0x890, 0x0802_0004);
+        put_u32(&mut buf, 0x894, 8);
+        put_u32(&mut buf, 0x898, 7);
+        put_u32(&mut buf, 0x89c, 8);
+        put_u32(&mut buf, 0x8a0, 0x461c_4000); // 10000.0f
+        put_u32(&mut buf, 0x8a8, 9);
+        put_u32(&mut buf, 0x8ac, 8);
+        put_u32(&mut buf, 0x8b0, work_hint);
+        buf[0x8b8..0x8bc].copy_from_slice(b"main");
+    }
     buf
 }
 
@@ -2205,6 +2330,7 @@ fn emit_hwx(
     target: AneTarget,
     surfaces: &[SurfaceSpec; 2],
     kernel_bytes: &[u8],
+    scratch_bytes: Option<usize>,
     tasks: &[TaskDesc],
 ) -> Result<Vec<u8>> {
     ensure!(
@@ -2212,10 +2338,35 @@ fn emit_hwx(
         "kernel size {} outside 1..=256 MiB",
         kernel_bytes.len()
     );
+    let scratch_plan = match scratch_bytes {
+        None | Some(0) => None,
+        Some(sc_bytes) => {
+            ensure!(
+                sc_bytes <= MAX_SEGMENT_VM_BYTES,
+                "scratch size {sc_bytes} exceeds 256 MiB"
+            );
+            let sc_vm = align_up(sc_bytes, PAGE_SIZE);
+            ensure!(
+                sc_vm <= MAX_SEGMENT_VM_BYTES,
+                "scratch vmsize {sc_vm} exceeds 256 MiB"
+            );
+            Some((sc_bytes, sc_vm, u32_checked(sc_bytes, "scratch usable")?))
+        }
+    };
     let enc_text = encode_tasks(target, tasks)?;
 
-    // VM layout: __PAGEZERO (0..0x4000), __TEXT, __KERN_0, __FVMLIB x, __FVMLIB y.
+    // VM layout: __PAGEZERO (0..0x4000), __DATA?, __TEXT, __KERN_0, __FVMLIB x, __FVMLIB y.
     let mut vm_cursor = PAGE_SIZE as u64;
+    let mut next_ordinal = 1u32;
+    let mut scratch_vm_addr = None;
+    let mut scratch_vm_size = 0usize;
+    if let Some((_, sc_vm, _)) = scratch_plan {
+        scratch_vm_addr = Some(vm_cursor);
+        scratch_vm_size = sc_vm;
+        vm_cursor += sc_vm as u64;
+        next_ordinal += 1; // 1 = __bss
+    }
+
     let text_vm_addr = vm_cursor;
     let const_rel_off = align_up(enc_text.bytes.len(), DMA_LINE_BYTES);
     let text_file_size = const_rel_off + TEXT_CONST_BYTES;
@@ -2223,21 +2374,23 @@ fn emit_hwx(
     ensure!(text_vm_size <= MAX_SEGMENT_VM_BYTES, "__TEXT vmsize exceeds 256 MiB");
     let const_vm_addr = text_vm_addr + const_rel_off as u64;
     vm_cursor += text_vm_size as u64;
+    next_ordinal += 2; // __text, __const
 
     let kern_vm_addr = vm_cursor;
-    let kern_ordinal = 3u32; // sections: 1=__text, 2=__const, 3=__kern_0
+    let kern_ordinal = next_ordinal;
     let kern_vm_size = align_up(kernel_bytes.len(), PAGE_SIZE);
     ensure!(kern_vm_size <= MAX_SEGMENT_VM_BYTES, "__KERN_0 vmsize exceeds 256 MiB");
     vm_cursor += kern_vm_size as u64;
+    next_ordinal += 1;
 
     let in_vm_addr = vm_cursor;
     vm_cursor += surfaces[0].alloc_size;
     let out_vm_addr = vm_cursor;
     let surf_vm_addrs = [in_vm_addr, out_vm_addr];
-    let surf_ordinals = [4u8, 5u8];
+    let surf_ordinals = [next_ordinal as u8, (next_ordinal + 1) as u8];
 
     let total_surf_vm = (surfaces[0].alloc_size + surfaces[1].alloc_size) as usize;
-    let non_guard_vm = text_vm_size + kern_vm_size + total_surf_vm;
+    let non_guard_vm = scratch_vm_size + text_vm_size + kern_vm_size + total_surf_vm;
     ensure!(
         non_guard_vm <= MAX_NON_GUARD_VM_BYTES,
         "total non-guard VM size {non_guard_vm} exceeds 512 MiB"
@@ -2247,12 +2400,14 @@ fn emit_hwx(
     let prog_desc = build_program_descriptor(
         text_vm_addr,
         const_vm_addr,
+        scratch_vm_addr,
         &surf_vm_addrs,
         kern_vm_addr,
         (enc_text.bytes.len() / 4) as u32,
         enc_text.task_count,
         enc_text.record_count,
         work_hint,
+        scratch_plan.map(|(_, _, u)| u),
     );
     let buf_refs = [
         build_buffer_ref(surf_vm_addrs[0], surfaces[0].short_name)?,
@@ -2264,8 +2419,13 @@ fn emit_hwx(
     ];
     let ident_cmd = build_ident_command("lily")?;
 
-    // 5 segments: __PAGEZERO (0 sects), __TEXT (2), __KERN_0 (1), __FVMLIB x (1), __FVMLIB y (1)
-    let seg_cmd_bytes = 72 + (72 + 2 * 80) + (72 + 80) + 2 * (72 + 80);
+    // Segments: __PAGEZERO (0 sects), __DATA? (1), __TEXT (2), __KERN_0 (1), __FVMLIB x (1), __FVMLIB y (1)
+    let has_scratch = scratch_plan.is_some();
+    let seg_cmd_bytes = 72
+        + if has_scratch { 72 + 80 } else { 0 }
+        + (72 + 2 * 80)
+        + (72 + 80)
+        + 2 * (72 + 80);
     let symtab_cmd_bytes = 24;
     let sizeofcmds = seg_cmd_bytes
         + symtab_cmd_bytes
@@ -2275,7 +2435,8 @@ fn emit_hwx(
         + tensor_descs[1].len()
         + prog_desc.len()
         + ident_cmd.len();
-    let ncmds: u32 = 5 + 1 + 2 + 2 + 1 + 1;
+    let seg_count: u32 = 5 + u32::from(has_scratch);
+    let ncmds: u32 = seg_count + 1 + 2 + 2 + 1 + 1;
 
     let header_end = 32 + sizeofcmds;
     let text_file_off = align_up(header_end, PAGE_SIZE);
@@ -2319,7 +2480,25 @@ fn emit_hwx(
     // 1. __PAGEZERO
     push_segment_header(&mut out, "__PAGEZERO", 0, PAGE_SIZE as u64, 0, 0, 0, 0, 4)?;
 
-    // 2. __TEXT
+    // 2. __DATA (optional scratch, emitted before __TEXT)
+    if let (Some(sc_addr), Some((sc_bytes, sc_vm, _))) = (scratch_vm_addr, scratch_plan) {
+        push_segment_header(&mut out, "__DATA", sc_addr, sc_vm as u64, 0, 0, 3, 1, 4)?;
+        push_section_header(
+            &mut out,
+            "__bss",
+            "__DATA",
+            sc_addr,
+            sc_bytes as u64,
+            0,
+            14,
+            0,
+            0,
+            0x25,
+        )?;
+    }
+
+    // 3. __TEXT
+    let text_seg_flags = if has_scratch { 4 } else { 0 };
     let text_sect_flags = if enc_text.reloc_offsets.is_empty() { 0x28 } else { 0x128 };
     push_segment_header(
         &mut out,
@@ -2330,7 +2509,7 @@ fn emit_hwx(
         text_file_size as u64,
         5,
         2,
-        0,
+        text_seg_flags,
     )?;
     push_section_header(
         &mut out,
@@ -2488,6 +2667,7 @@ pub fn compile_linear_fp16(
     let has_bias = bias_f16.is_some();
     let slices = choose_output_slices(target, 1, m, k, n, |dc| ChunkSizing::Fp16 {
         bias_in_kernel: has_bias && dc > 1,
+        extra_lut_bytes: 0,
     })?;
 
     let out_plane_stride = surface_row_stride(m);
@@ -2503,9 +2683,12 @@ pub fn compile_linear_fp16(
         let sh_i = Conv1x1Shape { h: 1, w: m, cin: k, cout: dc };
         let w_slice = &weights_f16[c0 * k..(c0 + dc) * k];
         let b_slice = bias_f16.map(|b| &b[c0..c0 + dc]);
-        let sizing = ChunkSizing::Fp16 { bias_in_kernel: has_bias && dc > 1 };
+        let sizing = ChunkSizing::Fp16 {
+            bias_in_kernel: has_bias && dc > 1,
+            extra_lut_bytes: 0,
+        };
         let t_i = choose_tiling_1x1(target, sh_i, sizing)?;
-        let packed_i = pack_fp16_kernel(target, sh_i, t_i, w_slice, b_slice)?;
+        let packed_i = pack_fp16_kernel(target, sh_i, t_i, w_slice, b_slice, None)?;
 
         let kern_off = align_up(total_kern_bytes, DMA_LINE_BYTES);
         total_kern_bytes = kern_off + packed_i.bytes.len();
@@ -2547,7 +2730,7 @@ pub fn compile_linear_fp16(
     let out_surf = make_fp16_surface(target, "y", "output_y", 2, n, 1, m)?;
     let in_surface_bytes = in_surf.alloc_size as usize;
     let out_surface_bytes = out_surf.alloc_size as usize;
-    let hwx = emit_hwx(target, &[in_surf, out_surf], &kern_buf, &task_descs)?;
+    let hwx = emit_hwx(target, &[in_surf, out_surf], &kern_buf, None, &task_descs)?;
 
     Ok(CompiledLinear {
         target,
@@ -2718,7 +2901,7 @@ fn compile_linear_quant(
     let out_surf = make_fp16_surface(target, "y", "output_y", 2, n, 1, m)?;
     let in_surface_bytes = in_surf.alloc_size as usize;
     let out_surface_bytes = out_surf.alloc_size as usize;
-    let hwx = emit_hwx(target, &[in_surf, out_surf], &kern_buf, &task_descs)?;
+    let hwx = emit_hwx(target, &[in_surf, out_surf], &kern_buf, None, &task_descs)?;
 
     Ok(CompiledLinear {
         target,
@@ -2735,6 +2918,3451 @@ fn compile_linear_quant(
         out_surface_bytes,
         hwx,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Multi-op ANE subgraph compiler (128B NE LUT, PE binary ops, L2/DRAM graph)
+// ---------------------------------------------------------------------------
+
+/// Hardware 128-byte Neural Engine LUT activation kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LutKind {
+    Gelu,
+    Silu,
+}
+
+fn erf_approx_f64(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, well below FP16 precision).
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let a = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-a * a).exp())
+}
+
+/// Builds the exact 128-byte (64-word) hardware Neural Engine LUT table for
+/// `kind` (`Gelu` or `Silu`), matching the symmetric `mode = 0x0011` grid layout.
+pub fn build_lut_table(kind: LutKind) -> [u8; LUT_TABLE_BYTES] {
+    const F16_POS_ZERO: u16 = 0x0000;
+    const F16_POS_ONE: u16 = 0x3c00;
+    const F16_POS_INF: u16 = 0x7c00;
+
+    let mut words = [0u16; 64];
+    match kind {
+        LutKind::Gelu => {
+            let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+            words[0] = float_to_f16_canonical_zero(-4.0); // lo
+            words[1] = F16_POS_INF; // hi
+            words[2] = F16_POS_ZERO; // outLo
+            words[3] = F16_POS_INF; // outHi
+            for i in 0..33 {
+                let u = (i as f64 - 16.0) / 4.0;
+                let y = 0.5 * u * (1.0 + erf_approx_f64(u * inv_sqrt2));
+                words[4 + i] = float_to_f16_canonical_zero(y);
+            }
+            words[37] = F16_POS_ZERO; // ls
+            words[38] = F16_POS_ZERO; // li
+            words[39] = F16_POS_ONE; // rs
+            words[40] = F16_POS_ZERO; // ri
+            words[41] = 2; // k
+            words[42] = 0x0011; // mode
+        }
+        LutKind::Silu => {
+            words[0] = float_to_f16_canonical_zero(-8.0); // lo
+            words[1] = F16_POS_INF; // hi
+            words[2] = F16_POS_ZERO; // outLo
+            words[3] = F16_POS_INF; // outHi
+            for i in 0..33 {
+                let u = (i as f64 - 16.0) / 2.0;
+                let y = u / (1.0 + (-u).exp());
+                words[4 + i] = float_to_f16_canonical_zero(y);
+            }
+            words[37] = F16_POS_ZERO; // ls
+            words[38] = F16_POS_ZERO; // li
+            words[39] = F16_POS_ONE; // rs
+            words[40] = F16_POS_ZERO; // ri
+            words[41] = 1; // k
+            words[42] = 0x0011; // mode
+        }
+    }
+
+    let mut out = [0u8; LUT_TABLE_BYTES];
+    for (i, &w) in words.iter().enumerate() {
+        let le = w.to_le_bytes();
+        out[2 * i] = le[0];
+        out[2 * i + 1] = le[1];
+    }
+    out
+}
+
+/// Weight matrix input for multi-op ANE subgraph compilers.
+#[derive(Clone, Copy)]
+pub enum WeightMatrix<'a> {
+    Fp16 { weights: &'a [u16], bias: Option<&'a [u16]> },
+    Int8 { codes: &'a [i8], scales: &'a [f32], bias: Option<&'a [u16]> },
+    Int4 { codes: &'a [i8], scales: &'a [f32], bias: Option<&'a [u16]> },
+}
+
+impl<'a> WeightMatrix<'a> {
+    fn quant(self) -> LinearQuant {
+        match self {
+            Self::Fp16 { .. } => LinearQuant::Fp16,
+            Self::Int8 { .. } => LinearQuant::Int8,
+            Self::Int4 { .. } => LinearQuant::Int4,
+        }
+    }
+
+    fn validate(self, n: usize, k: usize, label: &str) -> Result<()> {
+        let expected =
+            n.checked_mul(k).ok_or_else(|| anyhow!("{label}: N*K overflow ({n} x {k})"))?;
+        match self {
+            Self::Fp16 { weights, bias } => {
+                ensure!(
+                    weights.len() == expected,
+                    "{label}: fp16 weights len {} != {expected}",
+                    weights.len()
+                );
+                if let Some(b) = bias {
+                    ensure!(b.len() == n, "{label}: bias len {} != {n}", b.len());
+                }
+            }
+            Self::Int8 { codes, scales, bias } | Self::Int4 { codes, scales, bias } => {
+                ensure!(
+                    codes.len() == expected,
+                    "{label}: quant codes len {} != {expected}",
+                    codes.len()
+                );
+                ensure!(
+                    scales.len() == 1 || scales.len() == n,
+                    "{label}: quant scales len {} must be 1 or {n}",
+                    scales.len()
+                );
+                if let Some(b) = bias {
+                    ensure!(b.len() == n, "{label}: bias len {} != {n}", b.len());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn chunk_sizing(self, dc: usize, extra_lut_bytes: usize) -> ChunkSizing {
+        match self {
+            Self::Fp16 { bias, .. } => ChunkSizing::Fp16 {
+                bias_in_kernel: bias.is_some() && dc > 1,
+                extra_lut_bytes,
+            },
+            Self::Int8 { scales, bias, .. } => ChunkSizing::Quant {
+                w_kind: WKIND_INT8,
+                w_width: 8,
+                per_lane_scale: scales.len() > 1 && dc > 1,
+                bias_in_kernel: bias.is_some(),
+            },
+            Self::Int4 { scales, bias, .. } => ChunkSizing::Quant {
+                w_kind: WKIND_INT4,
+                w_width: 4,
+                per_lane_scale: scales.len() > 1 && dc > 1,
+                bias_in_kernel: bias.is_some(),
+            },
+        }
+    }
+
+    fn slice_rows(self, c0: usize, dc: usize, k: usize) -> Self {
+        match self {
+            Self::Fp16 { weights, bias } => Self::Fp16 {
+                weights: &weights[c0 * k..(c0 + dc) * k],
+                bias: bias.map(|b| &b[c0..c0 + dc]),
+            },
+            Self::Int8 { codes, scales, bias } => Self::Int8 {
+                codes: &codes[c0 * k..(c0 + dc) * k],
+                scales: if scales.len() > 1 { &scales[c0..c0 + dc] } else { scales },
+                bias: bias.map(|b| &b[c0..c0 + dc]),
+            },
+            Self::Int4 { codes, scales, bias } => Self::Int4 {
+                codes: &codes[c0 * k..(c0 + dc) * k],
+                scales: if scales.len() > 1 { &scales[c0..c0 + dc] } else { scales },
+                bias: bias.map(|b| &b[c0..c0 + dc]),
+            },
+        }
+    }
+}
+
+/// Compiled multi-op ANE subgraph artifact ready to load via
+/// [`crate::ane::AneH16Program::load`].
+#[derive(Clone, Debug)]
+pub struct CompiledSubgraph {
+    pub target: AneTarget,
+    pub m: usize,
+    pub in_channels: usize,
+    pub mid_channels: usize,
+    pub out_channels: usize,
+    pub quant: LinearQuant,
+    pub task_count: usize,
+    pub l2_peak_bytes: usize,
+    pub scratch_bytes: usize,
+    pub kernel_bytes: usize,
+    pub in_surface_bytes: usize,
+    pub out_surface_bytes: usize,
+    pub hwx: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engine {
+    Ne,
+    Pe,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct L2Range {
+    base: usize,
+    bytes: usize,
+}
+
+impl L2Range {
+    fn hi(self) -> usize {
+        self.base + self.bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortLoc {
+    SurfaceIn,
+    SurfaceOut { byte_off: usize },
+    L2 { base: usize, bytes: usize },
+    Scratch { byte_off: usize },
+}
+
+impl PortLoc {
+    fn is_l2(self) -> bool {
+        matches!(self, Self::L2 { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum L2AccessRole {
+    Src1Stage,
+    Src2Stage,
+    Src1L2,
+    Src2L2,
+    ResStage,
+    ResL2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct L2Access {
+    lo: usize,
+    hi: usize,
+    is_write: bool,
+    role: L2AccessRole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DramResource {
+    SurfaceIn,
+    SurfaceOut,
+    Scratch,
+    Kernel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DramPort {
+    Src1Dma,
+    Src2Dma,
+    ResDma,
+    Kernel,
+    Lut,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DramAccess {
+    resource: DramResource,
+    lo: usize,
+    hi: usize,
+    is_write: bool,
+    port: DramPort,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TaskSync {
+    src1_wait_ne5: bool,
+    src1_wait_pe22: bool,
+    src1_handoff_ne: bool,
+    src1_handoff_pe: bool,
+    src2_wait_ne5: bool,
+    src2_wait_pe22: bool,
+    src2_handoff_ne: bool,
+    src2_handoff_pe: bool,
+    src1_dep_kind: u32,
+    src1_dep_dist: u32,
+    src2_dep_kind: u32,
+    src2_dep_dist: u32,
+    has_src1_dma: bool,
+    has_src2_dma: bool,
+}
+
+fn intervals_overlap(lo1: usize, hi1: usize, lo2: usize, hi2: usize) -> bool {
+    lo1 < hi2 && lo2 < hi1
+}
+
+fn l2_resident_bytes(c: usize, h: usize, w: usize) -> usize {
+    let chs = 2 * align_up(w, 8);
+    let row = c * chs;
+    align_up(h * row, DMA_LINE_BYTES)
+}
+
+fn l2_block_mask(lo: usize, hi: usize) -> u32 {
+    if lo >= hi {
+        return 0;
+    }
+    let b0 = lo / 0x10000;
+    let b1 = ((hi - 1) / 0x10000).min(31);
+    let mut mask = 0u32;
+    for b in b0..=b1 {
+        if b < 32 {
+            mask |= 1u32 << b;
+        }
+    }
+    mask
+}
+
+fn max_end_of_ranges(rs: &[L2Range]) -> usize {
+    rs.iter().map(|r| r.hi()).max().unwrap_or(0)
+}
+
+fn find_free_l2_offset(occupied: &[L2Range], bytes: usize) -> Option<usize> {
+    let aligned = align_up(bytes, DMA_LINE_BYTES);
+    let mut cands = Vec::with_capacity(occupied.len() + 1);
+    cands.push(0usize);
+    for r in occupied {
+        cands.push(r.hi());
+    }
+    cands.sort_unstable();
+    cands.dedup();
+    for off in cands {
+        if off + aligned <= L2_CAPACITY_BYTES
+            && occupied.iter().all(|r| r.hi() <= off || off + aligned <= r.base)
+        {
+            return Some(off);
+        }
+    }
+    None
+}
+
+fn place_temp_l2_buffers(occupied: &[L2Range], sizes: &[usize]) -> Option<Vec<usize>> {
+    let mut occ = occupied.to_vec();
+    let mut offs = Vec::with_capacity(sizes.len());
+    for &sz in sizes {
+        let aligned = align_up(sz, DMA_LINE_BYTES);
+        let off = find_free_l2_offset(&occ, aligned)?;
+        offs.push(off);
+        occ.push(L2Range { base: off, bytes: aligned });
+    }
+    Some(offs)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConvL2Plan {
+    tiling: Tiling,
+    direct: bool,
+    src_stage_base: usize,
+    res_stage_base: usize,
+    l2_peak: usize,
+}
+
+fn choose_conv_tiling_with_l2(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    sizing: ChunkSizing,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+) -> Result<ConvL2Plan> {
+    validate_conv1x1_shape(sh)?;
+    let max_f = 4.min(ceil_log2(sh.cout));
+    for log_ne in (0..=4).rev() {
+        for fat in 0..=1 {
+            for f in (0..=max_f).rev() {
+                if f + fat > log_ne || (log_ne - f - fat) > 3 {
+                    continue;
+                }
+                let Some(ocg) = choose_conv1x1_ocg(target, sh.cout, f) else {
+                    continue;
+                };
+                for sh_pref in 0..=4 {
+                    let strip_w = (128usize << fat) >> sh_pref;
+                    if !(8..=256).contains(&strip_w) {
+                        continue;
+                    }
+                    let c_min = cover_min(sh.w, strip_w, fat);
+                    let sh_max_start = sh_pref.max(c_min);
+                    if sh_max_start > 4 {
+                        continue;
+                    }
+                    for sh_max in sh_max_start..=4 {
+                        let cand = Tiling {
+                            log_ne,
+                            f,
+                            fat,
+                            ocg,
+                            sh_pref,
+                            sh_max,
+                            tile_height: sh.h,
+                        };
+                        let groups = 1usize << f;
+                        let chunks_ok = (0..groups).all(|g| {
+                            group_chunk_bytes_1x1(sh, cand, g, sizing)
+                                <= MAX_KERNEL_CHUNK_BYTES
+                        });
+                        if !chunks_ok {
+                            continue;
+                        }
+                        let direct = if res_is_l2 {
+                            false
+                        } else {
+                            is_direct_1x1(target, sh, cand)
+                        };
+                        let src_sz = if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
+                        let res_sz = if res_is_l2 {
+                            0
+                        } else if direct {
+                            (1usize << (f + ocg + fat)) * 512
+                        } else {
+                            cand.tile_height * res_row_stride_1x1(sh, cand)
+                        };
+                        let placed = match (src_is_l2, res_is_l2) {
+                            (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
+                            (false, true) => {
+                                place_temp_l2_buffers(occupied, &[src_sz]).map(|offs| {
+                                    let peak =
+                                        max_end_of_ranges(occupied).max(offs[0] + src_sz);
+                                    (offs[0], 0, peak)
+                                })
+                            }
+                            (true, false) => {
+                                place_temp_l2_buffers(occupied, &[res_sz]).map(|offs| {
+                                    let peak =
+                                        max_end_of_ranges(occupied).max(offs[0] + res_sz);
+                                    (0, offs[0], peak)
+                                })
+                            }
+                            (false, false) => {
+                                place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(
+                                    |offs| {
+                                        let peak = max_end_of_ranges(occupied)
+                                            .max(offs[0] + src_sz)
+                                            .max(offs[1] + res_sz);
+                                        (offs[0], offs[1], peak)
+                                    },
+                                )
+                            }
+                        };
+                        if let Some((src_stage_base, res_stage_base, l2_peak)) = placed {
+                            return Ok(ConvL2Plan {
+                                tiling: cand,
+                                direct,
+                                src_stage_base,
+                                res_stage_base,
+                                l2_peak,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "no legal {} conv1x1 L2 tiling fits for (H={}, W={}, Cin={}, Cout={})",
+        target.profile().name,
+        sh.h,
+        sh.w,
+        sh.cin,
+        sh.cout
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NeActL2Plan {
+    sh_pref: usize,
+    sh_max: usize,
+    tile_height: usize,
+    direct: bool,
+    src_stage_base: usize,
+    res_stage_base: usize,
+    l2_peak: usize,
+}
+
+impl NeActL2Plan {
+    fn strip_width(self) -> usize {
+        128usize >> self.sh_pref
+    }
+}
+
+fn ne_act_is_direct(target: AneTarget, w: usize, sh_max: usize) -> bool {
+    target.profile().direct_threshold(0, sh_max) >= w.min(32)
+}
+
+fn choose_ne_act_tiling_with_l2(
+    target: AneTarget,
+    c: usize,
+    h: usize,
+    w: usize,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+) -> Result<NeActL2Plan> {
+    for sh_pref in 0..=4 {
+        let strip_w = 128usize >> sh_pref;
+        let direct = if res_is_l2 { false } else { ne_act_is_direct(target, w, sh_pref) };
+        let row = 2 * align_up(w, 8).min(strip_w);
+        let src_sz = if src_is_l2 { 0 } else { h * c * row };
+        let drow = 2 * align_up(w, 8).min(strip_w.max(32));
+        let res_sz = if res_is_l2 {
+            0
+        } else if direct {
+            512
+        } else {
+            h * c * drow
+        };
+        let placed = match (src_is_l2, res_is_l2) {
+            (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
+            (false, true) => place_temp_l2_buffers(occupied, &[src_sz])
+                .map(|offs| (offs[0], 0, max_end_of_ranges(occupied).max(offs[0] + src_sz))),
+            (true, false) => place_temp_l2_buffers(occupied, &[res_sz])
+                .map(|offs| (0, offs[0], max_end_of_ranges(occupied).max(offs[0] + res_sz))),
+            (false, false) => place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(|offs| {
+                let peak = max_end_of_ranges(occupied)
+                    .max(offs[0] + src_sz)
+                    .max(offs[1] + res_sz);
+                (offs[0], offs[1], peak)
+            }),
+        };
+        if let Some((src_stage_base, res_stage_base, l2_peak)) = placed {
+            return Ok(NeActL2Plan {
+                sh_pref,
+                sh_max: sh_pref,
+                tile_height: h,
+                direct,
+                src_stage_base,
+                res_stage_base,
+                l2_peak,
+            });
+        }
+    }
+    bail!(
+        "no legal {} NE LUT tiling fits L2 budget for ({c}x{h}x{w})",
+        target.profile().name
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pe2L2Plan {
+    k: usize,
+    tile_height: usize,
+    direct: bool,
+    src1_stage_base: usize,
+    src2_stage_base: usize,
+    res_stage_base: usize,
+    l2_peak: usize,
+}
+
+// Ported from aurora-silicon/vane@fdc23a62965053a698b3a0cf23840d7dbaa89a76
+// (`Vane/Pe.lean`: `peIsDirect`, including the H16 k=5 last-strip-24 direct-write
+// restriction).
+fn pe_is_direct(target: AneTarget, out_w: usize, k: usize) -> bool {
+    let strip_w = 1usize << k;
+    if out_w > strip_w && !strip_w.is_multiple_of(32) {
+        false
+    } else if target.profile().pe_forbid_k5_last_strip_24 {
+        let r = align_up(out_w, 8);
+        let last_strip = if r == 0 { 0 } else { r - 32 * ((r - 1) / 32) };
+        !(k == 5 && r > 32 && last_strip == 24)
+    } else {
+        true
+    }
+}
+
+fn pe_direct_res_bytes(out_c: usize, drow: usize, th: usize) -> usize {
+    align_up((out_c * drow * th).min(4 * drow * th).max(2048), DMA_LINE_BYTES)
+}
+
+fn choose_pe2_tiling_with_l2(
+    target: AneTarget,
+    c: usize,
+    h: usize,
+    w: usize,
+    src1_is_l2: bool,
+    src2_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+) -> Result<Pe2L2Plan> {
+    let out_w_aligned = align_up(w, 8);
+    let mut best: Option<(Pe2L2Plan, usize, usize, usize)> = None;
+    for k in (5..=8).rev() {
+        let strip_w = 1usize << k;
+        let eff_strip_w = strip_w.max(32);
+        let direct = if res_is_l2 { false } else { pe_is_direct(target, w, k) };
+        let row = 2 * align_up(w, 8).min(eff_strip_w);
+        let sz1 = if src1_is_l2 { 0 } else { h * c * row };
+        let sz2 = if src2_is_l2 { 0 } else { h * c * row };
+        let sz_res = if res_is_l2 {
+            0
+        } else if direct {
+            pe_direct_res_bytes(c, row, h)
+        } else {
+            h * c * row
+        };
+
+        let mut occ = occupied.to_vec();
+        let mut b1 = 0usize;
+        let mut b2 = 0usize;
+        let mut br = 0usize;
+        let mut peak = max_end_of_ranges(occupied);
+        let mut ok = true;
+        if !src1_is_l2 {
+            if let Some(off) = find_free_l2_offset(&occ, sz1) {
+                b1 = off;
+                peak = peak.max(off + sz1);
+                occ.push(L2Range { base: off, bytes: align_up(sz1, DMA_LINE_BYTES) });
+            } else {
+                ok = false;
+            }
+        }
+        if ok && !src2_is_l2 {
+            if let Some(off) = find_free_l2_offset(&occ, sz2) {
+                b2 = off;
+                peak = peak.max(off + sz2);
+                occ.push(L2Range { base: off, bytes: align_up(sz2, DMA_LINE_BYTES) });
+            } else {
+                ok = false;
+            }
+        }
+        if ok && !res_is_l2 {
+            if let Some(off) = find_free_l2_offset(&occ, sz_res) {
+                br = off;
+                peak = peak.max(off + sz_res);
+            } else {
+                ok = false;
+            }
+        }
+        if ok {
+            let strips = ceil_div(out_w_aligned, strip_w);
+            let area = strip_w * h;
+            let plan = Pe2L2Plan {
+                k,
+                tile_height: h,
+                direct,
+                src1_stage_base: b1,
+                src2_stage_base: b2,
+                res_stage_base: br,
+                l2_peak: peak,
+            };
+            let better = match best {
+                None => true,
+                Some((bp, b_strips, b_area, b_sw)) => {
+                    if plan.direct != bp.direct {
+                        plan.direct
+                    } else if strips != b_strips {
+                        strips < b_strips
+                    } else if area != b_area {
+                        area > b_area
+                    } else {
+                        strip_w < b_sw
+                    }
+                }
+            };
+            if better {
+                best = Some((plan, strips, area, strip_w));
+            }
+        }
+    }
+    best.map(|(p, _, _, _)| p).ok_or_else(|| {
+        anyhow!(
+            "no legal {} PE2 tiling fits L2 budget for ({c}x{h}x{w})",
+            target.profile().name
+        )
+    })
+}
+
+enum PreTaskOp {
+    ConvFp16 {
+        sh: Conv1x1Shape,
+        plan: ConvL2Plan,
+        packed: PackedFp16Kernel,
+        kern_base_off: usize,
+    },
+    ConvQuant {
+        sh: Conv1x1Shape,
+        plan: ConvL2Plan,
+        packed: PackedQuantKernel,
+        kern_base_off: usize,
+    },
+    NeLut {
+        c: usize,
+        h: usize,
+        w: usize,
+        plan: NeActL2Plan,
+        lut_kern_off: usize,
+    },
+    PeMul {
+        c: usize,
+        h: usize,
+        w: usize,
+        plan: Pe2L2Plan,
+    },
+}
+
+struct PreTask {
+    task_id: usize,
+    engine: Engine,
+    is_ne_compute: bool,
+    src1_loc: PortLoc,
+    src1_producer: Option<usize>,
+    src2_loc: Option<PortLoc>,
+    res_loc: PortLoc,
+    live_l2_mask: u32,
+    l2_accesses: Vec<L2Access>,
+    dram_accesses: Vec<DramAccess>,
+    op: PreTaskOp,
+}
+
+impl PreTask {
+    fn has_src1_dma(&self) -> bool {
+        !self.src1_loc.is_l2()
+    }
+
+    fn has_src2_dma(&self) -> bool {
+        self.src2_loc.is_some_and(|l| !l.is_l2())
+    }
+}
+
+fn reach_table<F>(n: usize, step: F) -> Vec<Vec<bool>>
+where
+    F: Fn(usize, usize) -> bool,
+{
+    let mut tbl = vec![vec![false; n]; n];
+    for m in 0..n {
+        for k in 0..m {
+            let mut ok = step(k, m);
+            if !ok {
+                for j in (k + 1)..m {
+                    if step(j, m) && tbl[j][k] {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            tbl[m][k] = ok;
+        }
+    }
+    tbl
+}
+
+fn src1_dram_reads_from_write(tj: &PreTask, ti: &PreTask) -> bool {
+    ti.dram_accesses.iter().any(|b| {
+        b.port == DramPort::Src1Dma
+            && tj.dram_accesses.iter().any(|a| {
+                a.is_write
+                    && a.resource == b.resource
+                    && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+            })
+    })
+}
+
+fn build_hb_tables(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+) -> (Vec<Vec<bool>>, Vec<Vec<bool>>, Vec<Option<usize>>, Vec<Option<usize>>) {
+    let n = tasks.len();
+    let mut latest_ne = Vec::with_capacity(n);
+    let mut latest_pe = Vec::with_capacity(n);
+    let mut last_ne = None;
+    let mut last_pe = None;
+    for (i, t) in tasks.iter().enumerate() {
+        latest_ne.push(last_ne);
+        latest_pe.push(last_pe);
+        match t.engine {
+            Engine::Ne => last_ne = Some(i),
+            Engine::Pe => last_pe = Some(i),
+        }
+    }
+
+    let hb_step = |j: usize, i: usize| -> bool {
+        if !(j < i && i < n) {
+            return false;
+        }
+        let tj = &tasks[j];
+        let ti = &tasks[i];
+        let si = &syncs[i];
+        let po_pe = ti.engine == Engine::Pe && latest_pe[i] == Some(j);
+        let po_ne_comp = ti.engine == Engine::Ne
+            && tj.engine == Engine::Ne
+            && latest_ne[i] == Some(j)
+            && tj.is_ne_compute
+            && ti.is_ne_compute;
+        let w5 = tj.engine == Engine::Ne
+            && (si.src1_wait_ne5 || (ti.engine == Engine::Pe && si.src2_wait_ne5));
+        let w_pe = tj.engine == Engine::Pe
+            && latest_pe[i] == Some(j)
+            && (si.src1_wait_pe22 || (ti.engine == Engine::Pe && si.src2_wait_pe22));
+        let dep_non_raw = j + 1 == i
+            && si.has_src1_dma
+            && (si.src1_dep_kind == 1 || si.src1_dep_kind == 2)
+            && si.src1_dep_dist == 0
+            && !src1_dram_reads_from_write(tj, ti);
+        po_pe || po_ne_comp || w5 || w_pe || dep_non_raw
+    };
+
+    let hbl_step = |j: usize, i: usize| -> bool {
+        if !(j < i && i < n) {
+            return false;
+        }
+        hb_step(j, i) || (tasks[i].engine == Engine::Ne && latest_ne[i] == Some(j))
+    };
+
+    let hb_tbl = reach_table(n, hb_step);
+    let hbl_tbl = reach_table(n, hbl_step);
+    (hb_tbl, hbl_tbl, latest_ne, latest_pe)
+}
+
+fn latest_engine_before(tasks: &[PreTask], eng: Engine, i: usize) -> Option<usize> {
+    (0..i).rev().find(|&j| tasks[j].engine == eng)
+}
+
+fn latest_scratch_writer_before(
+    tasks: &[PreTask],
+    i: usize,
+    lo: usize,
+    hi: usize,
+) -> Option<usize> {
+    (0..i).rev().find(|&j| {
+        tasks[j].dram_accesses.iter().any(|a| {
+            a.resource == DramResource::Scratch
+                && a.is_write
+                && intervals_overlap(a.lo, a.hi, lo, hi)
+        })
+    })
+}
+
+/// Monotone fixpoint synchronization solver computing exact multi-task wait,
+/// L2 handoff, and BAR-3 scratch dependency bits.
+fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
+    let n = tasks.len();
+    let mut syncs: Vec<TaskSync> = tasks
+        .iter()
+        .map(|t| TaskSync {
+            has_src1_dma: t.has_src1_dma(),
+            has_src2_dma: t.has_src2_dma(),
+            ..TaskSync::default()
+        })
+        .collect();
+
+    // Seed L2 handoff bits when src1 reads L2 produced by immediately latest engine task.
+    for i in 1..n {
+        if tasks[i].src1_loc.is_l2()
+            && let Some(prod) = tasks[i].src1_producer
+        {
+            let prod_eng = tasks[prod].engine;
+            if prod_eng == Engine::Ne
+                && latest_engine_before(tasks, Engine::Ne, i) == Some(prod)
+            {
+                syncs[i].src1_handoff_ne = true;
+            } else if prod_eng == Engine::Pe
+                && latest_engine_before(tasks, Engine::Pe, i) == Some(prod)
+            {
+                syncs[i].src1_handoff_pe = true;
+            }
+        }
+    }
+
+    // Seed BAR 3 DRAM-scratch read coherence on PE tasks reading scratch.
+    for i in 1..n {
+        if tasks[i].engine == Engine::Pe {
+            for b in &tasks[i].dram_accesses {
+                if b.resource == DramResource::Scratch
+                    && !b.is_write
+                    && let Some(j) = latest_scratch_writer_before(tasks, i, b.lo, b.hi)
+                {
+                    let dist = (i - j - 1).min(15) as u32;
+                    if b.port == DramPort::Src1Dma {
+                        syncs[i].src1_dep_kind = 2;
+                        syncs[i].src1_dep_dist = dist;
+                    } else if b.port == DramPort::Src2Dma {
+                        syncs[i].src2_dep_kind = 2;
+                        syncs[i].src2_dep_dist = dist;
+                    }
+                }
+            }
+        }
+    }
+
+    let max_iters = 8 * n + 2;
+    for _ in 0..max_iters {
+        let (hb_tbl, hbl_tbl, latest_ne, latest_pe) = build_hb_tables(tasks, &syncs);
+        let hb = |a: usize, b: usize| hb_tbl[b][a];
+        let hbl = |a: usize, b: usize| hbl_tbl[b][a];
+        let hb_eq = |a: usize, b: usize| a == b || hb(a, b);
+        let hbl_eq = |a: usize, b: usize| a == b || hbl(a, b);
+
+        let mut changed = false;
+
+        for i in 1..n {
+            let ti = &tasks[i];
+            let l_ne = latest_ne[i];
+            let l_pe = latest_pe[i];
+
+            for k in 0..i {
+                let tk = &tasks[k];
+
+                let dram_raw_kind = syncs[i].has_src1_dma
+                    && (syncs[i].src1_dep_kind == 1 || syncs[i].src1_dep_kind == 2)
+                    && syncs[i].src1_dep_dist == 0
+                    && hb_eq(k, i - 1);
+
+                let src2_kind = tasks[i - 1].engine == Engine::Pe
+                    && syncs[i].has_src2_dma
+                    && (syncs[i].src2_dep_kind == 1 || syncs[i].src2_dep_kind == 2)
+                    && syncs[i].src2_dep_dist == 0
+                    && hb_eq(k, i - 1);
+
+                let src2_wait22 = (syncs[i].src1_wait_pe22 || syncs[i].src2_wait_pe22)
+                    && l_pe.is_some_and(|j| hb_eq(k, j));
+
+                let src2_wait5 = (syncs[i].src1_wait_ne5 || syncs[i].src2_wait_ne5)
+                    && (tk.engine == Engine::Ne
+                        || (0..i)
+                            .any(|j| tasks[j].engine == Engine::Ne && hb_eq(k, j)));
+
+                // 1. DRAM conflicts
+                for a in &tk.dram_accesses {
+                    for b in &ti.dram_accesses {
+                        if a.resource == b.resource
+                            && (a.is_write || b.is_write)
+                            && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                        {
+                            if ti.engine == Engine::Ne && b.port == DramPort::Src1Dma {
+                                if syncs[i].src1_dep_kind != 2 || syncs[i].src1_dep_dist != 0
+                                {
+                                    syncs[i].src1_dep_kind = 2;
+                                    syncs[i].src1_dep_dist = 0;
+                                    changed = true;
+                                }
+                                if !hb_eq(k, i - 1) {
+                                    let prev = i - 1;
+                                    if tk.engine == Engine::Ne {
+                                        if !syncs[prev].src1_wait_ne5 {
+                                            syncs[prev].src1_wait_ne5 = true;
+                                            syncs[prev].src1_handoff_ne = false;
+                                            changed = true;
+                                        }
+                                    } else if !syncs[prev].src1_wait_pe22 {
+                                        syncs[prev].src1_wait_pe22 = true;
+                                        syncs[prev].src1_handoff_pe = false;
+                                        changed = true;
+                                    }
+                                }
+                            } else if ti.engine == Engine::Pe
+                                && b.port == DramPort::Src2Dma
+                            {
+                                if !(src2_kind
+                                    || src2_wait22
+                                    || src2_wait5
+                                    || dram_raw_kind)
+                                {
+                                    if tk.engine == Engine::Ne {
+                                        if !syncs[i].src2_wait_ne5 {
+                                            syncs[i].src2_wait_ne5 = true;
+                                            changed = true;
+                                        }
+                                    } else if !syncs[i].src2_wait_pe22 {
+                                        syncs[i].src2_wait_pe22 = true;
+                                        changed = true;
+                                    }
+                                }
+                            } else if a.is_write && !b.is_write {
+                                if !(hb(k, i) || dram_raw_kind) {
+                                    if tk.engine == Engine::Ne {
+                                        if !syncs[i].src1_wait_ne5 {
+                                            syncs[i].src1_wait_ne5 = true;
+                                            syncs[i].src1_handoff_ne = false;
+                                            changed = true;
+                                        }
+                                    } else if !syncs[i].src1_wait_pe22 {
+                                        syncs[i].src1_wait_pe22 = true;
+                                        syncs[i].src1_handoff_pe = false;
+                                        changed = true;
+                                    }
+                                }
+                            } else if !hb(k, i) {
+                                if tk.engine == Engine::Ne {
+                                    if !syncs[i].src1_wait_ne5 {
+                                        syncs[i].src1_wait_ne5 = true;
+                                        syncs[i].src1_handoff_ne = false;
+                                        changed = true;
+                                    }
+                                } else if !syncs[i].src1_wait_pe22 {
+                                    syncs[i].src1_wait_pe22 = true;
+                                    syncs[i].src1_handoff_pe = false;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. L2 conflicts
+                for a in &tk.l2_accesses {
+                    for b in &ti.l2_accesses {
+                        if (a.is_write || b.is_write)
+                            && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                        {
+                            let handoff2 = a.is_write
+                                && ((b.role == L2AccessRole::Src1L2
+                                    && syncs[i].src1_handoff_ne)
+                                    || (b.role == L2AccessRole::Src2L2
+                                        && syncs[i].src2_handoff_ne))
+                                && l_ne.is_some_and(|j| hbl_eq(k, j));
+                            let handoff3 = a.is_write
+                                && b.role == L2AccessRole::Src1L2
+                                && syncs[i].src1_handoff_pe
+                                && l_pe.is_some_and(|j| hbl_eq(k, j));
+
+                            if ti.engine == Engine::Pe
+                                && (b.role == L2AccessRole::Src2Stage
+                                    || b.role == L2AccessRole::Src2L2)
+                            {
+                                if !(src2_wait22
+                                    || src2_wait5
+                                    || src2_kind
+                                    || (b.role == L2AccessRole::Src2L2 && handoff2))
+                                {
+                                    if tk.engine == Engine::Ne {
+                                        if !syncs[i].src2_wait_ne5 {
+                                            syncs[i].src2_wait_ne5 = true;
+                                            changed = true;
+                                        }
+                                    } else if !syncs[i].src2_wait_pe22 {
+                                        syncs[i].src2_wait_pe22 = true;
+                                        changed = true;
+                                    }
+                                }
+                            } else if b.role == L2AccessRole::Src1Stage
+                                && a.role == L2AccessRole::ResStage
+                            {
+                                if !(src2_wait5 || src2_wait22) {
+                                    if tk.engine == Engine::Ne {
+                                        if !syncs[i].src1_wait_ne5 {
+                                            syncs[i].src1_wait_ne5 = true;
+                                            syncs[i].src1_handoff_ne = false;
+                                            changed = true;
+                                        }
+                                    } else if !syncs[i].src1_wait_pe22 {
+                                        syncs[i].src1_wait_pe22 = true;
+                                        syncs[i].src1_handoff_pe = false;
+                                        changed = true;
+                                    }
+                                }
+                            } else if !(hbl(k, i) || handoff2 || handoff3) {
+                                if tk.engine == Engine::Ne {
+                                    if !syncs[i].src1_wait_ne5 {
+                                        syncs[i].src1_wait_ne5 = true;
+                                        syncs[i].src1_handoff_ne = false;
+                                        changed = true;
+                                    }
+                                } else if !syncs[i].src1_wait_pe22 {
+                                    syncs[i].src1_wait_pe22 = true;
+                                    syncs[i].src1_handoff_pe = false;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    // Clear redundant handoff bits when stronger whole-task wait bits are set.
+    for s in &mut syncs {
+        if s.src1_wait_ne5 {
+            s.src1_handoff_ne = false;
+        }
+        if s.src1_wait_pe22 {
+            s.src1_handoff_pe = false;
+        }
+        if s.src2_wait_ne5 {
+            s.src2_handoff_ne = false;
+        }
+        if s.src2_wait_pe22 {
+            s.src2_handoff_pe = false;
+        }
+    }
+
+    syncs
+}
+
+/// Independent whole-program S5 hazard, L2-liveness, and scratch-integrity verifier.
+///
+/// Ported from `aurora-silicon/vane@fdc23a62965053a698b3a0cf23840d7dbaa89a76`
+/// (`Vane/Verify.lean`: `verifyProgramHazards`, MIT License, Copyright (c) 2026
+/// Bartosz Nitka — full notice at top of file).
+fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
+    let n = tasks.len();
+    ensure!(n >= 1 && n <= MAX_SPLIT_TASKS, "task count {n} outside 1..={MAX_SPLIT_TASKS}");
+
+    // Phase 0: intra-task L2 & scratch bounds + disjointness.
+    for t in tasks {
+        for a in &t.l2_accesses {
+            ensure!(a.lo < a.hi, "task {}: empty L2 access", t.task_id);
+            ensure!(
+                a.lo.is_multiple_of(DMA_LINE_BYTES),
+                "task {}: unaligned L2 base {:#x}",
+                t.task_id,
+                a.lo
+            );
+            ensure!(
+                a.hi <= L2_CAPACITY_BYTES,
+                "task {}: L2 access [{:#x}, {:#x}) exceeds 2 MiB",
+                t.task_id,
+                a.lo,
+                a.hi
+            );
+        }
+        for i in 0..t.l2_accesses.len() {
+            for j in (i + 1)..t.l2_accesses.len() {
+                let a = t.l2_accesses[i];
+                let b = t.l2_accesses[j];
+                if (a.is_write || b.is_write) && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                {
+                    bail!(
+                        "task {}: overlapping intra-task L2 ranges [{:#x},{:#x}) and [{:#x},{:#x})",
+                        t.task_id,
+                        a.lo,
+                        a.hi,
+                        b.lo,
+                        b.hi
+                    );
+                }
+            }
+        }
+        for i in 0..t.dram_accesses.len() {
+            for j in (i + 1)..t.dram_accesses.len() {
+                let a = t.dram_accesses[i];
+                let b = t.dram_accesses[j];
+                if a.resource == DramResource::Scratch
+                    && b.resource == DramResource::Scratch
+                    && (a.is_write || b.is_write)
+                    && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                {
+                    bail!(
+                        "task {}: overlapping intra-task scratch ranges [{:#x},{:#x}) and [{:#x},{:#x})",
+                        t.task_id,
+                        a.lo,
+                        a.hi,
+                        b.lo,
+                        b.hi
+                    );
+                }
+            }
+        }
+    }
+
+    // Phase 1: live L2-resident integrity & header[7] liveL2Mask verification.
+    let mut res_l2_spans: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        for a in &t.l2_accesses {
+            if a.role == L2AccessRole::ResL2 {
+                res_l2_spans.push((i, a.lo, a.hi, None));
+            }
+        }
+    }
+    for (i, ti) in tasks.iter().enumerate() {
+        for b in &ti.l2_accesses {
+            if b.role == L2AccessRole::Src1L2 || b.role == L2AccessRole::Src2L2 {
+                let mut latest: Option<(usize, L2Access)> = None;
+                for (k, tk) in tasks[..i].iter().enumerate() {
+                    for &a in &tk.l2_accesses {
+                        if a.is_write && intervals_overlap(a.lo, a.hi, b.lo, b.hi) {
+                            latest = Some((k, a));
+                        }
+                    }
+                }
+                let Some((p, a)) = latest else {
+                    bail!("S5 L2 integrity: task {i} L2 read has no prior L2 producer");
+                };
+                ensure!(
+                    a.role == L2AccessRole::ResL2 && a.lo == b.lo && a.hi == b.hi,
+                    "S5 L2 integrity: task {i} L2 read [{:#x},{:#x}) overwritten by task {p}",
+                    b.lo,
+                    b.hi
+                );
+                for span in &mut res_l2_spans {
+                    if span.0 == p && span.1 == a.lo && span.2 == a.hi {
+                        span.3 = Some(span.3.map_or(i, |prev| prev.max(i)));
+                    }
+                }
+            }
+        }
+    }
+    let mut live_intervals = Vec::with_capacity(res_l2_spans.len());
+    for (rp, rlo, rhi, last_c) in res_l2_spans {
+        let last_c = last_c
+            .ok_or_else(|| anyhow!("S5 L2 dead write: task {rp} ResL2 has no consumer"))?;
+        live_intervals.push((rp, rlo, rhi, last_c));
+    }
+    if n > 1 {
+        for i in 0..(n - 1) {
+            let mut exp_mask = 0u32;
+            for &(rp, rlo, rhi, last_c) in &live_intervals {
+                if rp <= i && i <= last_c {
+                    exp_mask |= l2_block_mask(rlo, rhi);
+                }
+            }
+            ensure!(
+                tasks[i].live_l2_mask == exp_mask,
+                "S5 liveL2Mask mismatch on task {i}: got {:#x}, expected {:#x}",
+                tasks[i].live_l2_mask,
+                exp_mask
+            );
+        }
+    }
+    ensure!(
+        tasks[n - 1].live_l2_mask == 0,
+        "S5 liveL2Mask must be 0 on final task"
+    );
+
+    // Phase 2: pairwise inter-task L2 & DRAM hazard verification.
+    let (hb_tbl, hbl_tbl, latest_ne, latest_pe) = build_hb_tables(tasks, syncs);
+    for i in 1..n {
+        let ti = &tasks[i];
+        let si = &syncs[i];
+        let l_ne = latest_ne[i];
+        let l_pe = latest_pe[i];
+
+        for k in 0..i {
+            let tk = &tasks[k];
+            let hb_eq = |x: usize, y: usize| x == y || hb_tbl[y][x];
+            let hbl_eq = |x: usize, y: usize| x == y || hbl_tbl[y][x];
+
+            let dram_raw_kind = si.has_src1_dma
+                && (si.src1_dep_kind == 1 || si.src1_dep_kind == 2)
+                && si.src1_dep_dist == 0
+                && hb_eq(k, i - 1);
+            let src2_kind = tasks[i - 1].engine == Engine::Pe
+                && si.has_src2_dma
+                && (si.src2_dep_kind == 1 || si.src2_dep_kind == 2)
+                && si.src2_dep_dist == 0
+                && hb_eq(k, i - 1);
+            let src2_wait22 =
+                (si.src1_wait_pe22 || si.src2_wait_pe22) && l_pe.is_some_and(|j| hb_eq(k, j));
+            let src2_wait5 = (si.src1_wait_ne5 || si.src2_wait_ne5)
+                && (tk.engine == Engine::Ne
+                    || (0..i).any(|j| tasks[j].engine == Engine::Ne && hb_eq(k, j)));
+
+            for a in &tk.l2_accesses {
+                for b in &ti.l2_accesses {
+                    if (a.is_write || b.is_write)
+                        && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                    {
+                        let handoff2 = a.is_write
+                            && ((b.role == L2AccessRole::Src1L2 && si.src1_handoff_ne)
+                                || (b.role == L2AccessRole::Src2L2 && si.src2_handoff_ne))
+                            && l_ne.is_some_and(|j| hbl_eq(k, j));
+                        let handoff3 = a.is_write
+                            && b.role == L2AccessRole::Src1L2
+                            && si.src1_handoff_pe
+                            && l_pe.is_some_and(|j| hbl_eq(k, j));
+                        let ordered = if ti.engine == Engine::Pe
+                            && (b.role == L2AccessRole::Src2Stage
+                                || b.role == L2AccessRole::Src2L2)
+                        {
+                            src2_wait22
+                                || src2_wait5
+                                || src2_kind
+                                || (b.role == L2AccessRole::Src2L2 && handoff2)
+                        } else if b.role == L2AccessRole::Src1Stage
+                            && a.role == L2AccessRole::ResStage
+                        {
+                            src2_wait5 || src2_wait22
+                        } else {
+                            hbl_tbl[i][k] || handoff2 || handoff3
+                        };
+                        ensure!(
+                            ordered,
+                            "S5 L2 hazard between task {k} [{:#x},{:#x}) and task {i} [{:#x},{:#x})",
+                            a.lo,
+                            a.hi,
+                            b.lo,
+                            b.hi
+                        );
+                    }
+                }
+            }
+
+            for a in &tk.dram_accesses {
+                for b in &ti.dram_accesses {
+                    if a.resource == b.resource
+                        && (a.is_write || b.is_write)
+                        && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                    {
+                        let ordered =
+                            if ti.engine == Engine::Ne && b.port == DramPort::Src1Dma {
+                                a.is_write && dram_raw_kind
+                            } else if ti.engine == Engine::Pe
+                                && b.port == DramPort::Src2Dma
+                            {
+                                src2_kind || src2_wait22 || src2_wait5 || dram_raw_kind
+                            } else if a.is_write && !b.is_write {
+                                hb_tbl[i][k] || dram_raw_kind
+                            } else {
+                                hb_tbl[i][k]
+                            };
+                        ensure!(
+                            ordered,
+                            "S5 DRAM hazard between task {k} [{:#x},{:#x}) and task {i} [{:#x},{:#x})",
+                            a.lo,
+                            a.hi,
+                            b.lo,
+                            b.hi
+                        );
+                        if a.resource == DramResource::Scratch && a.is_write && !b.is_write
+                        {
+                            if b.port == DramPort::Src1Dma {
+                                ensure!(
+                                    si.src1_dep_kind == 1 || si.src1_dep_kind == 2,
+                                    "S5 scratch coherence: task {i} src1 depKind={} invalid",
+                                    si.src1_dep_kind
+                                );
+                            }
+                            if b.port == DramPort::Src2Dma {
+                                ensure!(
+                                    si.src2_dep_kind == 1 || si.src2_dep_kind == 2,
+                                    "S5 scratch coherence: task {i} src2 depKind={} invalid",
+                                    si.src2_dep_kind
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 3: BAR 3 scratch read full-coverage integrity.
+    for (i, ti) in tasks.iter().enumerate() {
+        let si = &syncs[i];
+        for b in &ti.dram_accesses {
+            if b.resource == DramResource::Scratch && !b.is_write {
+                if b.port == DramPort::Src1Dma {
+                    ensure!(
+                        si.src1_dep_kind == 1 || si.src1_dep_kind == 2,
+                        "S5 scratch read task {i} missing src1 depKind"
+                    );
+                }
+                let mut ivs: Vec<(usize, usize)> = Vec::new();
+                for tk in &tasks[..i] {
+                    for a in &tk.dram_accesses {
+                        if a.resource == DramResource::Scratch
+                            && a.port == DramPort::ResDma
+                            && a.is_write
+                            && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                        {
+                            ivs.push((a.lo, a.hi));
+                        }
+                    }
+                }
+                ivs.sort_by_key(|&(lo, _)| lo);
+                let mut cur = b.lo;
+                for (lo, hi) in ivs {
+                    if lo <= cur {
+                        cur = cur.max(hi);
+                    }
+                }
+                ensure!(
+                    cur >= b.hi,
+                    "S5 scratch integrity: task {i} read [{:#x},{:#x}) uncovered past {cur:#x}",
+                    b.lo,
+                    b.hi
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn encode_src_port_cfg_multi(
+    is_first: bool,
+    is_l2: bool,
+    wait_ne5: bool,
+    wait_pe22: bool,
+    handoff_ne: bool,
+    handoff_pe: bool,
+) -> u32 {
+    (if is_l2 { PORT_MODE_L2 } else { PORT_MODE_DMA })
+        | (if !is_first && is_l2 && handoff_ne { CFG_HANDOFF_NE } else { 0 })
+        | (if !is_first && is_l2 && handoff_pe { CFG_HANDOFF_PE } else { 0 })
+        | (if is_first { CFG_FIRST_TASK_MASK } else { 0 })
+        | (if wait_ne5 { CFG_WAIT_NE5 } else { 0 })
+        | (if wait_pe22 { CFG_WAIT_PE22 } else { 0 })
+        | (if is_l2 { 0 } else { CFG_DMA_FLAG })
+        | (1 << 8)
+}
+
+fn encode_res_port_cfg_multi(is_first: bool, is_l2: bool, direct: bool) -> u32 {
+    (if is_l2 { PORT_MODE_L2 } else { PORT_MODE_DMA })
+        | (if !is_l2 && direct { 1 << 3 } else { 0 })
+        | (if is_first { CFG_FIRST_TASK_MASK } else { 0 })
+        | CFG_DMA_FLAG
+        | (1 << 8)
+}
+
+fn encode_src_dep_multi(task_id: u32, dep_kind: u32, dep_dist: u32) -> u32 {
+    SRC_DEP_CODE_DMA
+        | ((task_id & 0xff) << 16)
+        | ((dep_dist & 0xf) << 24)
+        | ((dep_kind & 0x3) << 28)
+}
+
+fn push_output_stage_writes(plain: &mut Vec<RegWrite>, tid: u32) {
+    plain.push(RegWrite { byte_addr: REG_OUT0, value: OUT0_VALUE });
+    plain.push(RegWrite { byte_addr: REG_OUT1, value: OUT1_VALUE });
+    plain.push(RegWrite { byte_addr: REG_OUT2, value: OUT2_FORM_VALUE | (tid << 16) });
+    plain.push(RegWrite { byte_addr: REG_OUT3, value: OUT3_VALUE });
+    plain.push(RegWrite { byte_addr: REG_OUT4, value: OUT4_VALUE });
+    plain.push(RegWrite { byte_addr: REG_OUT5, value: OUT5_VALUE });
+}
+
+fn lower_pre_task(
+    target: AneTarget,
+    total_tasks: usize,
+    pt: &PreTask,
+    sync: &TaskSync,
+) -> Result<TaskDesc> {
+    let task_id = pt.task_id;
+    let is_first = task_id == 0;
+    let is_last = task_id + 1 == total_tasks;
+    let tid = u32_checked(task_id, "taskId")?;
+    let prof = target.profile();
+
+    let w_src1_cfg = encode_src_port_cfg_multi(
+        is_first,
+        pt.src1_loc.is_l2(),
+        sync.src1_wait_ne5,
+        sync.src1_wait_pe22,
+        sync.src1_handoff_ne,
+        sync.src1_handoff_pe,
+    );
+
+    match &pt.op {
+        PreTaskOp::ConvFp16 { sh, plan, packed, kern_base_off } => {
+            let t = plan.tiling;
+            let direct = plan.direct;
+            let chs = chs_bytes_1x1(*sh, t);
+            let dchs = dchs_bytes_1x1(*sh, t);
+            let src_row = src_row_stride_1x1(*sh, t);
+            let res_row = res_row_stride_1x1(*sh, t);
+            let dma_row = align_up(2 * sh.w, DMA_LINE_BYTES);
+            let dma_plane = sh.h * dma_row;
+
+            let w_ne_op = 0x0010_3c00
+                | (u32::from(packed.bias_in_kernel) << 4)
+                | (u32::from(packed.has_lut) << 17);
+            let mut plain = vec![
+                RegWrite { byte_addr: REG_WIN, value: u32_checked(sh.w, "Win")? },
+                RegWrite { byte_addr: REG_HIN, value: u32_checked(sh.h, "Hin")? },
+                RegWrite { byte_addr: REG_CIN, value: u32_checked(sh.cin, "Cin")? },
+                RegWrite { byte_addr: REG_WOUT, value: u32_checked(sh.w, "Wout")? },
+                RegWrite { byte_addr: REG_HOUT, value: u32_checked(sh.h, "Hout")? },
+                RegWrite { byte_addr: REG_COUT, value: u32_checked(sh.cout, "Cout")? },
+                RegWrite { byte_addr: REG_CONV_CFG, value: encode_conv_cfg_1x1() },
+                RegWrite { byte_addr: REG_TH, value: u32_checked(t.tile_height, "TH")? },
+                RegWrite { byte_addr: REG_NE_COMMON, value: encode_ne_common(t) },
+                RegWrite { byte_addr: REG_NE_TILE, value: encode_ne_tile(t) },
+                RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
+                RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
+                RegWrite {
+                    byte_addr: REG_RES_CFG,
+                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                },
+                RegWrite { byte_addr: REG_NE_CFG, value: prof.ne_cfg },
+                RegWrite { byte_addr: REG_NE_OP, value: w_ne_op },
+                RegWrite { byte_addr: REG_NE_SCALE, value: FP16_ONE_BITS },
+                RegWrite {
+                    byte_addr: REG_KERNEL_STAGE,
+                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                },
+            ];
+            if is_first {
+                plain.push(RegWrite { byte_addr: REG_SRC2_CFG, value: SRC2_CFG_VALUE });
+            }
+            if sh.cout == 1 {
+                plain.push(RegWrite {
+                    byte_addr: REG_SCALAR_BIAS,
+                    value: u32::from(packed.scalar_bias_bits),
+                });
+            }
+
+            let mut bar_writes = vec![BarRegWrite {
+                base_byte_addr: REG_KERNEL_BASE_LO,
+                bar_slot: BAR_SLOT_KERNEL,
+                values: vec![u32_checked(*kern_base_off, "kernelBaseLo")?, 0],
+            }];
+
+            // Src1
+            match pt.src1_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(sh.w, 8);
+                    let l2_row = sh.cin * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(l2_row, "src1RowStride")?,
+                    });
+                }
+                PortLoc::SurfaceIn | PortLoc::Scratch { .. } => {
+                    let (slot, off) = match pt.src1_loc {
+                        PortLoc::SurfaceIn => (BAR_SLOT_INPUT, 0usize),
+                        PortLoc::Scratch { byte_off } => (BAR_SLOT_SCRATCH, byte_off),
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(plan.src_stage_base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(src_row, "src1RowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_A,
+                        value: u32_checked(sh.cin * chs, "src1RowBytesA")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_B,
+                        value: u32_checked(sh.cin * chs, "src1RowBytesB")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_CFG,
+                        value: SRC1_DMA_CFG_VALUE,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "src1DmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(off, "src1BaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![encode_src_dep_multi(
+                            tid,
+                            sync.src1_dep_kind,
+                            sync.src1_dep_dist,
+                        )],
+                    });
+                }
+                PortLoc::SurfaceOut { .. } => bail!("conv src1 cannot read output surface"),
+            }
+
+            // Res
+            match pt.res_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(sh.w, 8);
+                    let l2_row = sh.cout * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "resChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_ROW_STRIDE,
+                        value: u32_checked(l2_row, "resRowStride")?,
+                    });
+                }
+                PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
+                    let (slot, dep_code) = match pt.res_loc {
+                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
+                        PortLoc::Scratch { .. } => {
+                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        }
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(plan.res_stage_base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "resDmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "resDmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    if !direct {
+                        let res_row_bytes = u32_checked(sh.cout * dchs, "resRowBytes")?;
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_CHAN_STRIDE,
+                            value: u32_checked(dchs, "resChanStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_STRIDE,
+                            value: u32_checked(res_row, "resRowStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_A,
+                            value: res_row_bytes,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_B,
+                            value: res_row_bytes,
+                        });
+                    }
+                    let w_res_dep = dep_code | (tid << 16) | (u32::from(direct) << 24);
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(byte_off, "resBaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![w_res_dep],
+                    });
+                }
+                PortLoc::SurfaceIn => bail!("conv res cannot write input surface"),
+            }
+
+            let slot_on = encode_chunk_slot(true, tid);
+            let slot_off = encode_chunk_slot(false, tid);
+            for s in 0..16 {
+                if let Some(cs) = packed.slots.iter().find(|cs| cs.slot == s) {
+                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_on });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_offset(s),
+                        value: u32_checked(cs.offset, "chunkOffset")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_size(s),
+                        value: u32_checked(cs.size, "chunkSize")?,
+                    });
+                } else if !is_first {
+                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_off });
+                }
+            }
+            if is_last {
+                push_output_stage_writes(&mut plain, tid);
+            }
+            Ok(TaskDesc {
+                task_id,
+                log_ne: t.log_ne,
+                ene_override: Some(t.log_ne + 1),
+                live_l2_mask: pt.live_l2_mask,
+                is_first,
+                is_last,
+                plain_writes: plain,
+                bar_writes,
+                kernel_relocs: vec![(0, 0)],
+            })
+        }
+
+        PreTaskOp::ConvQuant { sh, plan, packed, kern_base_off } => {
+            let t = plan.tiling;
+            let direct = plan.direct;
+            let chs = chs_bytes_1x1(*sh, t);
+            let dchs = dchs_bytes_1x1(*sh, t);
+            let src_row = src_row_stride_1x1(*sh, t);
+            let res_row = res_row_stride_1x1(*sh, t);
+            let dma_row = align_up(2 * sh.w, DMA_LINE_BYTES);
+            let dma_plane = sh.h * dma_row;
+
+            let h17_flag = u32::from(target == AneTarget::H17);
+            let w_ne_cfg = (packed.fmt.w_kind & 0xf)
+                | (((packed.fmt.w_width as u32) & 0xf) << 4)
+                | (h17_flag << 28);
+            let w_ne_op = (u32::from(packed.bias_in_kernel) << 4)
+                | (u32::from(packed.per_lane_scale) << 14)
+                | (1 << 20);
+            let w_ne_scale = u32::from(packed.tensor_scale_fp16)
+                | (u32_checked(packed.scale_pexp, "scalePexp")? << 16);
+            let w_scalar_bias = u32_checked(packed.bias_shift, "biasShift")? << 16;
+
+            let mut plain = vec![
+                RegWrite { byte_addr: REG_WIN, value: u32_checked(sh.w, "Win")? },
+                RegWrite { byte_addr: REG_HIN, value: u32_checked(sh.h, "Hin")? },
+                RegWrite { byte_addr: REG_CIN, value: u32_checked(sh.cin, "Cin")? },
+                RegWrite { byte_addr: REG_WOUT, value: u32_checked(sh.w, "Wout")? },
+                RegWrite { byte_addr: REG_HOUT, value: u32_checked(sh.h, "Hout")? },
+                RegWrite { byte_addr: REG_COUT, value: u32_checked(sh.cout, "Cout")? },
+                RegWrite { byte_addr: REG_CONV_CFG, value: encode_conv_cfg_1x1() },
+                RegWrite { byte_addr: REG_TH, value: u32_checked(t.tile_height, "TH")? },
+                RegWrite { byte_addr: REG_NE_COMMON, value: encode_ne_common(t) },
+                RegWrite { byte_addr: REG_NE_TILE, value: encode_ne_tile(t) },
+                RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
+                RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
+                RegWrite {
+                    byte_addr: REG_RES_CFG,
+                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                },
+                RegWrite { byte_addr: REG_NE_CFG, value: w_ne_cfg },
+                RegWrite { byte_addr: REG_NE_OP, value: w_ne_op },
+                RegWrite { byte_addr: REG_SCALAR_BIAS, value: w_scalar_bias },
+                RegWrite { byte_addr: REG_NE_SCALE, value: w_ne_scale },
+                RegWrite {
+                    byte_addr: REG_KERNEL_STAGE,
+                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                },
+            ];
+            if is_first {
+                plain.push(RegWrite { byte_addr: REG_SRC2_CFG, value: SRC2_CFG_VALUE });
+            }
+
+            let mut bar_writes = vec![BarRegWrite {
+                base_byte_addr: REG_KERNEL_BASE_LO,
+                bar_slot: BAR_SLOT_KERNEL,
+                values: vec![u32_checked(*kern_base_off, "kernelBaseLo")?, 0],
+            }];
+
+            // Src1
+            match pt.src1_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(sh.w, 8);
+                    let l2_row = sh.cin * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(l2_row, "src1RowStride")?,
+                    });
+                }
+                PortLoc::SurfaceIn | PortLoc::Scratch { .. } => {
+                    let (slot, off) = match pt.src1_loc {
+                        PortLoc::SurfaceIn => (BAR_SLOT_INPUT, 0usize),
+                        PortLoc::Scratch { byte_off } => (BAR_SLOT_SCRATCH, byte_off),
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(plan.src_stage_base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(src_row, "src1RowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_A,
+                        value: u32_checked(sh.cin * chs, "src1RowBytesA")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_B,
+                        value: u32_checked(sh.cin * chs, "src1RowBytesB")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_CFG,
+                        value: SRC1_DMA_CFG_VALUE,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "src1DmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(off, "src1BaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![encode_src_dep_multi(
+                            tid,
+                            sync.src1_dep_kind,
+                            sync.src1_dep_dist,
+                        )],
+                    });
+                }
+                PortLoc::SurfaceOut { .. } => bail!("conv src1 cannot read output surface"),
+            }
+
+            // Res
+            match pt.res_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(sh.w, 8);
+                    let l2_row = sh.cout * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "resChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_ROW_STRIDE,
+                        value: u32_checked(l2_row, "resRowStride")?,
+                    });
+                }
+                PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
+                    let (slot, dep_code) = match pt.res_loc {
+                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
+                        PortLoc::Scratch { .. } => {
+                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        }
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(plan.res_stage_base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "resDmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "resDmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    if !direct {
+                        let res_row_bytes = u32_checked(sh.cout * dchs, "resRowBytes")?;
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_CHAN_STRIDE,
+                            value: u32_checked(dchs, "resChanStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_STRIDE,
+                            value: u32_checked(res_row, "resRowStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_A,
+                            value: res_row_bytes,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_B,
+                            value: res_row_bytes,
+                        });
+                    }
+                    let w_res_dep = dep_code | (tid << 16) | (u32::from(direct) << 24);
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(byte_off, "resBaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![w_res_dep],
+                    });
+                }
+                PortLoc::SurfaceIn => bail!("conv res cannot write input surface"),
+            }
+
+            let slot_on = encode_chunk_slot(true, tid);
+            let slot_off = encode_chunk_slot(false, tid);
+            for s in 0..16 {
+                if let Some(cs) = packed.slots.iter().find(|cs| cs.slot == s) {
+                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_on });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_offset(s),
+                        value: u32_checked(cs.offset, "chunkOffset")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_size(s),
+                        value: u32_checked(cs.size, "chunkSize")?,
+                    });
+                } else if !is_first {
+                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_off });
+                }
+            }
+            if is_last {
+                push_output_stage_writes(&mut plain, tid);
+            }
+            Ok(TaskDesc {
+                task_id,
+                log_ne: t.log_ne,
+                ene_override: Some(t.log_ne + 1),
+                live_l2_mask: pt.live_l2_mask,
+                is_first,
+                is_last,
+                plain_writes: plain,
+                bar_writes,
+                kernel_relocs: vec![(0, 0)],
+            })
+        }
+
+        PreTaskOp::NeLut { c, h, w, plan, lut_kern_off } => {
+            let strip_w = plan.strip_width();
+            let direct = plan.direct;
+            let dma_row = align_up(2 * *w, DMA_LINE_BYTES);
+            let dma_plane = *h * dma_row;
+
+            let w_ne_common = ((plan.sh_pref as u32) << 8)
+                | ((plan.sh_pref as u32) << 12)
+                | ((plan.sh_max as u32) << 16);
+            // noShift = 1 (bit 2), relu = 0, lut = 1 (bit 17), base = 0x0010_3c08
+            let w_ne_act_op = 0x0010_3c08 | (1 << 2) | (1 << 17);
+            let w_lut_cfg = encode_chunk_slot(true, tid);
+            let mut plain = vec![
+                RegWrite { byte_addr: REG_WIN, value: u32_checked(*w, "W")? },
+                RegWrite { byte_addr: REG_HIN, value: u32_checked(*h, "H")? },
+                RegWrite { byte_addr: REG_CIN, value: u32_checked(*c, "C")? },
+                RegWrite { byte_addr: REG_WOUT, value: u32_checked(*w, "W")? },
+                RegWrite { byte_addr: REG_HOUT, value: u32_checked(*h, "H")? },
+                RegWrite { byte_addr: REG_COUT, value: u32_checked(*c, "C")? },
+                RegWrite { byte_addr: REG_BATCH_N, value: 1 },
+                RegWrite { byte_addr: REG_DW_GROUPS, value: 0x0001_4000 },
+                RegWrite { byte_addr: REG_TH, value: u32_checked(plan.tile_height, "TH")? },
+                RegWrite { byte_addr: REG_NE_COMMON, value: w_ne_common },
+                RegWrite { byte_addr: REG_NE_TILE, value: 0 }, // ocg=0, fat=0, wu=0
+                RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
+                RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
+                RegWrite {
+                    byte_addr: REG_RES_CFG,
+                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                },
+                RegWrite { byte_addr: REG_NE_CFG, value: NE_ACT_CFG_VALUE },
+                RegWrite { byte_addr: REG_NE_OP, value: w_ne_act_op },
+                RegWrite { byte_addr: REG_NE_SCALE, value: FP16_ONE_BITS },
+                RegWrite {
+                    byte_addr: REG_KERNEL_STAGE,
+                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                },
+                RegWrite { byte_addr: REG_LUT_CFG, value: w_lut_cfg },
+                RegWrite { byte_addr: REG_LUT_SIZE, value: LUT_TABLE_BYTES as u32 },
+            ];
+            if is_first {
+                plain.push(RegWrite { byte_addr: REG_SRC2_CFG, value: SRC2_CFG_VALUE });
+            }
+
+            let mut bar_writes = vec![BarRegWrite {
+                base_byte_addr: REG_LUT_BASE_LO,
+                bar_slot: BAR_SLOT_KERNEL,
+                values: vec![u32_checked(*lut_kern_off, "lutBaseLo")?, 0],
+            }];
+
+            // Src1
+            match pt.src1_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(*w, 8);
+                    let l2_row = *c * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(l2_row, "src1RowStride")?,
+                    });
+                }
+                PortLoc::SurfaceIn | PortLoc::Scratch { .. } => {
+                    let (slot, off) = match pt.src1_loc {
+                        PortLoc::SurfaceIn => (BAR_SLOT_INPUT, 0usize),
+                        PortLoc::Scratch { byte_off } => (BAR_SLOT_SCRATCH, byte_off),
+                        _ => unreachable!(),
+                    };
+                    let row = 2 * align_up(*w, 8).min(strip_w);
+                    let u = *c * row;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(plan.src_stage_base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(row, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(u, "src1RowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_A,
+                        value: u32_checked(u, "src1RowBytesA")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_B,
+                        value: u32_checked(u, "src1RowBytesB")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_CFG,
+                        value: SRC1_DMA_CFG_VALUE,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "src1DmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(off, "src1BaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![encode_src_dep_multi(
+                            tid,
+                            sync.src1_dep_kind,
+                            sync.src1_dep_dist,
+                        )],
+                    });
+                }
+                PortLoc::SurfaceOut { .. } => bail!("NE LUT src1 cannot read output surface"),
+            }
+
+            // Res
+            match pt.res_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(*w, 8);
+                    let l2_row = *c * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "resChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_ROW_STRIDE,
+                        value: u32_checked(l2_row, "resRowStride")?,
+                    });
+                }
+                PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
+                    let (slot, dep_code) = match pt.res_loc {
+                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
+                        PortLoc::Scratch { .. } => {
+                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        }
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(plan.res_stage_base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "resDmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "resDmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    if !direct {
+                        let drow = 2 * align_up(*w, 8).min(strip_w.max(32));
+                        let du = *c * drow;
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_CHAN_STRIDE,
+                            value: u32_checked(drow, "resChanStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_STRIDE,
+                            value: u32_checked(du, "resRowStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_A,
+                            value: u32_checked(du, "resRowBytesA")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_B,
+                            value: u32_checked(du, "resRowBytesB")?,
+                        });
+                    }
+                    let w_res_dep = dep_code | (tid << 16) | (u32::from(direct) << 24);
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(byte_off, "resBaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![w_res_dep],
+                    });
+                }
+                PortLoc::SurfaceIn => bail!("NE LUT res cannot write input surface"),
+            }
+
+            if is_last {
+                push_output_stage_writes(&mut plain, tid);
+            }
+            Ok(TaskDesc {
+                task_id,
+                log_ne: 0,
+                ene_override: Some(1),
+                live_l2_mask: pt.live_l2_mask,
+                is_first,
+                is_last,
+                plain_writes: plain,
+                bar_writes,
+                kernel_relocs: vec![(0, 0)],
+            })
+        }
+
+        PreTaskOp::PeMul { c, h, w, plan } => {
+            let strip_w = 1usize << plan.k;
+            let th = plan.tile_height;
+            let m_tile = (8 - plan.k).min(ceil_log2(th));
+            let s2_loc = pt
+                .src2_loc
+                .ok_or_else(|| anyhow!("PE2 mul task {task_id} missing src2"))?;
+            let w_src2_cfg = encode_src_port_cfg_multi(
+                is_first,
+                s2_loc.is_l2(),
+                sync.src2_wait_ne5,
+                sync.src2_wait_pe22,
+                sync.src2_handoff_ne,
+                sync.src2_handoff_pe,
+            );
+            let direct = plan.direct;
+            let dma_row = align_up(2 * *w, DMA_LINE_BYTES);
+            let dma_plane = *h * dma_row;
+
+            let mut plain = vec![
+                RegWrite { byte_addr: REG_WIN, value: u32_checked(*w, "W")? },
+                RegWrite { byte_addr: REG_HIN, value: u32_checked(*h, "H")? },
+                RegWrite { byte_addr: REG_CIN, value: u32_checked(*c, "C")? },
+                RegWrite { byte_addr: REG_WOUT, value: u32_checked(*w, "W")? },
+                RegWrite { byte_addr: REG_HOUT, value: u32_checked(*h, "H")? },
+                RegWrite { byte_addr: REG_COUT, value: u32_checked(*c, "C")? },
+                RegWrite { byte_addr: REG_BATCH_N, value: 1 },
+                RegWrite { byte_addr: REG_TH, value: u32_checked(th, "TH")? },
+                RegWrite { byte_addr: REG_PE_COMMON, value: PE_COMMON_TWO_SRC_VALUE },
+                RegWrite {
+                    byte_addr: REG_PE_TILE,
+                    value: (plan.k as u32) | ((m_tile as u32) << 4),
+                },
+                RegWrite { byte_addr: REG_PE_BCAST, value: 0 },
+                RegWrite { byte_addr: REG_TARGET_CFG, value: 0 },
+                RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
+                RegWrite { byte_addr: REG_SRC2_CFG, value: w_src2_cfg },
+                RegWrite {
+                    byte_addr: REG_RES_CFG,
+                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                },
+                RegWrite { byte_addr: REG_PE_OP, value: PE_OP_MUL_VALUE },
+            ];
+            let mut bar_writes = Vec::new();
+
+            // Src1
+            match pt.src1_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(*w, 8);
+                    let l2_row = *c * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(l2_row, "src1RowStride")?,
+                    });
+                }
+                PortLoc::SurfaceIn | PortLoc::Scratch { .. } => {
+                    let (slot, off) = match pt.src1_loc {
+                        PortLoc::SurfaceIn => (BAR_SLOT_INPUT, 0usize),
+                        PortLoc::Scratch { byte_off } => (BAR_SLOT_SCRATCH, byte_off),
+                        _ => unreachable!(),
+                    };
+                    let row1 = 2 * align_up(*w, 8).min(strip_w.max(32));
+                    let u1 = *c * row1;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_BASE,
+                        value: u32_checked(plan.src1_stage_base, "src1Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_CHAN_STRIDE,
+                        value: u32_checked(row1, "src1ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_STRIDE,
+                        value: u32_checked(u1, "src1RowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_A,
+                        value: u32_checked(u1, "src1RowBytesA")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_ROW_BYTES_B,
+                        value: u32_checked(u1, "src1RowBytesB")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_CFG,
+                        value: SRC1_DMA_CFG_VALUE,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "src1DmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(off, "src1BaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC1_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![encode_src_dep_multi(
+                            tid,
+                            sync.src1_dep_kind,
+                            sync.src1_dep_dist,
+                        )],
+                    });
+                }
+                PortLoc::SurfaceOut { .. } => bail!("PE src1 cannot read output surface"),
+            }
+
+            // Src2
+            match s2_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(*w, 8);
+                    let l2_row = *c * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_BASE,
+                        value: u32_checked(base, "src2Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "src2ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_ROW_STRIDE,
+                        value: u32_checked(l2_row, "src2RowStride")?,
+                    });
+                }
+                PortLoc::SurfaceIn | PortLoc::Scratch { .. } => {
+                    let (slot, off) = match s2_loc {
+                        PortLoc::SurfaceIn => (BAR_SLOT_INPUT, 0usize),
+                        PortLoc::Scratch { byte_off } => (BAR_SLOT_SCRATCH, byte_off),
+                        _ => unreachable!(),
+                    };
+                    let row2 = 2 * align_up(*w, 8).min(strip_w.max(32));
+                    let u2 = *c * row2;
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_BASE,
+                        value: u32_checked(plan.src2_stage_base, "src2Base")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_CHAN_STRIDE,
+                        value: u32_checked(row2, "src2ChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_ROW_STRIDE,
+                        value: u32_checked(u2, "src2RowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_ROW_BYTES_A,
+                        value: u32_checked(u2, "src2RowBytesA")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_ROW_BYTES_B,
+                        value: u32_checked(u2, "src2RowBytesB")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_DMA_CFG,
+                        value: SRC1_DMA_CFG_VALUE,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "src2DmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "src2DmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_SRC2_FMT, value: SRC_FMT_WORD_P1 });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC2_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(off, "src2BaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_SRC2_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![encode_src_dep_multi(
+                            tid,
+                            sync.src2_dep_kind,
+                            sync.src2_dep_dist,
+                        )],
+                    });
+                }
+                PortLoc::SurfaceOut { .. } => bail!("PE src2 cannot read output surface"),
+            }
+
+            // Res
+            match pt.res_loc {
+                PortLoc::L2 { base, .. } => {
+                    let l2_chs = 2 * align_up(*w, 8);
+                    let l2_row = *c * l2_chs;
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_CHAN_STRIDE,
+                        value: u32_checked(l2_chs, "resChanStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_ROW_STRIDE,
+                        value: u32_checked(l2_row, "resRowStride")?,
+                    });
+                }
+                PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
+                    let (slot, dep_code) = match pt.res_loc {
+                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
+                        PortLoc::Scratch { .. } => {
+                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        }
+                        _ => unreachable!(),
+                    };
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_BASE,
+                        value: u32_checked(plan.res_stage_base, "resBase")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_ROW_STRIDE,
+                        value: u32_checked(dma_row, "resDmaRowStride")?,
+                    });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_DMA_PLANE_STRIDE,
+                        value: u32_checked(dma_plane, "resDmaPlaneStride")?,
+                    });
+                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    if !direct {
+                        let drow = 2 * align_up(*w, 8).min(strip_w.max(32));
+                        let du = *c * drow;
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_CHAN_STRIDE,
+                            value: u32_checked(drow, "resChanStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_STRIDE,
+                            value: u32_checked(du, "resRowStride")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_A,
+                            value: u32_checked(du, "resRowBytesA")?,
+                        });
+                        plain.push(RegWrite {
+                            byte_addr: REG_RES_ROW_BYTES_B,
+                            value: u32_checked(du, "resRowBytesB")?,
+                        });
+                    }
+                    let w_res_dep = dep_code | (tid << 16) | (u32::from(direct) << 24);
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_BASE_LO,
+                        bar_slot: slot,
+                        values: vec![u32_checked(byte_off, "resBaseLo")?, 0],
+                    });
+                    bar_writes.push(BarRegWrite {
+                        base_byte_addr: REG_RES_DEP,
+                        bar_slot: BAR_SLOT_CONFIG_ZERO,
+                        values: vec![w_res_dep],
+                    });
+                }
+                PortLoc::SurfaceIn => bail!("PE res cannot write input surface"),
+            }
+
+            if is_last {
+                plain.push(RegWrite {
+                    byte_addr: REG_KERNEL_STAGE,
+                    value: KERNEL_STAGE_NO_KERN_VALUE,
+                });
+                push_output_stage_writes(&mut plain, tid);
+            }
+            Ok(TaskDesc {
+                task_id,
+                log_ne: 0,
+                ene_override: Some(0),
+                live_l2_mask: pt.live_l2_mask,
+                is_first,
+                is_last,
+                plain_writes: plain,
+                bar_writes,
+                kernel_relocs: Vec::new(),
+            })
+        }
+    }
+}
+
+fn pack_weight_slice_for_conv(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    plan: ConvL2Plan,
+    w: WeightMatrix<'_>,
+    fused_lut: Option<&[u8; LUT_TABLE_BYTES]>,
+    kern_buf: &mut Vec<u8>,
+) -> Result<(PreTaskOp, Vec<DramAccess>)> {
+    let aligned_off = align_up(kern_buf.len(), DMA_LINE_BYTES);
+    kern_buf.resize(aligned_off, 0);
+    let kern_base_off = kern_buf.len();
+
+    match w {
+        WeightMatrix::Fp16 { weights, bias } => {
+            let packed =
+                pack_fp16_kernel(target, sh, plan.tiling, weights, bias, fused_lut)?;
+            kern_buf.extend_from_slice(&packed.bytes);
+            let dram_accs = packed
+                .slots
+                .iter()
+                .map(|cs| DramAccess {
+                    resource: DramResource::Kernel,
+                    lo: kern_base_off + cs.offset,
+                    hi: kern_base_off + cs.offset + cs.size,
+                    is_write: false,
+                    port: DramPort::Kernel,
+                })
+                .collect();
+            Ok((PreTaskOp::ConvFp16 { sh, plan, packed, kern_base_off }, dram_accs))
+        }
+        WeightMatrix::Int8 { codes, scales, bias } => {
+            ensure!(fused_lut.is_none(), "fused LUT is not supported on INT8 conv1x1");
+            let packed = pack_quant_kernel(
+                target,
+                sh,
+                plan.tiling,
+                QuantFormatSpec::INT8,
+                codes,
+                scales,
+                bias,
+            )?;
+            kern_buf.extend_from_slice(&packed.bytes);
+            let dram_accs = packed
+                .slots
+                .iter()
+                .map(|cs| DramAccess {
+                    resource: DramResource::Kernel,
+                    lo: kern_base_off + cs.offset,
+                    hi: kern_base_off + cs.offset + cs.size,
+                    is_write: false,
+                    port: DramPort::Kernel,
+                })
+                .collect();
+            Ok((PreTaskOp::ConvQuant { sh, plan, packed, kern_base_off }, dram_accs))
+        }
+        WeightMatrix::Int4 { codes, scales, bias } => {
+            ensure!(fused_lut.is_none(), "fused LUT is not supported on INT4 conv1x1");
+            let packed = pack_quant_kernel(
+                target,
+                sh,
+                plan.tiling,
+                QuantFormatSpec::INT4,
+                codes,
+                scales,
+                bias,
+            )?;
+            kern_buf.extend_from_slice(&packed.bytes);
+            let dram_accs = packed
+                .slots
+                .iter()
+                .map(|cs| DramAccess {
+                    resource: DramResource::Kernel,
+                    lo: kern_base_off + cs.offset,
+                    hi: kern_base_off + cs.offset + cs.size,
+                    is_write: false,
+                    port: DramPort::Kernel,
+                })
+                .collect();
+            Ok((PreTaskOp::ConvQuant { sh, plan, packed, kern_base_off }, dram_accs))
+        }
+    }
+}
+
+fn push_conv_accesses(
+    sh: Conv1x1Shape,
+    plan: ConvL2Plan,
+    src1_loc: PortLoc,
+    res_loc: PortLoc,
+    mut dram_accs: Vec<DramAccess>,
+) -> (Vec<L2Access>, Vec<DramAccess>) {
+    let mut l2_accs = Vec::new();
+    let row_stride = align_up(2 * sh.w, DMA_LINE_BYTES);
+    match src1_loc {
+        PortLoc::L2 { base, bytes } => {
+            l2_accs.push(L2Access {
+                lo: base,
+                hi: base + bytes,
+                is_write: false,
+                role: L2AccessRole::Src1L2,
+            });
+        }
+        PortLoc::SurfaceIn => {
+            let sz = src_l2_bytes_1x1(sh, plan.tiling);
+            l2_accs.push(L2Access {
+                lo: plan.src_stage_base,
+                hi: plan.src_stage_base + sz,
+                is_write: true,
+                role: L2AccessRole::Src1Stage,
+            });
+            dram_accs.push(DramAccess {
+                resource: DramResource::SurfaceIn,
+                lo: 0,
+                hi: sh.cin * sh.h * row_stride,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            });
+        }
+        PortLoc::Scratch { byte_off } => {
+            let sz = src_l2_bytes_1x1(sh, plan.tiling);
+            l2_accs.push(L2Access {
+                lo: plan.src_stage_base,
+                hi: plan.src_stage_base + sz,
+                is_write: true,
+                role: L2AccessRole::Src1Stage,
+            });
+            dram_accs.push(DramAccess {
+                resource: DramResource::Scratch,
+                lo: byte_off,
+                hi: byte_off + sh.cin * sh.h * row_stride,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            });
+        }
+        PortLoc::SurfaceOut { .. } => {}
+    }
+
+    match res_loc {
+        PortLoc::L2 { base, bytes } => {
+            l2_accs.push(L2Access {
+                lo: base,
+                hi: base + bytes,
+                is_write: true,
+                role: L2AccessRole::ResL2,
+            });
+        }
+        PortLoc::Scratch { byte_off } => {
+            let sz = if plan.direct {
+                (1usize << (plan.tiling.f + plan.tiling.ocg + plan.tiling.fat)) * 512
+            } else {
+                plan.tiling.tile_height * res_row_stride_1x1(sh, plan.tiling)
+            };
+            l2_accs.push(L2Access {
+                lo: plan.res_stage_base,
+                hi: plan.res_stage_base + sz,
+                is_write: true,
+                role: L2AccessRole::ResStage,
+            });
+            dram_accs.push(DramAccess {
+                resource: DramResource::Scratch,
+                lo: byte_off,
+                hi: byte_off + sh.cout * sh.h * row_stride,
+                is_write: true,
+                port: DramPort::ResDma,
+            });
+        }
+        PortLoc::SurfaceOut { byte_off } => {
+            let sz = if plan.direct {
+                (1usize << (plan.tiling.f + plan.tiling.ocg + plan.tiling.fat)) * 512
+            } else {
+                plan.tiling.tile_height * res_row_stride_1x1(sh, plan.tiling)
+            };
+            l2_accs.push(L2Access {
+                lo: plan.res_stage_base,
+                hi: plan.res_stage_base + sz,
+                is_write: true,
+                role: L2AccessRole::ResStage,
+            });
+            dram_accs.push(DramAccess {
+                resource: DramResource::SurfaceOut,
+                lo: byte_off,
+                hi: byte_off + sh.cout * sh.h * row_stride,
+                is_write: true,
+                port: DramPort::ResDma,
+            });
+        }
+        PortLoc::SurfaceIn => {}
+    }
+    (l2_accs, dram_accs)
+}
+
+fn finalize_subgraph(
+    target: AneTarget,
+    m: usize,
+    in_channels: usize,
+    mid_channels: usize,
+    out_channels: usize,
+    quant: LinearQuant,
+    scratch_bytes: usize,
+    peak_l2: usize,
+    kern_buf: &[u8],
+    mut pre_tasks: Vec<PreTask>,
+) -> Result<CompiledSubgraph> {
+    let n = pre_tasks.len();
+    ensure!(n >= 1 && n <= MAX_SPLIT_TASKS, "subgraph task count {n} outside 1..={MAX_SPLIT_TASKS}");
+
+    // Compute exact header[7] liveL2Mask from ResL2 producer -> last consumer spans.
+    let mut res_l2_spans: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+    for (i, t) in pre_tasks.iter().enumerate() {
+        for a in &t.l2_accesses {
+            if a.role == L2AccessRole::ResL2 {
+                res_l2_spans.push((i, a.lo, a.hi, None));
+            }
+        }
+    }
+    for (i, ti) in pre_tasks.iter().enumerate() {
+        for b in &ti.l2_accesses {
+            if b.role == L2AccessRole::Src1L2 || b.role == L2AccessRole::Src2L2 {
+                let mut latest_p = None;
+                for (k, tk) in pre_tasks[..i].iter().enumerate() {
+                    for a in &tk.l2_accesses {
+                        if a.is_write && intervals_overlap(a.lo, a.hi, b.lo, b.hi) {
+                            latest_p = Some((k, a.lo, a.hi));
+                        }
+                    }
+                }
+                if let Some((p, lo, hi)) = latest_p {
+                    for span in &mut res_l2_spans {
+                        if span.0 == p && span.1 == lo && span.2 == hi {
+                            span.3 = Some(span.3.map_or(i, |prev| prev.max(i)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if i + 1 == n {
+            pre_tasks[i].live_l2_mask = 0;
+        } else {
+            let mut mask = 0u32;
+            for &(rp, rlo, rhi, last_c) in &res_l2_spans {
+                if let Some(lc) = last_c
+                    && rp <= i
+                    && i <= lc
+                {
+                    mask |= l2_block_mask(rlo, rhi);
+                }
+            }
+            pre_tasks[i].live_l2_mask = mask;
+        }
+    }
+
+    let syncs = compute_synchronization(&pre_tasks);
+    verify_program_hazards(&pre_tasks, &syncs)?;
+
+    let mut task_descs = Vec::with_capacity(n);
+    for i in 0..n {
+        task_descs.push(lower_pre_task(target, n, &pre_tasks[i], &syncs[i])?);
+    }
+
+    let in_surf = make_fp16_surface(target, "x", "input_x", 1, in_channels, 1, m)?;
+    let out_surf = make_fp16_surface(target, "y", "output_y", 2, out_channels, 1, m)?;
+    let in_surface_bytes = in_surf.alloc_size as usize;
+    let out_surface_bytes = out_surf.alloc_size as usize;
+    let hwx = emit_hwx(
+        target,
+        &[in_surf, out_surf],
+        kern_buf,
+        (scratch_bytes > 0).then_some(scratch_bytes),
+        &task_descs,
+    )?;
+
+    Ok(CompiledSubgraph {
+        target,
+        m,
+        in_channels,
+        mid_channels,
+        out_channels,
+        quant,
+        task_count: n,
+        l2_peak_bytes: peak_l2,
+        scratch_bytes,
+        kernel_bytes: kern_buf.len(),
+        in_surface_bytes,
+        out_surface_bytes,
+        hwx,
+    })
+}
+
+/// Chooses contiguous output-channel slices `dc` for a SwiGLU FFN `ff` stage so
+/// each slice's `gate`, `silu`, `up`, and `PE mul` chain cleanly inside L2 SRAM
+/// while staying within the 255-task hardware kernel-stage limit.
+fn choose_swiglu_ff_slices(
+    target: AneTarget,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate: WeightMatrix<'_>,
+    up: WeightMatrix<'_>,
+    tasks_per_slice: usize,
+    down_tasks: usize,
+) -> Result<(Vec<usize>, bool)> {
+    let fuse_lut_bytes = if gate.quant() == LinearQuant::Fp16 { LUT_TABLE_BYTES } else { 0 };
+    let max_single = ff.min(target.profile().conv1x1_max_cout(4, 4));
+    ensure!(max_single > 0, "no legal SwiGLU slice width for ff={ff}");
+
+    let can_fit_slice = |dc: usize, ping_pong: bool| -> bool {
+        let l2_sz = l2_resident_bytes(dc, 1, m);
+        let banks = if ping_pong { 2 } else { 1 };
+        let total_slots = 2 * banks * l2_sz;
+        if total_slots >= L2_CAPACITY_BYTES {
+            return false;
+        }
+        let occ_all = [L2Range { base: 0, bytes: total_slots }];
+        let sh = Conv1x1Shape { h: 1, w: m, cin: hidden, cout: dc };
+        let gate_ok = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            gate.chunk_sizing(dc, fuse_lut_bytes),
+            false,
+            true,
+            &occ_all,
+        )
+        .is_ok();
+        let up_ok = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            up.chunk_sizing(dc, 0),
+            false,
+            true,
+            &occ_all,
+        )
+        .is_ok();
+        let lut_ok = if gate.quant() == LinearQuant::Fp16 {
+            true
+        } else {
+            choose_ne_act_tiling_with_l2(target, dc, 1, m, true, true, &occ_all).is_ok()
+        };
+        let pe_ok =
+            choose_pe2_tiling_with_l2(target, dc, 1, m, true, true, false, &occ_all).is_ok();
+        gate_ok && up_ok && lut_ok && pe_ok
+    };
+
+    // Try ping-pong (double-buffered L2 for PE/NE overlap) first, then single-bank L2.
+    for ping_pong in [true, false] {
+        // First check if the entire ff fits in a single slice (no ping-pong needed).
+        if ff <= max_single
+            && tasks_per_slice + down_tasks <= MAX_SPLIT_TASKS
+            && can_fit_slice(ff, false)
+        {
+            return Ok((vec![ff], false));
+        }
+        for align_step in [32usize, 16, 8, 1] {
+            let top = (max_single / align_step) * align_step;
+            let count = top / align_step;
+            for i in 0..count {
+                let s = top - i * align_step;
+                if s == 0 || s >= ff {
+                    continue;
+                }
+                let num_slices = ceil_div(ff, s);
+                if num_slices * tasks_per_slice + down_tasks > MAX_SPLIT_TASKS {
+                    continue;
+                }
+                let rem = ff % s;
+                if can_fit_slice(s, ping_pong)
+                    && (rem == 0 || can_fit_slice(rem, ping_pong))
+                {
+                    let mut slices = vec![s; ff / s];
+                    if rem > 0 {
+                        slices.push(rem);
+                    }
+                    let use_pp = ping_pong && slices.len() > 1;
+                    return Ok((slices, use_pp));
+                }
+            }
+        }
+    }
+
+    bail!(
+        "no legal {} fused SwiGLU FFN tiling fits within L2 and {MAX_SPLIT_TASKS}-task limit (M={m}, hidden={hidden}, ff={ff})",
+        target.profile().name
+    )
+}
+
+/// Compiles an entire SwiGLU FFN subgraph
+/// `Y[M, hidden] = (SiLU(X @ W_gate^T) * (X @ W_up^T)) @ W_down^T`
+/// into a single multi-task H16/H17 `.hwx` program.
+///
+/// Channel slices of `gate -> SiLU -> up -> PE mul` chain entirely in on-chip
+/// 2 MiB L2 SRAM, writing only the final `[M, ff]` SwiGLU product to `__DATA,__bss`
+/// scratch for `down`, eliminating GPU SwiGLU passes and intermediate GPU<->ANE
+/// transfers.
+pub fn compile_swiglu_ffn(
+    target_chip: u32,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate: WeightMatrix<'_>,
+    up: WeightMatrix<'_>,
+    down: WeightMatrix<'_>,
+) -> Result<CompiledSubgraph> {
+    let target = AneTarget::from_chip_family(target_chip)?;
+    ensure!(
+        gate.quant() == up.quant() && up.quant() == down.quant(),
+        "compile_swiglu_ffn requires matching weight quantizations"
+    );
+    gate.validate(ff, hidden, "swiglu.gate")?;
+    up.validate(ff, hidden, "swiglu.up")?;
+    down.validate(hidden, ff, "swiglu.down")?;
+    validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: hidden, cout: ff })?;
+    validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: ff, cout: hidden })?;
+
+    let quant = gate.quant();
+    let is_fp16 = quant == LinearQuant::Fp16;
+    let tasks_per_slice = if is_fp16 { 3 } else { 4 };
+
+    let down_slices = choose_output_slices(target, 1, m, ff, hidden, |dc| {
+        down.chunk_sizing(dc, 0)
+    })?;
+    let (ff_slices, ping_pong) = choose_swiglu_ff_slices(
+        target,
+        m,
+        hidden,
+        ff,
+        gate,
+        up,
+        tasks_per_slice,
+        down_slices.len(),
+    )?;
+
+    let silu_lut = build_lut_table(LutKind::Silu);
+    let mut kern_buf = Vec::new();
+    let silu_lut_off = if !is_fp16 {
+        let off = kern_buf.len();
+        kern_buf.extend_from_slice(&silu_lut);
+        Some(off)
+    } else {
+        None
+    };
+
+    let row_stride = surface_row_stride(m);
+    let scratch_bytes = align_up(ff * row_stride, DMA_LINE_BYTES);
+    let max_dc = ff_slices.iter().copied().max().unwrap_or(1);
+    let bank_slot_bytes = l2_resident_bytes(max_dc, 1, m);
+    let banks = if ping_pong { 2 } else { 1 };
+    let reserved_l2_top = 2 * banks * bank_slot_bytes;
+    let reserved_l2 = [L2Range { base: 0, bytes: reserved_l2_top }];
+
+    let total_tasks = ff_slices.len() * tasks_per_slice + down_slices.len();
+    let mut pre_tasks = Vec::with_capacity(total_tasks);
+    let mut peak_l2 = reserved_l2_top;
+    let mut c0 = 0usize;
+
+    for (si, &dc) in ff_slices.iter().enumerate() {
+        let bank = if ping_pong { si % 2 } else { 0 };
+        let slot_a = bank * 2 * bank_slot_bytes;
+        let slot_b = slot_a + bank_slot_bytes;
+        let slice_l2_bytes = l2_resident_bytes(dc, 1, m);
+        let sh = Conv1x1Shape { h: 1, w: m, cin: hidden, cout: dc };
+
+        let gate_w = gate.slice_rows(c0, dc, hidden);
+        let up_w = up.slice_rows(c0, dc, hidden);
+
+        let silu_tid;
+        if is_fp16 {
+            // 1. gate + fused SiLU LUT -> L2[slot_b]
+            let tid_gate = pre_tasks.len();
+            let plan = choose_conv_tiling_with_l2(
+                target,
+                sh,
+                gate.chunk_sizing(dc, LUT_TABLE_BYTES),
+                false,
+                true,
+                &reserved_l2,
+            )?;
+            peak_l2 = peak_l2.max(plan.l2_peak);
+            let res_loc = PortLoc::L2 { base: slot_b, bytes: slice_l2_bytes };
+            let (op, dram_k) = pack_weight_slice_for_conv(
+                target,
+                sh,
+                plan,
+                gate_w,
+                Some(&silu_lut),
+                &mut kern_buf,
+            )?;
+            let (l2_accs, dram_accs) =
+                push_conv_accesses(sh, plan, PortLoc::SurfaceIn, res_loc, dram_k);
+            pre_tasks.push(PreTask {
+                task_id: tid_gate,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc,
+                live_l2_mask: 0,
+                l2_accesses: l2_accs,
+                dram_accesses: dram_accs,
+                op,
+            });
+            silu_tid = tid_gate;
+        } else {
+            // 1. gate -> L2[slot_a]
+            let tid_gate = pre_tasks.len();
+            let plan_g = choose_conv_tiling_with_l2(
+                target,
+                sh,
+                gate.chunk_sizing(dc, 0),
+                false,
+                true,
+                &reserved_l2,
+            )?;
+            peak_l2 = peak_l2.max(plan_g.l2_peak);
+            let gate_res = PortLoc::L2 { base: slot_a, bytes: slice_l2_bytes };
+            let (op_g, dram_kg) = pack_weight_slice_for_conv(
+                target,
+                sh,
+                plan_g,
+                gate_w,
+                None,
+                &mut kern_buf,
+            )?;
+            let (l2_g, dram_g) =
+                push_conv_accesses(sh, plan_g, PortLoc::SurfaceIn, gate_res, dram_kg);
+            pre_tasks.push(PreTask {
+                task_id: tid_gate,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc: gate_res,
+                live_l2_mask: 0,
+                l2_accesses: l2_g,
+                dram_accesses: dram_g,
+                op: op_g,
+            });
+
+            // 2. standalone NE SiLU LUT: L2[slot_a] -> L2[slot_b]
+            let tid_silu = pre_tasks.len();
+            let plan_s =
+                choose_ne_act_tiling_with_l2(target, dc, 1, m, true, true, &reserved_l2)?;
+            peak_l2 = peak_l2.max(plan_s.l2_peak);
+            let lut_off = silu_lut_off.unwrap();
+            let silu_res = PortLoc::L2 { base: slot_b, bytes: slice_l2_bytes };
+            pre_tasks.push(PreTask {
+                task_id: tid_silu,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: gate_res,
+                src1_producer: Some(tid_gate),
+                src2_loc: None,
+                res_loc: silu_res,
+                live_l2_mask: 0,
+                l2_accesses: vec![
+                    L2Access {
+                        lo: slot_a,
+                        hi: slot_a + slice_l2_bytes,
+                        is_write: false,
+                        role: L2AccessRole::Src1L2,
+                    },
+                    L2Access {
+                        lo: slot_b,
+                        hi: slot_b + slice_l2_bytes,
+                        is_write: true,
+                        role: L2AccessRole::ResL2,
+                    },
+                ],
+                dram_accesses: vec![DramAccess {
+                    resource: DramResource::Kernel,
+                    lo: lut_off,
+                    hi: lut_off + LUT_TABLE_BYTES,
+                    is_write: false,
+                    port: DramPort::Lut,
+                }],
+                op: PreTaskOp::NeLut {
+                    c: dc,
+                    h: 1,
+                    w: m,
+                    plan: plan_s,
+                    lut_kern_off: lut_off,
+                },
+            });
+            silu_tid = tid_silu;
+        }
+
+        // 3. up -> L2[slot_a]
+        let tid_up = pre_tasks.len();
+        let plan_u = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            up.chunk_sizing(dc, 0),
+            false,
+            true,
+            &reserved_l2,
+        )?;
+        peak_l2 = peak_l2.max(plan_u.l2_peak);
+        let up_res = PortLoc::L2 { base: slot_a, bytes: slice_l2_bytes };
+        let (op_u, dram_ku) =
+            pack_weight_slice_for_conv(target, sh, plan_u, up_w, None, &mut kern_buf)?;
+        let (l2_u, dram_u) =
+            push_conv_accesses(sh, plan_u, PortLoc::SurfaceIn, up_res, dram_ku);
+        pre_tasks.push(PreTask {
+            task_id: tid_up,
+            engine: Engine::Ne,
+            is_ne_compute: true,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: up_res,
+            live_l2_mask: 0,
+            l2_accesses: l2_u,
+            dram_accesses: dram_u,
+            op: op_u,
+        });
+
+        // 4. PE binary mul: L2[slot_b] * L2[slot_a] -> Scratch[c0 * row_stride]
+        let tid_mul = pre_tasks.len();
+        let plan_m = choose_pe2_tiling_with_l2(
+            target,
+            dc,
+            1,
+            m,
+            true,
+            true,
+            false,
+            &reserved_l2,
+        )?;
+        peak_l2 = peak_l2.max(plan_m.l2_peak);
+        let silu_loc = PortLoc::L2 { base: slot_b, bytes: slice_l2_bytes };
+        let scratch_off = c0 * row_stride;
+        let strip_w = 1usize << plan_m.k;
+        let drow = 2 * align_up(m, 8).min(strip_w.max(32));
+        let res_stage_sz = if plan_m.direct {
+            pe_direct_res_bytes(dc, drow, plan_m.tile_height)
+        } else {
+            plan_m.tile_height * dc * drow
+        };
+        pre_tasks.push(PreTask {
+            task_id: tid_mul,
+            engine: Engine::Pe,
+            is_ne_compute: false,
+            src1_loc: silu_loc,
+            src1_producer: Some(silu_tid),
+            src2_loc: Some(up_res),
+            res_loc: PortLoc::Scratch { byte_off: scratch_off },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: slot_b,
+                    hi: slot_b + slice_l2_bytes,
+                    is_write: false,
+                    role: L2AccessRole::Src1L2,
+                },
+                L2Access {
+                    lo: slot_a,
+                    hi: slot_a + slice_l2_bytes,
+                    is_write: false,
+                    role: L2AccessRole::Src2L2,
+                },
+                L2Access {
+                    lo: plan_m.res_stage_base,
+                    hi: plan_m.res_stage_base + res_stage_sz,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::Scratch,
+                lo: scratch_off,
+                hi: scratch_off + dc * row_stride,
+                is_write: true,
+                port: DramPort::ResDma,
+            }],
+            op: PreTaskOp::PeMul { c: dc, h: 1, w: m, plan: plan_m },
+        });
+
+        c0 += dc;
+    }
+
+    // 5. down slices: Scratch[0 .. ff*row_stride] -> SurfaceOut[c0_d * row_stride]
+    let mut c0_d = 0usize;
+    for &dc in &down_slices {
+        let tid_down = pre_tasks.len();
+        let sh = Conv1x1Shape { h: 1, w: m, cin: ff, cout: dc };
+        let down_w = down.slice_rows(c0_d, dc, ff);
+        let plan_d = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            down.chunk_sizing(dc, 0),
+            false,
+            false,
+            &[],
+        )?;
+        peak_l2 = peak_l2.max(plan_d.l2_peak);
+        let src_loc = PortLoc::Scratch { byte_off: 0 };
+        let res_loc = PortLoc::SurfaceOut { byte_off: c0_d * row_stride };
+        let (op_d, dram_kd) =
+            pack_weight_slice_for_conv(target, sh, plan_d, down_w, None, &mut kern_buf)?;
+        let (l2_d, dram_d) = push_conv_accesses(sh, plan_d, src_loc, res_loc, dram_kd);
+        pre_tasks.push(PreTask {
+            task_id: tid_down,
+            engine: Engine::Ne,
+            is_ne_compute: true,
+            src1_loc: src_loc,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc,
+            live_l2_mask: 0,
+            l2_accesses: l2_d,
+            dram_accesses: dram_d,
+            op: op_d,
+        });
+        c0_d += dc;
+    }
+
+    finalize_subgraph(
+        target,
+        m,
+        hidden,
+        ff,
+        hidden,
+        quant,
+        scratch_bytes,
+        peak_l2,
+        &kern_buf,
+        pre_tasks,
+    )
+}
+
+/// Compiles an entire GELU-ERF MLP subgraph
+/// `Y[M, out_c] = GELU(X @ W_up^T + b_up) @ W_down^T + b_down`
+/// into a single multi-task H16/H17 `.hwx` program.
+///
+/// For FP16 weights, `.gelu` is fused directly into `W_up`'s Neural Engine LUT
+/// epilogue. For INT8/INT4 weights, each `W_up` slice chains in on-chip L2 SRAM
+/// into a standalone NE `.gelu` LUT task before writing to `__DATA,__bss` scratch.
+pub fn compile_gelu_mlp(
+    target_chip: u32,
+    m: usize,
+    in_c: usize,
+    mid_c: usize,
+    out_c: usize,
+    up: WeightMatrix<'_>,
+    down: WeightMatrix<'_>,
+) -> Result<CompiledSubgraph> {
+    let target = AneTarget::from_chip_family(target_chip)?;
+    ensure!(
+        up.quant() == down.quant(),
+        "compile_gelu_mlp requires matching weight quantizations"
+    );
+    up.validate(mid_c, in_c, "gelu_mlp.up")?;
+    down.validate(out_c, mid_c, "gelu_mlp.down")?;
+    validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: in_c, cout: mid_c })?;
+    validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: mid_c, cout: out_c })?;
+
+    let quant = up.quant();
+    let is_fp16 = quant == LinearQuant::Fp16;
+    let gelu_lut = build_lut_table(LutKind::Gelu);
+
+    let down_slices = choose_output_slices(target, 1, m, mid_c, out_c, |dc| {
+        down.chunk_sizing(dc, 0)
+    })?;
+    let up_slices = if is_fp16 {
+        choose_output_slices(target, 1, m, in_c, mid_c, |dc| {
+            up.chunk_sizing(dc, LUT_TABLE_BYTES)
+        })?
+    } else {
+        // Choose up slices whose output fits in L2 SRAM alongside src1 staging.
+        let max_single = mid_c.min(target.profile().conv1x1_max_cout(4, 4));
+        let can_fit = |dc: usize| -> bool {
+            let l2_sz = l2_resident_bytes(dc, 1, m);
+            if l2_sz >= L2_CAPACITY_BYTES {
+                return false;
+            }
+            let occ = [L2Range { base: 0, bytes: l2_sz }];
+            let sh = Conv1x1Shape { h: 1, w: m, cin: in_c, cout: dc };
+            choose_conv_tiling_with_l2(target, sh, up.chunk_sizing(dc, 0), false, true, &occ)
+                .is_ok()
+                && choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ).is_ok()
+        };
+        if mid_c <= max_single && 2 + down_slices.len() <= MAX_SPLIT_TASKS && can_fit(mid_c) {
+            vec![mid_c]
+        } else {
+            let mut chosen = None;
+            'outer: for align_step in [32usize, 16, 8, 1] {
+                let top = (max_single / align_step) * align_step;
+                let count = top / align_step;
+                for i in 0..count {
+                    let s = top - i * align_step;
+                    if s == 0 || s >= mid_c {
+                        continue;
+                    }
+                    let ns = ceil_div(mid_c, s);
+                    if ns * 2 + down_slices.len() > MAX_SPLIT_TASKS {
+                        continue;
+                    }
+                    let rem = mid_c % s;
+                    if can_fit(s) && (rem == 0 || can_fit(rem)) {
+                        let mut v = vec![s; mid_c / s];
+                        if rem > 0 {
+                            v.push(rem);
+                        }
+                        chosen = Some(v);
+                        break 'outer;
+                    }
+                }
+            }
+            chosen.ok_or_else(|| {
+                anyhow!(
+                    "no legal {} quantized GELU MLP slice width for ({in_c}->{mid_c}->{out_c}, M={m})",
+                    target.profile().name
+                )
+            })?
+        }
+    };
+
+    let tasks_per_up = if is_fp16 { 1 } else { 2 };
+    ensure!(
+        up_slices.len() * tasks_per_up + down_slices.len() <= MAX_SPLIT_TASKS,
+        "GELU MLP task count {} exceeds {MAX_SPLIT_TASKS}",
+        up_slices.len() * tasks_per_up + down_slices.len()
+    );
+
+    let mut kern_buf = Vec::new();
+    let gelu_lut_off = if !is_fp16 {
+        let off = kern_buf.len();
+        kern_buf.extend_from_slice(&gelu_lut);
+        Some(off)
+    } else {
+        None
+    };
+
+    let row_stride = surface_row_stride(m);
+    let scratch_bytes = align_up(mid_c * row_stride, DMA_LINE_BYTES);
+    let mut pre_tasks =
+        Vec::with_capacity(up_slices.len() * tasks_per_up + down_slices.len());
+    let mut peak_l2 = 0usize;
+    let mut c0 = 0usize;
+
+    for &dc in &up_slices {
+        let sh = Conv1x1Shape { h: 1, w: m, cin: in_c, cout: dc };
+        let up_w = up.slice_rows(c0, dc, in_c);
+        if is_fp16 {
+            let tid_up = pre_tasks.len();
+            let plan = choose_conv_tiling_with_l2(
+                target,
+                sh,
+                up.chunk_sizing(dc, LUT_TABLE_BYTES),
+                false,
+                false,
+                &[],
+            )?;
+            peak_l2 = peak_l2.max(plan.l2_peak);
+            let res_loc = PortLoc::Scratch { byte_off: c0 * row_stride };
+            let (op, dram_k) = pack_weight_slice_for_conv(
+                target,
+                sh,
+                plan,
+                up_w,
+                Some(&gelu_lut),
+                &mut kern_buf,
+            )?;
+            let (l2_accs, dram_accs) =
+                push_conv_accesses(sh, plan, PortLoc::SurfaceIn, res_loc, dram_k);
+            pre_tasks.push(PreTask {
+                task_id: tid_up,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc,
+                live_l2_mask: 0,
+                l2_accesses: l2_accs,
+                dram_accesses: dram_accs,
+                op,
+            });
+        } else {
+            let slice_l2 = l2_resident_bytes(dc, 1, m);
+            let occ = [L2Range { base: 0, bytes: slice_l2 }];
+            let tid_up = pre_tasks.len();
+            let plan_u = choose_conv_tiling_with_l2(
+                target,
+                sh,
+                up.chunk_sizing(dc, 0),
+                false,
+                true,
+                &occ,
+            )?;
+            peak_l2 = peak_l2.max(plan_u.l2_peak);
+            let up_res = PortLoc::L2 { base: 0, bytes: slice_l2 };
+            let (op_u, dram_ku) =
+                pack_weight_slice_for_conv(target, sh, plan_u, up_w, None, &mut kern_buf)?;
+            let (l2_u, dram_u) =
+                push_conv_accesses(sh, plan_u, PortLoc::SurfaceIn, up_res, dram_ku);
+            pre_tasks.push(PreTask {
+                task_id: tid_up,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc: up_res,
+                live_l2_mask: 0,
+                l2_accesses: l2_u,
+                dram_accesses: dram_u,
+                op: op_u,
+            });
+
+            let tid_gelu = pre_tasks.len();
+            let plan_g =
+                choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ)?;
+            peak_l2 = peak_l2.max(plan_g.l2_peak);
+            let lut_off = gelu_lut_off.unwrap();
+            let scratch_off = c0 * row_stride;
+            let strip_w = plan_g.strip_width();
+            let drow = 2 * align_up(m, 8).min(strip_w.max(32));
+            let res_sz = if plan_g.direct { 512 } else { plan_g.tile_height * dc * drow };
+            pre_tasks.push(PreTask {
+                task_id: tid_gelu,
+                engine: Engine::Ne,
+                is_ne_compute: true,
+                src1_loc: up_res,
+                src1_producer: Some(tid_up),
+                src2_loc: None,
+                res_loc: PortLoc::Scratch { byte_off: scratch_off },
+                live_l2_mask: 0,
+                l2_accesses: vec![
+                    L2Access {
+                        lo: 0,
+                        hi: slice_l2,
+                        is_write: false,
+                        role: L2AccessRole::Src1L2,
+                    },
+                    L2Access {
+                        lo: plan_g.res_stage_base,
+                        hi: plan_g.res_stage_base + res_sz,
+                        is_write: true,
+                        role: L2AccessRole::ResStage,
+                    },
+                ],
+                dram_accesses: vec![
+                    DramAccess {
+                        resource: DramResource::Kernel,
+                        lo: lut_off,
+                        hi: lut_off + LUT_TABLE_BYTES,
+                        is_write: false,
+                        port: DramPort::Lut,
+                    },
+                    DramAccess {
+                        resource: DramResource::Scratch,
+                        lo: scratch_off,
+                        hi: scratch_off + dc * row_stride,
+                        is_write: true,
+                        port: DramPort::ResDma,
+                    },
+                ],
+                op: PreTaskOp::NeLut {
+                    c: dc,
+                    h: 1,
+                    w: m,
+                    plan: plan_g,
+                    lut_kern_off: lut_off,
+                },
+            });
+        }
+        c0 += dc;
+    }
+
+    let mut c0_d = 0usize;
+    for &dc in &down_slices {
+        let tid_down = pre_tasks.len();
+        let sh = Conv1x1Shape { h: 1, w: m, cin: mid_c, cout: dc };
+        let down_w = down.slice_rows(c0_d, dc, mid_c);
+        let plan_d = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            down.chunk_sizing(dc, 0),
+            false,
+            false,
+            &[],
+        )?;
+        peak_l2 = peak_l2.max(plan_d.l2_peak);
+        let src_loc = PortLoc::Scratch { byte_off: 0 };
+        let res_loc = PortLoc::SurfaceOut { byte_off: c0_d * row_stride };
+        let (op_d, dram_kd) =
+            pack_weight_slice_for_conv(target, sh, plan_d, down_w, None, &mut kern_buf)?;
+        let (l2_d, dram_d) = push_conv_accesses(sh, plan_d, src_loc, res_loc, dram_kd);
+        pre_tasks.push(PreTask {
+            task_id: tid_down,
+            engine: Engine::Ne,
+            is_ne_compute: true,
+            src1_loc: src_loc,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc,
+            live_l2_mask: 0,
+            l2_accesses: l2_d,
+            dram_accesses: dram_d,
+            op: op_d,
+        });
+        c0_d += dc;
+    }
+
+    finalize_subgraph(
+        target,
+        m,
+        in_c,
+        mid_c,
+        out_c,
+        quant,
+        scratch_bytes,
+        peak_l2,
+        &kern_buf,
+        pre_tasks,
+    )
 }
 
 #[cfg(test)]

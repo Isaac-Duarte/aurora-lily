@@ -23,7 +23,7 @@ use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 #[cfg(target_os = "linux")]
 use crate::ane_ffn::{
     AneLinear, AneQuant, DEFAULT_CHUNK_M, DEFAULT_PENDING_RING, PendingRing,
-    compile_weights_with_bias,
+    compile_gelu_mlp_weights, compile_weights_with_bias,
 };
 use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
@@ -137,17 +137,25 @@ struct VitBlockW {
 }
 
 #[cfg(target_os = "linux")]
+enum AneGeluMlp {
+    /// Single fused GELU-ERF MLP subgraph (`up -> GELU -> down`).
+    Fused(AneLinear),
+    /// Two-program fallback (`up` -> GPU/CPU GELU -> `down`).
+    Pair(AneLinear, AneLinear),
+}
+
+#[cfg(target_os = "linux")]
 struct AneVisionBlock {
     qkv: Option<AneLinear>,
     wo: Option<AneLinear>,
-    ff_mlp: Option<(AneLinear, AneLinear)>,
+    ff_mlp: Option<AneGeluMlp>,
 }
 
 #[cfg(target_os = "linux")]
 struct AneVisionAccel {
     chunk_m: usize,
     blocks: Vec<Option<std::cell::RefCell<AneVisionBlock>>>,
-    projector: Option<std::cell::RefCell<(AneLinear, AneLinear)>>,
+    projector: Option<std::cell::RefCell<AneGeluMlp>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -171,6 +179,9 @@ impl AneVisionAccel {
     ) -> Result<Option<Self>> {
         let env_val = std::env::var("LILY_ANE_VISION").ok();
         let force_no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
+        let force_no_subgraph = std::env::var("LILY_ANE_NO_SUBGRAPH")
             .ok()
             .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
         let caps = ctx.external_interop_caps();
@@ -303,26 +314,66 @@ impl AneVisionAccel {
             if !stopped {
                 let up_w = read_f32(g, &n("ffn_up.weight"))?;
                 let down_w = read_f32(g, &n("ffn_down.weight"))?;
-                if let (Ok(up_hwx), Ok(down_hwx)) = (
-                    compile_weights_with_bias(
+                let fused = if !force_no_subgraph {
+                    compile_gelu_mlp_weights(
                         chip,
                         quant,
                         chunk_m,
                         h,
                         ff,
+                        h,
                         &up_w,
                         Some(&blk.ff_up_b),
-                    ),
-                    compile_weights_with_bias(
-                        chip,
-                        quant,
-                        chunk_m,
-                        ff,
-                        h,
                         &down_w,
                         Some(&blk.ff_down_b),
-                    ),
-                ) {
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some(mlp_hwx) = fused {
+                    match AneLinear::load_hwx(
+                        ctx,
+                        &dev.path,
+                        &mlp_hwx,
+                        chunk_m,
+                        h,
+                        h,
+                        dmabuf_sync,
+                    ) {
+                        Ok(mlp_lin) => {
+                            b.ff_mlp = Some(AneGeluMlp::Fused(mlp_lin));
+                            loaded_projs += 1;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "ane_vision: block {i} fused ffn subgraph load failed ({e:#}); trying split fallback"
+                            );
+                        }
+                    }
+                }
+                if b.ff_mlp.is_none()
+                    && let (Ok(up_hwx), Ok(down_hwx)) = (
+                        compile_weights_with_bias(
+                            chip,
+                            quant,
+                            chunk_m,
+                            h,
+                            ff,
+                            &up_w,
+                            Some(&blk.ff_up_b),
+                        ),
+                        compile_weights_with_bias(
+                            chip,
+                            quant,
+                            chunk_m,
+                            ff,
+                            h,
+                            &down_w,
+                            Some(&blk.ff_down_b),
+                        ),
+                    )
+                {
                     match (
                         AneLinear::load_hwx(
                             ctx,
@@ -344,7 +395,7 @@ impl AneVisionAccel {
                         ),
                     ) {
                         (Ok(up_lin), Ok(down_lin)) => {
-                            b.ff_mlp = Some((up_lin, down_lin));
+                            b.ff_mlp = Some(AneGeluMlp::Pair(up_lin, down_lin));
                             loaded_projs += 2;
                         }
                         (Err(e), _) | (_, Err(e)) => {
@@ -371,7 +422,47 @@ impl AneVisionAccel {
             let mm1_w = read_f32(g, "mm.1.weight")
                 .or_else(|_| read_f32(g, "mm.0.weight"))?;
             let mm2_w = read_f32(g, "mm.2.weight")?;
-            if let (Ok(mm1_hwx), Ok(mm2_hwx)) = (
+            let fused_proj = if !force_no_subgraph {
+                compile_gelu_mlp_weights(
+                    chip,
+                    quant,
+                    chunk_m,
+                    merged_dim,
+                    merged_dim,
+                    proj_dim,
+                    &mm1_w,
+                    None,
+                    &mm2_w,
+                    None,
+                )
+                .ok()
+            } else {
+                None
+            };
+            if let Some(proj_hwx) = fused_proj {
+                match AneLinear::load_hwx(
+                    ctx,
+                    &dev.path,
+                    &proj_hwx,
+                    chunk_m,
+                    merged_dim,
+                    proj_dim,
+                    dmabuf_sync,
+                ) {
+                    Ok(proj_lin) => {
+                        projector =
+                            Some(std::cell::RefCell::new(AneGeluMlp::Fused(proj_lin)));
+                        loaded_projs += 1;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ane_vision: fused projector subgraph load failed ({e:#}); trying split fallback"
+                        );
+                    }
+                }
+            }
+            if projector.is_none()
+                && let (Ok(mm1_hwx), Ok(mm2_hwx)) = (
                 compile_weights_with_bias(
                     chip,
                     quant,
@@ -410,7 +501,8 @@ impl AneVisionAccel {
                     dmabuf_sync,
                 ),
             ) {
-                projector = Some(std::cell::RefCell::new((mm1_lin, mm2_lin)));
+                projector =
+                    Some(std::cell::RefCell::new(AneGeluMlp::Pair(mm1_lin, mm2_lin)));
                 loaded_projs += 2;
             }
         }
@@ -551,7 +643,7 @@ impl AneVisionAccel {
             return Ok(None);
         };
         let mut blk = cell.borrow_mut();
-        let Some((ff_up, ff_down)) = blk.ff_mlp.as_mut() else {
+        let Some(mlp) = blk.ff_mlp.as_mut() else {
             return Ok(None);
         };
         let mut out = vec![0.0f32; rows * h];
@@ -565,21 +657,37 @@ impl AneVisionAccel {
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-            let next = AneLinear::run_gelu_erf_pair(
-                ff_up,
-                ff_down,
-                ctx,
-                pass,
-                &mut ring,
-                |c| {
-                    let p = c.begin()?;
-                    p.set_short();
-                    Ok(p)
-                },
-                &tx_view,
-                &ty,
-                m,
-            )?;
+            let next = match mlp {
+                AneGeluMlp::Fused(prog) => prog.run(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx_view,
+                    m,
+                    &[(&ty, 0, h)],
+                    |_| Ok(()),
+                )?,
+                AneGeluMlp::Pair(ff_up, ff_down) => AneLinear::run_gelu_erf_pair(
+                    ff_up,
+                    ff_down,
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx_view,
+                    &ty,
+                    m,
+                )?,
+            };
             ring.push(next.commit()?)?;
             ring.wait_all()?;
             let y_chunk = ty.to_f32()?;
@@ -600,29 +708,44 @@ impl AneVisionAccel {
         let Some(cell) = self.projector.as_ref() else {
             return Ok(None);
         };
-        let mut pair = cell.borrow_mut();
-        let (mm1, mm2) = &mut *pair;
+        let mut mlp = cell.borrow_mut();
         if n_merged <= self.chunk_m {
             let tx = Tensor::from_f32(ctx, merged, &[n_merged, merged_dim])?;
             let ty = Tensor::zeros(ctx, &[n_merged, proj_dim], DType::F32)?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-            let next = AneLinear::run_gelu_erf_pair(
-                mm1,
-                mm2,
-                ctx,
-                pass,
-                &mut ring,
-                |c| {
-                    let p = c.begin()?;
-                    p.set_short();
-                    Ok(p)
-                },
-                &tx,
-                &ty,
-                n_merged,
-            )?;
+            let next = match &mut *mlp {
+                AneGeluMlp::Fused(prog) => prog.run(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx,
+                    n_merged,
+                    &[(&ty, 0, proj_dim)],
+                    |_| Ok(()),
+                )?,
+                AneGeluMlp::Pair(mm1, mm2) => AneLinear::run_gelu_erf_pair(
+                    mm1,
+                    mm2,
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx,
+                    &ty,
+                    n_merged,
+                )?,
+            };
             ring.push(next.commit()?)?;
             ring.wait_all()?;
             return Ok(Some(ty));
@@ -641,21 +764,37 @@ impl AneVisionAccel {
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-            let next = AneLinear::run_gelu_erf_pair(
-                mm1,
-                mm2,
-                ctx,
-                pass,
-                &mut ring,
-                |c| {
-                    let p = c.begin()?;
-                    p.set_short();
-                    Ok(p)
-                },
-                &tx_view,
-                &ty,
-                m,
-            )?;
+            let next = match &mut *mlp {
+                AneGeluMlp::Fused(prog) => prog.run(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx_view,
+                    m,
+                    &[(&ty, 0, proj_dim)],
+                    |_| Ok(()),
+                )?,
+                AneGeluMlp::Pair(mm1, mm2) => AneLinear::run_gelu_erf_pair(
+                    mm1,
+                    mm2,
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| {
+                        let p = c.begin()?;
+                        p.set_short();
+                        Ok(p)
+                    },
+                    &tx_view,
+                    &ty,
+                    m,
+                )?,
+            };
             ring.push(next.commit()?)?;
             ring.wait_all()?;
             let y_chunk = ty.to_f32()?;

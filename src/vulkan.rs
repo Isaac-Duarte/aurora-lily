@@ -457,10 +457,12 @@ struct Dev {
     /// Number of submitted Vulkan batches currently waiting on an external
     /// semaphore (`WaitExternal`), decremented once the batch's fence completes.
     ext_wait_in_flight: AtomicUsize,
-    /// Set once any queue wait fails without confirmed completion (e.g. a
-    /// timed-out external semaphore wait or an abandoned in-flight pass);
-    /// prevents Drop paths from destroying buffers, semaphores, query pools,
-    /// or command pools that the GPU may still reference.
+    /// Last queue timeline serial successfully accepted by `vkQueueSubmit`.
+    submitted_serial: AtomicU64,
+    /// Set once any accepted queue wait fails without confirmed completion
+    /// (e.g. a timed-out external semaphore wait); prevents Drop paths from
+    /// destroying buffers, semaphores, query pools, or command pools that the
+    /// GPU may still reference.
     queue_unconfirmed: AtomicBool,
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
@@ -934,6 +936,7 @@ impl Dev {
                 queue_family_foreign,
                 ext_sem_fd,
                 ext_wait_in_flight: AtomicUsize::new(0),
+                submitted_serial: AtomicU64::new(0),
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
@@ -2192,17 +2195,17 @@ impl Submitter {
                         let submitted =
                             self.submit(cmd, pass, slot, &pending_waits, &ext_signals);
                         pending_waits.clear();
-                        if slot != NO_SLOT {
-                            let _ = self.completions.send(Completion {
-                                serial: self.serial,
-                                then: Then::Seen(slot),
-                            });
-                        }
                         match submitted {
                             Err(e) => {
                                 self.fault.record(format!("{e:#}"));
                             }
                             Ok(ext_batch) => {
+                                if slot != NO_SLOT {
+                                    let _ = self.completions.send(Completion {
+                                        serial: self.serial,
+                                        then: Then::Seen(slot),
+                                    });
+                                }
                                 if let Some(batch) = ext_batch {
                                     ext_batches.push(batch);
                                 }
@@ -2304,10 +2307,14 @@ impl Submitter {
             self.wait_completed(self.serial + 1 - self.window);
         }
         self.fault.check()?;
-        self.serial += 1;
-        trace::event("submit", "", pass, slot, self.serial);
+        let next_serial = self.serial + 1;
+        trace::event("submit", "", pass, slot, next_serial);
         let cmds = [cmd];
-        let submitted = self.queue_submit(&cmds, ext_waits, ext_signals);
+        let submitted = self.queue_submit(&cmds, next_serial, ext_waits, ext_signals);
+        if submitted.is_ok() {
+            self.serial = next_serial;
+            self.dev.submitted_serial.store(next_serial, Ordering::Release);
+        }
         trace::event("submitted", "", pass, slot, self.serial);
         submitted
     }
@@ -2319,9 +2326,13 @@ impl Submitter {
         ext_signals: &[ExternalSemaphore],
     ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         self.fault.check()?;
-        self.serial += 1;
-        trace::event("submit", "", pass, u64::from(NO_SLOT), self.serial);
-        let submitted = self.queue_submit(&[], ext_waits, ext_signals);
+        let next_serial = self.serial + 1;
+        trace::event("submit", "", pass, u64::from(NO_SLOT), next_serial);
+        let submitted = self.queue_submit(&[], next_serial, ext_waits, ext_signals);
+        if submitted.is_ok() {
+            self.serial = next_serial;
+            self.dev.submitted_serial.store(next_serial, Ordering::Release);
+        }
         trace::event("submitted", "", pass, u64::from(NO_SLOT), self.serial);
         submitted
     }
@@ -2329,11 +2340,12 @@ impl Submitter {
     fn queue_submit(
         &self,
         cmds: &[vk::CommandBuffer],
+        serial: u64,
         ext_waits: &[ExternalSemaphore],
         ext_signals: &[ExternalSemaphore],
     ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         if ext_waits.is_empty() && ext_signals.is_empty() {
-            let values = [self.serial];
+            let values = [serial];
             let mut timeline =
                 vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
             let semaphores = [self.dev.completed];
@@ -2405,7 +2417,7 @@ impl Submitter {
         let mut sig_sems = Vec::with_capacity(1 + ext_signals.len());
         let mut sig_values = Vec::with_capacity(1 + ext_signals.len());
         sig_sems.push(self.dev.completed);
-        sig_values.push(self.serial);
+        sig_values.push(serial);
         for s in ext_signals {
             sig_sems.push(s.inner.semaphore);
             sig_values.push(0);
@@ -2490,27 +2502,38 @@ fn mark_queue_unconfirmed(dev: &Arc<Dev>) {
     }
 }
 
-/// Blocks until the queue has completed `serial` command buffers; a device
-/// error becomes the context's fault, which also ends the wait. While an
-/// external semaphore wait is in flight, bounds waiting by `GATE_PATIENCE` so a
-/// stalled external fence cannot hang inference or context teardown.
+/// Blocks until the queue has completed `serial` accepted submissions; a device
+/// error becomes the context's fault, which also ends the wait. Even after a
+/// later submission faults (e.g. `VK_ERROR_OUT_OF_DEVICE_MEMORY`), still waits
+/// for already-accepted work up to `GATE_PATIENCE` so confirmed completion
+/// allows normal resource teardown; marks `queue_unconfirmed` only when
+/// accepted work cannot be confirmed completed (and device loss did not stop
+/// the queue).
 ///
-/// Returns `true` only when the timeline semaphore reached `serial`.
+/// Returns `true` only when `serial == 0` or the timeline semaphore reached
+/// `serial`.
 fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) -> bool {
+    if serial == 0 {
+        return true;
+    }
+    if dev.queue_unconfirmed.load(Ordering::Acquire) {
+        return false;
+    }
     let semaphores = [dev.completed];
     let values = [serial];
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
     let started = Instant::now();
-    while !fault.is_set() {
+    loop {
+        let slice_ns = if fault.is_set() { 100_000_000 } else { 1_000_000_000 };
         // SAFETY: a valid timeline semaphore.
-        match unsafe { dev.device.wait_semaphores(&info, 1_000_000_000) } {
+        match unsafe { dev.device.wait_semaphores(&info, slice_ns) } {
             Ok(()) => return true,
             Err(vk::Result::TIMEOUT) => {
-                if dev.ext_wait_in_flight.load(Ordering::Acquire) > 0
+                if (fault.is_set() || dev.ext_wait_in_flight.load(Ordering::Acquire) > 0)
                     && started.elapsed() > GATE_PATIENCE
                 {
                     let message = format!(
-                        "waiting for GPU completion behind an external semaphore timed out after {:.1} s",
+                        "waiting for GPU completion timed out after {:.1} s",
                         started.elapsed().as_secs_f64()
                     );
                     eprintln!("vulkan: {message}");
@@ -2530,8 +2553,6 @@ fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) -> bool {
             }
         }
     }
-    mark_queue_unconfirmed(dev);
-    false
 }
 
 /// The watcher thread: raises each completion's event once the queue is
@@ -2588,12 +2609,13 @@ fn watch(
                 for (vk_fence, has_wait, batch_sems) in ext_batches {
                     let wait_start = Instant::now();
                     let wait_res = loop {
-                        let slice_ns = if fault.is_set() { 50_000_000 } else { 1_000_000_000 };
+                        let unconfirmed = dev.queue_unconfirmed.load(Ordering::Acquire);
+                        let slice_ns = if unconfirmed { 50_000_000 } else { 1_000_000_000 };
                         // SAFETY: `vk_fence` was submitted by `Submitter::queue_submit`.
                         match unsafe { dev.device.wait_for_fences(&[vk_fence], true, slice_ns) } {
                             Ok(()) => break Ok(()),
                             Err(vk::Result::TIMEOUT) => {
-                                if fault.is_set() || wait_start.elapsed() > GATE_PATIENCE {
+                                if unconfirmed || wait_start.elapsed() > GATE_PATIENCE {
                                     break Err(vk::Result::TIMEOUT);
                                 }
                             }
@@ -3202,10 +3224,16 @@ impl MetalContext {
         Ok(fence_value)
     }
 
-    /// Blocks until the fence reaches `value`, bailing early on a fault.
+    /// Blocks until the fence reaches `value`, draining any already-accepted
+    /// queue submissions before returning an error on a fault so callers can
+    /// safely drop buffers when completion is confirmed.
     fn wait_fence(&self, value: u64) -> Result<()> {
         while !self.fence.wait_until(value, 1000) {
-            self.fault.check()?;
+            if self.fault.is_set() {
+                let serial = self.dev.submitted_serial.load(Ordering::Acquire);
+                wait_completed(&self.dev, &self.fault, serial);
+                return self.fault.check();
+            }
         }
         trace::event("woke", "", 0, value, 0);
         self.fault.check()
@@ -3363,7 +3391,6 @@ impl Slot {
     /// buffers may still be on the queue.
     fn abandon(mut self) {
         if let Some(inner) = self.inner.take() {
-            mark_queue_unconfirmed(&self.pool.dev);
             std::mem::forget(inner);
         }
     }
@@ -4355,7 +4382,11 @@ impl<'a> PendingPass<'a> {
                     if event.signaled_value() >= value {
                         break;
                     }
-                    self.ctx.fault.check()?;
+                    if self.ctx.fault.is_set() {
+                        let serial = self.ctx.dev.submitted_serial.load(Ordering::Acquire);
+                        wait_completed(&self.ctx.dev, &self.ctx.fault, serial);
+                        self.ctx.fault.check()?;
+                    }
                 }
             }
             // Blocked on the event, not polled as on Metal. The watcher's
@@ -4364,7 +4395,11 @@ impl<'a> PendingPass<'a> {
             // thread that wakes that often for nothing keeps its CPU's
             // clock low: see `clock_thread_high` (2026-11-11).
             while !event.wait_until(value, FAULT_POLL_MS) {
-                self.ctx.fault.check()?;
+                if self.ctx.fault.is_set() {
+                    let serial = self.ctx.dev.submitted_serial.load(Ordering::Acquire);
+                    wait_completed(&self.ctx.dev, &self.ctx.fault, serial);
+                    self.ctx.fault.check()?;
+                }
             }
             trace::event("polled", "", self.trace, self.fence_value, 0);
             // The done event may lead the fence; the command memory is only

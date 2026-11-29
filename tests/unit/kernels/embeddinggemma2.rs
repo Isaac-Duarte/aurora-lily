@@ -1078,3 +1078,77 @@ fn scalar_attention_job_rows_follow_the_budget() {
     assert_eq!(scalar_attention_job_rows(usize::MAX / 2, 64, 512, b), 8);
     assert_eq!(scalar_attention_job_rows(0, 0, 0, 0), 8);
 }
+
+/// `attention_jobs` with a budget small enough to split 101 rows into jobs
+/// of 16 commits the pass before it, runs every chunk as its own job and
+/// returns a pass the next dispatch can use; the heads match one scalar
+/// dispatch bit for bit.
+#[test]
+fn attention_jobs_split_matches_one_scalar_dispatch() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(31);
+    let m = 101usize;
+    let (n_head, kvh, d) = (4usize, 1usize, 512usize);
+    let mut bounds = Vec::with_capacity(2 * m);
+    for row in 0..m {
+        let (s, e) = if row < 40 { (0, 40) } else { (40, m as u32) };
+        bounds.push(s);
+        bounds.push(e);
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+    let q = f32s(&mut rng, m * n_head * d, -0.4, 0.4);
+    let k = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+    let v = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+    let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+    let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+    let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+    let whole = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+    let wb = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+    let pass = ctx.begin_concurrent().unwrap();
+    attention(
+        &ctx,
+        &pass,
+        &qt,
+        &kt,
+        &vt,
+        &bounds_t,
+        &wb,
+        Some(&whole),
+        n_head,
+        kvh,
+        d,
+        0,
+        m,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let split = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+    let sb = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+    // 16 rows a job: 16 * 101 keys * 4 heads * 512.
+    let budget = 16 * 101 * 4 * 512;
+    assert_eq!(scalar_attention_job_rows(m, n_head, d, budget), 16);
+    let pass = ctx.begin_concurrent().unwrap();
+    let pass = attention_jobs_within(
+        &ctx,
+        pass,
+        &qt,
+        &kt,
+        &vt,
+        &bounds_t,
+        &sb,
+        Some(&split),
+        n_head,
+        kvh,
+        d,
+        0,
+        m,
+        budget,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let (a, b) = (whole.to_f32().unwrap(), split.to_f32().unwrap());
+    assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+}

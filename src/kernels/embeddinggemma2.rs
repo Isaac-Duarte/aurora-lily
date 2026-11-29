@@ -248,8 +248,9 @@ pub fn scalar_attention_job_rows(
     head_dim: usize,
     budget: u64,
 ) -> usize {
-    let per_row =
-        (keys.max(1) as u64) * (n_head.max(1) as u64) * (head_dim.max(128) as u64);
+    let per_row = (keys.max(1) as u64)
+        .saturating_mul(n_head.max(1) as u64)
+        .saturating_mul(head_dim.max(128) as u64);
     let rows = usize::try_from(budget / per_row).unwrap_or(usize::MAX);
     (rows / 8 * 8).max(8)
 }
@@ -276,11 +277,49 @@ pub fn attention_jobs<'c>(
     half_window: usize,
     m: usize,
 ) -> Result<ComputePass<'c>> {
+    attention_jobs_within(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        seq_bounds,
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+        SCALAR_ATTN_JOB_UNITS,
+        false,
+    )
+}
+
+/// [`attention_jobs`] with the job budget given, and `force_scalar` to take
+/// the scalar path where matrix units exist (for tests).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_jobs_within<'c>(
+    ctx: &'c MetalContext,
+    pass: ComputePass<'c>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+    budget: u64,
+    force_scalar: bool,
+) -> Result<ComputePass<'c>> {
     // Keys a row reads: its window, or at most the whole packed batch.
     let keys = if half_window > 0 { m.min(2 * half_window + 1) } else { m };
-    let chunk =
-        scalar_attention_job_rows(keys, n_head, head_dim, SCALAR_ATTN_JOB_UNITS);
-    if ctx.matrix_units() || chunk >= m {
+    let chunk = scalar_attention_job_rows(keys, n_head, head_dim, budget);
+    if (ctx.matrix_units() && !force_scalar) || chunk >= m {
         attention(
             ctx,
             &pass,
@@ -295,7 +334,7 @@ pub fn attention_jobs<'c>(
             head_dim,
             half_window,
             m,
-            false,
+            force_scalar,
         )?;
         return Ok(pass);
     }

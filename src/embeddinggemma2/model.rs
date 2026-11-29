@@ -837,8 +837,9 @@ impl EmbeddingGemma2Model {
             // Without matrix units a layer is its own job: the kernel driver
             // gives a job about 2 s, and a command buffer of the concurrent
             // pass's 128 dispatches spans several layers, over 2 s past some
-            // 3,000 tokens on an M1 (2026-11-29).
-            if !mu {
+            // 3,000 tokens on an M1 (2026-11-29). A short pass stays one job:
+            // all 24 layers at 263 tokens took 0.49 s there.
+            if !mu && m > SHORT_PASS_MAX_TOKENS {
                 pass.commit_wait()?;
                 pass = ctx.begin_concurrent()?;
             }

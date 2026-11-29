@@ -397,8 +397,12 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
 
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size =
-            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         pos += 8;
         let end = pos.checked_add(size).context("WAV chunk size overflows")?;
         ensure!(end <= bytes.len(), "WAV chunk exceeds file length");
@@ -407,7 +411,8 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
             ensure!(chunk.len() >= 16, "WAV fmt chunk too short");
             let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
             let channels = u16::from_le_bytes([chunk[2], chunk[3]]);
-            let sample_rate = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let sample_rate =
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let bits = u16::from_le_bytes([chunk[14], chunk[15]]);
             // WAVE_FORMAT_EXTENSIBLE (0xFFFE): read SubFormat GUID's first 2 bytes.
             let actual_tag = if tag == 0xFFFE && chunk.len() >= 26 {
@@ -476,8 +481,12 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
             for frame in pcm.chunks_exact(stride) {
                 let mut sum = 0.0f32;
                 for c in 0..ch {
-                    let v =
-                        i32::from_le_bytes(frame[4 * c..4 * c + 4].try_into().unwrap());
+                    let v = i32::from_le_bytes([
+                        frame[4 * c],
+                        frame[4 * c + 1],
+                        frame[4 * c + 2],
+                        frame[4 * c + 3],
+                    ]);
                     sum += (v as f64 / 2_147_483_648.0) as f32;
                 }
                 out.push(sum / ch as f32);
@@ -490,10 +499,18 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
             for frame in pcm.chunks_exact(stride) {
                 let mut sum = 0.0f32;
                 for c in 0..ch {
-                    sum +=
-                        f32::from_le_bytes(frame[4 * c..4 * c + 4].try_into().unwrap());
+                    let s = f32::from_le_bytes([
+                        frame[4 * c],
+                        frame[4 * c + 1],
+                        frame[4 * c + 2],
+                        frame[4 * c + 3],
+                    ]);
+                    ensure!(s.is_finite(), "WAV float sample is not finite");
+                    sum += s;
                 }
-                out.push(sum / ch as f32);
+                let avg = sum / ch as f32;
+                ensure!(avg.is_finite(), "WAV float sample overflows f32");
+                out.push(avg);
             }
             out
         }
@@ -940,8 +957,8 @@ pub fn decode_video(
             &[
                 "-vf",
                 &select_expr,
-                "-vsync",
-                "0",
+                "-fps_mode",
+                "passthrough",
                 "-frames:v",
                 &target_indices.len().to_string(),
             ],

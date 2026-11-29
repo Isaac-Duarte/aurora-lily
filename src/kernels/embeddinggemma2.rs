@@ -8,12 +8,13 @@ use crate::kernels::{f32_bytes, glm53, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-/// Main utility / norm / RoPE / residual / pooling / scalar-attention source.
-pub const SOURCE: &str = include_str!("vulkan/embeddinggemma2.comp");
-/// Cooperative-matrix packed bidirectional FlashAttention source.
-pub const SOURCE_ATTN: &str = include_str!("vulkan/embeddinggemma2_attn.comp");
-/// Cooperative-matrix BF16 & Q8_0 multi-set, GeGLU, and PLE GEMM source.
-pub const SOURCE_GEMM: &str = include_str!("vulkan/embeddinggemma2_gemm.comp");
+/// Empty on Metal: these kernels live in `vulkan/embeddinggemma2*.comp` and
+/// are built to SPIR-V by `build.rs` on Linux.
+pub const SOURCE: &str = "";
+/// See [`SOURCE`].
+pub const SOURCE_ATTN: &str = "";
+/// See [`SOURCE`].
+pub const SOURCE_GEMM: &str = "";
 
 fn check_dtype(ts: &[&Tensor], dt: DType, name: &str) -> Result<()> {
     for t in ts {
@@ -805,12 +806,7 @@ pub fn proj_sets(
     }
 
     // Fallback: group by uniform type if m <= GEMV_MAX_ROWS, else gemm_bx / gemm.
-    // A GEMV row is 32-value tasks, a power of two of them below 32: the vision
-    // tower's 768-wide rows are 24, so they take the GEMM.
-    let gemv_takes = sets.iter().all(|(w, _)| {
-        let tasks = w.cols / 32;
-        tasks >= 32 || tasks.is_power_of_two()
-    });
+    let gemv_takes = sets.iter().all(|(w, _)| gemv_takes_width(w.cols));
     if m <= glm53::GEMV_MAX_ROWS && gemv_takes {
         let mut i = 0;
         while i < sets.len() {
@@ -841,6 +837,14 @@ pub fn proj_sets(
     Ok(())
 }
 
+/// Whether `glm53::gemv_sets` accepts a weight of width `cols`.
+/// A GEMV row is 32-value tasks, a power of two of them below 32: the vision
+/// tower's 768-wide rows are 24, so they take the GEMM instead.
+fn gemv_takes_width(cols: usize) -> bool {
+    let tasks = cols / 32;
+    tasks >= 32 || tasks.is_power_of_two()
+}
+
 /// Whether `proj_sets` at row count `m` reads the F32 input tensor for weight `w`
 /// rather than the BF16 input tensor.
 pub fn needs_f32(w: &glm53::QWeight, m: usize, mu: bool) -> bool {
@@ -852,7 +856,7 @@ pub fn needs_f32(w: &glm53::QWeight, m: usize, mu: bool) -> bool {
     {
         return false;
     }
-    m <= glm53::GEMV_MAX_ROWS || !glm53::gemm_bx_takes(w)
+    (m <= glm53::GEMV_MAX_ROWS && gemv_takes_width(w.cols)) || !glm53::gemm_bx_takes(w)
 }
 
 /// Fused FFN `gelu_tanh(gate @ x) * (up @ x) -> out_bf16` (and optional `out_f32`).

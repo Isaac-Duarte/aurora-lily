@@ -310,3 +310,35 @@ fn what_ffmpeg_writes_is_bounded_whatever_the_container_declares() {
     assert!(err.contains("more than"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn float_wav_rejects_non_finite_samples() {
+    fn float_wav(samples: &[f32]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 4) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&(16_000u32 * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    let ok = decode_audio_pcm16k(&float_wav(&[0.0, 0.25, -0.5])).unwrap();
+    assert_eq!(ok, vec![0.0, 0.25, -0.5]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = decode_audio_pcm16k(&float_wav(&[0.0, bad])).unwrap_err();
+        assert!(err.to_string().contains("not finite"), "{err}");
+    }
+}

@@ -2392,13 +2392,24 @@ fn run_embeddings(
                         std::process::exit(1);
                     }
                 };
-                let _ = model.embed_token_batches(
+                if let Err(error) = model.embed_token_batches(
                     &ctx,
                     &mut sc.text,
                     &[&[cfg_engine.bos, cfg_engine.eos]],
                     None,
                     false,
-                );
+                ) {
+                    eprintln!("embedding warm-up failed: {error:#}");
+                    lifecycle.set(State::Stopping);
+                    refuse_embed_queued(
+                        &job_rx,
+                        None,
+                        &queue,
+                        500,
+                        "the model failed warm-up",
+                    );
+                    std::process::exit(1);
+                }
                 let _ = crate::metal::profile::take();
                 max_seq.fetch_min(model.cfg.context_length, Ordering::AcqRel);
                 if !ctx.matrix_units() {

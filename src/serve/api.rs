@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
@@ -1461,7 +1462,12 @@ fn validate_token_sequences(
                 cfg.vocab
             );
         }
-        prompt_tokens += seq.len();
+        prompt_tokens = prompt_tokens
+            .checked_add(seq.len())
+            .filter(|&n| n <= MAX_REQUEST_TOKENS)
+            .with_context(|| {
+                format!("request exceeds {MAX_REQUEST_TOKENS} total tokens")
+            })?;
     }
     Ok(prompt_tokens)
 }
@@ -1516,12 +1522,19 @@ fn resolve_mm_options(
 /// Media tokens one request may decode to, over all its items. Each costs up
 /// to 28 KB of host memory before the engine sees it.
 const MAX_REQUEST_MEDIA_TOKENS: usize = 32_768;
+/// Total prompt tokens across all items in one embedding request, so a single
+/// 2,048-item text batch cannot hold the engine thread for tens of minutes.
+const MAX_REQUEST_TOKENS: usize = 131_072;
 /// Items in one `input` array (OpenAI's limit).
 const MAX_REQUEST_ITEMS: usize = 2048;
 
 /// Image, audio and video parts in one request: each costs a decode, during
 /// which other media requests wait.
 const MAX_REQUEST_MEDIA_PARTS: usize = 128;
+/// Wall-clock budget across all media decodes in one request, checked before
+/// each media part starts so a multi-part request cannot hold the media lock
+/// for hours.
+const MAX_REQUEST_DECODE_WALL: Duration = Duration::from_secs(180);
 
 /// Bounds the content parts over all items, before any is decoded.
 fn ensure_part_counts(input: &EmbeddingInput) -> Result<()> {
@@ -1579,10 +1592,18 @@ fn prepare_mm_item(
     image_max_soft: usize,
     video_opts: &VideoOptions,
     media_left: &mut usize,
+    decode_deadline: Instant,
 ) -> Result<MultimodalInput> {
     ensure!(!parts.is_empty(), "content parts must not be empty");
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
+        if !matches!(part.kind.as_str(), "text" | "input_text") {
+            ensure!(
+                Instant::now() < decode_deadline,
+                "media decoding exceeded the {} s request budget",
+                MAX_REQUEST_DECODE_WALL.as_secs()
+            );
+        }
         match part.kind.as_str() {
             "text" | "input_text" => {
                 out.push(MultimodalPart::Text(part.text.unwrap_or_default()));
@@ -1681,6 +1702,7 @@ pub fn prepare_embedding(
 
     ensure_part_counts(&request.input)?;
     let mut media_left = MAX_REQUEST_MEDIA_TOKENS;
+    let decode_deadline = Instant::now() + MAX_REQUEST_DECODE_WALL;
     let (kind, prompt_tokens) = match request.input {
         EmbeddingInput::Single(s) => {
             let seqs = vec![tokenizer.encode(&s)?];
@@ -1691,11 +1713,32 @@ pub fn prepare_embedding(
             ensure!(!texts.is_empty(), "input must not be empty");
             ensure_item_count(texts.len())?;
             let mut seqs = Vec::with_capacity(texts.len());
-            for text in texts {
-                seqs.push(tokenizer.encode(&text)?);
+            let mut prompt_tokens = 0usize;
+            for (idx, text) in texts.into_iter().enumerate() {
+                let seq = tokenizer.encode(&text)?;
+                ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
+                ensure!(
+                    seq.len() <= cfg.context_length,
+                    "input sequence {idx} length {} exceeds context_length {}",
+                    seq.len(),
+                    cfg.context_length
+                );
+                for &id in &seq {
+                    ensure!(
+                        (id as usize) < cfg.vocab,
+                        "token id {id} out of range 0..{}",
+                        cfg.vocab
+                    );
+                }
+                prompt_tokens = prompt_tokens
+                    .checked_add(seq.len())
+                    .filter(|&n| n <= MAX_REQUEST_TOKENS)
+                    .with_context(|| {
+                        format!("request exceeds {MAX_REQUEST_TOKENS} total tokens")
+                    })?;
+                seqs.push(seq);
             }
-            let pt = validate_token_sequences(&seqs, cfg)?;
-            (PreparedEmbeddingKind::Tokens(seqs), pt)
+            (PreparedEmbeddingKind::Tokens(seqs), prompt_tokens)
         }
         EmbeddingInput::Tokens(ids) => {
             let seqs = vec![ids];
@@ -1715,6 +1758,7 @@ pub fn prepare_embedding(
                 image_max_soft,
                 &video_opts,
                 &mut media_left,
+                decode_deadline,
             )?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
@@ -1731,6 +1775,7 @@ pub fn prepare_embedding(
                 image_max_soft,
                 &video_opts,
                 &mut media_left,
+                decode_deadline,
             )?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
@@ -1756,6 +1801,7 @@ pub fn prepare_embedding(
                         image_max_soft,
                         &video_opts,
                         &mut media_left,
+                        decode_deadline,
                     )?,
                     EmbeddingBatchItem::Parts(parts) => prepare_mm_item(
                         parts,
@@ -1763,6 +1809,7 @@ pub fn prepare_embedding(
                         image_max_soft,
                         &video_opts,
                         &mut media_left,
+                        decode_deadline,
                     )?,
                 };
                 let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
@@ -1771,7 +1818,12 @@ pub fn prepare_embedding(
                     "input sequence {idx} length {pt} exceeds context_length {}",
                     cfg.context_length
                 );
-                prompt_tokens += pt;
+                prompt_tokens = prompt_tokens
+                    .checked_add(pt)
+                    .filter(|&n| n <= MAX_REQUEST_TOKENS)
+                    .with_context(|| {
+                        format!("request exceeds {MAX_REQUEST_TOKENS} total tokens")
+                    })?;
                 mm_inputs.push(mm_in);
             }
             (PreparedEmbeddingKind::Multimodal(mm_inputs), prompt_tokens)

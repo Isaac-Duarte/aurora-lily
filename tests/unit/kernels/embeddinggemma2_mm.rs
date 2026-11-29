@@ -589,3 +589,45 @@ fn f16_test_helper_roundtrips_cleanly() {
     let t = f16_tensor(&ctx, &data, &[4]);
     assert_close(&t.to_f32().unwrap(), &data, 1e-3, 1e-3);
 }
+
+#[test]
+fn audio_sscp_conv2d_general_multi_channel_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(31);
+    // `c_out != 32` with `1 < c_in <= 128` exercises the multi-channel branch
+    // of `eg2_a_sscp_conv2d` rather than `eg2_a_sscp_conv2d_g32`.
+    let (t_in, f_in, c_in, c_out) = (9usize, 16usize, 8usize, 16usize);
+    let t_out = (t_in - 1) / 2 + 1;
+    let f_out = (f_in - 1) / 2 + 1;
+    let x = f32s(&mut rng, t_in * f_in * c_in, -2.0, 2.0);
+    let w = f32s(&mut rng, 9 * c_in * c_out, -0.3, 0.3);
+    let nw = f32s(&mut rng, c_out, 0.7, 1.3);
+
+    let x_t = Tensor::from_f32(&ctx, &x, &[x.len()]).unwrap();
+    let w_t = Tensor::from_f32(&ctx, &w, &[w.len()]).unwrap();
+    let nw_t = Tensor::from_f32(&ctx, &nw, &[c_out]).unwrap();
+    let out_f32 = Tensor::uninit(&ctx, &[t_out * f_out * c_out], DType::F32).unwrap();
+    let out_bf16 = Tensor::uninit(&ctx, &[t_out * f_out * c_out], DType::BF16).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    audio_sscp_conv2d(
+        &ctx,
+        &pass,
+        &x_t,
+        &w_t,
+        &nw_t,
+        &out_f32,
+        Some(&out_bf16),
+        t_in,
+        f_in,
+        c_in,
+        c_out,
+        1e-6,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let want = eg2_a_sscp_conv2d(&x, &w, &nw, t_in, f_in, c_in, c_out, 1e-6);
+    assert_close(&out_f32.to_f32().unwrap(), &want, 1e-4, 1e-4);
+    assert_close(&out_bf16.to_f32().unwrap(), &want, 2e-2, 2e-2);
+}

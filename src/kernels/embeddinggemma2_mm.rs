@@ -7,8 +7,9 @@ use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-/// Multimodal compute shader source (`gemma4v`, `gemma4a`, and soft-token scatter).
-pub const SOURCE: &str = include_str!("vulkan/embeddinggemma2_mm.comp");
+/// Empty on Metal: these kernels live in `vulkan/embeddinggemma2_mm.comp` and
+/// are built to SPIR-V by `build.rs` on Linux.
+pub const SOURCE: &str = "";
 
 fn check_dtype(ts: &[&Tensor], dt: DType, name: &str) -> Result<()> {
     for t in ts {

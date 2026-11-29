@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -490,20 +493,81 @@ fn detect_audio_format<'a>(path: &Path, bytes: &'a [u8]) -> &'a str {
     }
 }
 
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn write_new(tag: &str, ext: &str, bytes: &[u8]) -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "lily_embed_{tag}_{}_{id}_{nanos}.{ext}",
+            std::process::id(),
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts
+            .open(&path)
+            .with_context(|| format!("creating temp file {}", path.display()))?;
+        let tmp = Self { path };
+        file.write_all(bytes)
+            .with_context(|| format!("writing temp file {}", tmp.path.display()))?;
+        Ok(tmp)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn create_new(tag: &str) -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir()
+            .join(format!("lily_embed_{tag}_{}_{id}_{nanos}", std::process::id(),));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&path)
+            .with_context(|| format!("creating temp dir {}", path.display()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 fn query_llama_server_embedding(
     server_url: &str,
     payload: &serde_json::Value,
 ) -> Result<(Vec<f32>, usize)> {
     let url = format!("{}/v1/embeddings", server_url.trim_end_matches('/'));
-    let tmp = std::env::temp_dir().join("lily_embed_server_req.json");
-    std::fs::write(&tmp, serde_json::to_vec(payload)?)?;
+    let tmp = TempFile::write_new("server_req", "json", &serde_json::to_vec(payload)?)?;
     let out = Command::new("curl")
         .args(["-sS", "-f", "-H", "Content-Type: application/json", "-d"])
-        .arg(format!("@{}", tmp.display()))
+        .arg(format!("@{}", tmp.path.display()))
         .arg(&url)
         .output()
         .with_context(|| format!("querying llama-server at {url}"))?;
-    let _ = std::fs::remove_file(&tmp);
+    drop(tmp);
     ensure!(
         out.status.success(),
         "llama-server request failed: {}",
@@ -525,9 +589,8 @@ fn extract_video_parts_for_llama_server(
     path: &Path,
     opts: &VideoOptions,
 ) -> Result<Vec<serde_json::Value>> {
-    let dir = std::env::temp_dir().join("lily_embed_cmp_vid");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    let tmp_dir = TempDir::create_new("cmp_vid")?;
+    let dir = &tmp_dir.path;
 
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
@@ -560,7 +623,7 @@ fn extract_video_parts_for_llama_server(
     let st = Command::new("ffmpeg")
         .args(["-y", "-v", "error", "-i"])
         .arg(path)
-        .args(["-vf", &sel, "-vsync", "0"])
+        .args(["-vf", &sel, "-fps_mode", "passthrough"])
         .arg(&pat)
         .status()?;
     ensure!(st.success(), "ffmpeg PNG extraction failed");
@@ -600,7 +663,7 @@ fn extract_video_parts_for_llama_server(
             "input_audio": {"data": encode_base64(&wav), "format": "wav"}
         }));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp_dir);
     Ok(content)
 }
 
@@ -760,13 +823,12 @@ fn run_compare_mm_server(
 }
 
 fn llama_tokenize_ids(bin: &Path, model: &Path, text: &str) -> Result<Vec<u32>> {
-    let tmp = std::env::temp_dir().join("lily_embed_tok.txt");
-    std::fs::write(&tmp, text)?;
+    let tmp = TempFile::write_new("tok", "txt", text.as_bytes())?;
     let out = Command::new(bin)
         .arg("-m")
         .arg(model)
         .arg("-f")
-        .arg(&tmp)
+        .arg(&tmp.path)
         .arg("--ids")
         .arg("--no-parse-special")
         .output()
@@ -786,21 +848,12 @@ fn llama_tokenize_ids(bin: &Path, model: &Path, text: &str) -> Result<Vec<u32>> 
 }
 
 fn llama_embeddings(bin: &Path, model: &Path, lines: &[&str]) -> Result<Vec<Vec<f32>>> {
-    let tmp = std::env::temp_dir().join("lily_embed_ref.txt");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        for (i, l) in lines.iter().enumerate() {
-            if i > 0 {
-                writeln!(f)?;
-            }
-            write!(f, "{l}")?;
-        }
-    }
+    let tmp = TempFile::write_new("ref", "txt", lines.join("\n").as_bytes())?;
     let out = Command::new(bin)
         .arg("-m")
         .arg(model)
         .arg("-f")
-        .arg(&tmp)
+        .arg(&tmp.path)
         .arg("-c")
         .arg("4096")
         .arg("-b")

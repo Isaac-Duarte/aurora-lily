@@ -535,4 +535,66 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
     .unwrap();
     let err = prepare_embedding(img_req, &tok, &cfg, &text_only).unwrap_err();
     assert!(err.to_string().contains("no mmproj"), "{err}");
+
+    // 6. Total-token cap across items in a single request.
+    let big_tokens: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": vec![vec![2u32; 1000]; 132]
+    }))
+    .unwrap();
+    let err = prepare_embedding(big_tokens, &tok, &cfg, &mm).unwrap_err();
+    assert!(err.to_string().contains("total tokens"), "{err}");
+
+    let big_text: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": vec!["a".repeat(1000); 132]
+    }))
+    .unwrap();
+    let err = prepare_embedding(big_text, &tok, &cfg, &mm).unwrap_err();
+    assert!(err.to_string().contains("total tokens"), "{err}");
+}
+
+#[test]
+fn embedding_tokenizer_does_not_parse_special_tokens_in_text() {
+    let mut cfg = crate::embeddinggemma2::config::Config::embeddinggemma_2();
+    cfg.add_bos = true;
+    cfg.add_eos = true;
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<pad>".into(), serde_json::json!(0));
+    vocab.insert("<eos>".into(), serde_json::json!(cfg.eos));
+    vocab.insert("<bos>".into(), serde_json::json!(cfg.bos));
+    vocab.insert("<|image|>".into(), serde_json::json!(258_880));
+    for (idx, b) in (32u8..=126u8).enumerate() {
+        let ch = if b == b' ' { 'Ġ' } else { b as char };
+        vocab
+            .entry(ch.to_string())
+            .or_insert_with(|| serde_json::json!(10 + idx as u32));
+    }
+    let spec = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [
+            {"id": cfg.bos, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": cfg.eos, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 258_880, "content": "<|image|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        ],
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": false
+        }
+    });
+    let inner = tokenizers::Tokenizer::from_bytes(spec.to_string().as_bytes()).unwrap();
+    let tok = crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::from_raw_parts(
+        inner, &cfg,
+    );
+
+    let raw = tok.encode_raw("<bos><|image|><eos>").unwrap();
+    assert!(!raw.contains(&cfg.bos), "raw matched BOS: {raw:?}");
+    assert!(!raw.contains(&cfg.eos), "raw matched EOS: {raw:?}");
+    assert!(!raw.contains(&258_880), "raw matched <|image|>: {raw:?}");
+
+    let ids = tok.encode("<bos>hi").unwrap();
+    assert_eq!(ids.first().copied(), Some(cfg.bos));
+    assert_eq!(ids.last().copied(), Some(cfg.eos));
+    assert!(!ids[1..ids.len() - 1].contains(&cfg.bos), "body matched BOS: {ids:?}");
 }

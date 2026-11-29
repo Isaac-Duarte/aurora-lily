@@ -47,7 +47,7 @@ impl EmbeddingTokenizer {
     /// Builds the tokenizer from a `gemma-embedding2` GGUF and its validated config.
     pub fn from_gguf(g: &Gguf, cfg: &Config) -> Result<Self> {
         let json = crate::gemma4::tokenizer::tokenizer_json(g)?;
-        let inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        let mut inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("building EmbeddingGemma 2 tokenizer")?;
         let d = MultimodalTokens::default();
@@ -60,6 +60,10 @@ impl EmbeddingTokenizer {
             audio: inner.token_to_id("<|audio|>").unwrap_or(d.audio),
             video: inner.token_to_id("<|video|>").unwrap_or(d.video),
         };
+        // Match llama_tokenize(..., parse_special = false): special tokens
+        // typed in request text are tokenized as ordinary text, never as
+        // control or multimodal placeholder ids.
+        inner.set_encode_special_tokens(true);
         Ok(Self {
             inner,
             bos: cfg.bos,
@@ -137,7 +141,10 @@ impl EmbeddingTokenizer {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_raw_parts(inner: tokenizers::Tokenizer, cfg: &Config) -> Self {
+    pub(crate) fn from_raw_parts(
+        mut inner: tokenizers::Tokenizer,
+        cfg: &Config,
+    ) -> Self {
         let d = MultimodalTokens::default();
         let mm = MultimodalTokens {
             boi: inner.token_to_id("<|image>").unwrap_or(d.boi),
@@ -148,6 +155,7 @@ impl EmbeddingTokenizer {
             audio: inner.token_to_id("<|audio|>").unwrap_or(d.audio),
             video: inner.token_to_id("<|video|>").unwrap_or(d.video),
         };
+        inner.set_encode_special_tokens(true);
         Self {
             inner,
             bos: cfg.bos,

@@ -844,8 +844,14 @@ fn rows_a_gemv_refuses_take_the_gemm_on_both_sides_of_the_gemv_limit() {
     let cpu = deq(&raw, ty, n * k);
     let abs = |v: &[f32]| v.iter().map(|a| a.abs()).collect::<Vec<_>>();
     for m in [1, glm53::GEMV_MAX_ROWS, glm53::GEMV_MAX_ROWS + 1] {
+        assert!(!needs_f32(&w, m, true));
+        assert!(needs_f32(&w, m, false));
         let x = bf16_round_vec(&f32s(&mut rng, m * k, -1.0, 1.0));
-        let xf = Tensor::from_f32(&ctx, &x, &[m, k]).unwrap();
+        let xf = if needs_f32(&w, m, ctx.matrix_units()) {
+            Tensor::from_f32(&ctx, &x, &[m, k]).unwrap()
+        } else {
+            Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap()
+        };
         let xb = bf16_tensor(&ctx, &x, &[m, k]);
         let y = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
         let pass = ctx.begin().unwrap();
@@ -858,4 +864,36 @@ fn rows_a_gemv_refuses_take_the_gemm_on_both_sides_of_the_gemv_limit() {
             assert!((g - e).abs() <= b * 2f32.powi(-8) + 1e-6, "{g} vs {e}, terms {b}");
         }
     }
+}
+
+#[test]
+fn rmsnorm_to_bf16_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(17);
+    let (m, d, eps) = (9usize, 512usize, 1e-6f32);
+    let x = f32s(&mut rng, m * d, -2.0, 2.0);
+    let w = f32s(&mut rng, d, 0.5, 1.5);
+    let x_t = Tensor::from_f32(&ctx, &x, &[m, d]).unwrap();
+    let w_t = Tensor::from_f32(&ctx, &w, &[d]).unwrap();
+    let out_bf16 = Tensor::uninit(&ctx, &[m, d], DType::BF16).unwrap();
+    let out_f32 = Tensor::uninit(&ctx, &[m, d], DType::F32).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    rmsnorm_to_bf16(&ctx, &pass, &x_t, &w_t, &out_bf16, Some(&out_f32), d, m, eps)
+        .unwrap();
+    pass.commit_wait().unwrap();
+
+    let mut want = Vec::with_capacity(m * d);
+    for r in 0..m {
+        want.extend(eg2_rmsnorm_row(&x[r * d..(r + 1) * d], Some(&w), eps));
+    }
+    assert_close(&out_f32.to_f32().unwrap(), &want, 1e-5, 1e-5);
+    assert_close(&out_bf16.to_f32().unwrap(), &bf16_round_vec(&want), 1e-2, 1e-2);
+
+    // Also check `out_f32 = None` writes only the BF16 output.
+    let out_bf16_only = Tensor::zeros(&ctx, &[m, d], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    rmsnorm_to_bf16(&ctx, &pass, &x_t, &w_t, &out_bf16_only, None, d, m, eps).unwrap();
+    pass.commit_wait().unwrap();
+    assert_eq!(out_bf16_only.to_f32().unwrap(), out_bf16.to_f32().unwrap());
 }

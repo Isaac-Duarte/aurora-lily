@@ -6,6 +6,15 @@
 //! require a non-hermetic Xcode Metal toolchain that Bazel does not model).
 
 pub mod activity;
+/// Linux: Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
+#[cfg(target_os = "linux")]
+pub mod ane;
+/// Linux: ANE-accelerated dense prefill and vision projections on non-matrix-unit GPUs.
+#[cfg(target_os = "linux")]
+pub mod ane_ffn;
+/// Linux: pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler.
+#[cfg(target_os = "linux")]
+pub mod ane_hwx;
 pub mod chat;
 pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

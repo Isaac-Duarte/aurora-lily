@@ -1,0 +1,142 @@
+#version 460
+// Zero-copy Borealis <-> ANE surface layout conversion and activation kernels
+// (src/kernels/ane.rs dispatches them).
+//
+// ANE ABI v3 (H15/H16/H17) surfaces store activations as [1, C, 1, chunk_m]
+// FP16 with 64-byte aligned row strides (`row_stride_u16 = row_stride / 2`),
+// while Borealis scratch tensors are row-major [m, C] F32. None of these
+// kernels use bfloat16 or cooperative matrices so they run on M4 GPUs without
+// matrix units.
+#include "common.glsl"
+
+// ---------------------------------------------------------------------------
+// Pack row-major F32 [m, C] -> ANE 64B-row-strided FP16 [1, C, 1, chunk_m].
+// 16x16 shared-memory tiled transpose so both F32 loads and FP16 stores are
+// coalesced across consecutive elements.
+// Buffers: 0 src (F32 [m, C]), 1 dst (FP16 [C, row_stride_u16]).
+// Params: 2 m, 3 C, 4 row_stride_u16.
+// Grid::Threadgroups { groups: (ceil(C/16), ceil(m/16), 1), threadgroup: (16, 16, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_pack_f32_to_f16
+shared float16_t tile[16][17];
+
+void main() {
+    uint m = arg_u32(2);
+    uint C = arg_u32(3);
+    uint row_stride_u16 = arg_u32(4);
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint bx = threadgroup_position_in_grid.x * 16u;
+    uint by = threadgroup_position_in_grid.y * 16u;
+
+    uint r = by + ly;
+    uint c = bx + lx;
+    if (r < m && c < C) {
+        tile[ly][lx] = float16_t(F32(arg(0) + 4u * (uint64_t(r) * C)).v[c]);
+    }
+    barrier();
+
+    uint c2 = bx + ly;
+    uint r2 = by + lx;
+    if (c2 < C && r2 < m) {
+        F16(arg(1) + 2u * (uint64_t(c2) * row_stride_u16)).v[r2] = tile[lx][ly];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Zero-transpose SwiGLU directly between ANE FP16 surfaces:
+//   dst[c, r] = fp16(silu(float(gate[c, r])) * float(up[up_ch_offset + c, r]))
+// Handles both fused [gate; up] (`gate == up`, `up_ch_offset == ff`) and
+// split gate/up surfaces (`up_ch_offset == 0`).
+// Buffers: 0 gate_surf, 1 up_surf, 2 dst_surf.
+// Params: 3 gate_stride_u16, 4 up_stride_u16, 5 up_ch_offset, 6 dst_stride_u16.
+// Grid::Threads { grid: (m, ff, 1), threadgroup: (32, 8, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_swiglu_f16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint r = thread_position_in_grid.x;
+    uint c = thread_position_in_grid.y;
+    uint gate_stride_u16 = arg_u32(3);
+    uint up_stride_u16 = arg_u32(4);
+    uint up_ch_offset = arg_u32(5);
+    uint dst_stride_u16 = arg_u32(6);
+
+    float g = float(F16(arg(0) + 2u * (uint64_t(c) * gate_stride_u16)).v[r]);
+    float u = float(F16(arg(1) + 2u * ((uint64_t(up_ch_offset) + uint64_t(c)) * uint64_t(up_stride_u16))).v[r]);
+    float y = (g / (1.0 + exp(-g))) * u;
+    F16(arg(2) + 2u * (uint64_t(c) * dst_stride_u16)).v[r] = float16_t(y);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Zero-transpose GELU-ERF directly between ANE FP16 surfaces:
+//   dst[c, r] = fp16(0.5 * x * (1 + erf(x / sqrt(2))))
+// Uses the Abramowitz & Stegun erf rational approximation matching
+// `src/inkling2/vision.rs::gelu_erf` (max error < 1.5e-7).
+// Buffers: 0 src_surf, 1 dst_surf.
+// Params: 2 src_stride_u16, 3 dst_stride_u16.
+// Grid::Threads { grid: (m, C, 1), threadgroup: (32, 8, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_gelu_erf_f16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint r = thread_position_in_grid.x;
+    uint c = thread_position_in_grid.y;
+    uint src_stride_u16 = arg_u32(2);
+    uint dst_stride_u16 = arg_u32(3);
+
+    float x = float(F16(arg(0) + 2u * (uint64_t(c) * src_stride_u16)).v[r]);
+    float z = x * 0.7071067811865475;
+    float sgn = (z < 0.0) ? -1.0 : 1.0;
+    float a = abs(z);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = t * (0.254829592
+        + t * (-0.284496736
+        + t * (1.421413741
+        + t * (-1.453152027 + t * 1.061405429))));
+    float erf_val = sgn * (1.0 - poly * exp(-a * a));
+    float y = 0.5 * x * (1.0 + erf_val);
+    F16(arg(1) + 2u * (uint64_t(c) * dst_stride_u16)).v[r] = float16_t(y);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Unpack a contiguous channel slice `ch_offset..ch_offset + out_c` from an ANE
+// 64B-row-strided FP16 surface [1, total_c, 1, chunk_m] into row-major F32
+// [m, out_c]. Setting `ch_offset == 0` handles single outputs; nonzero offsets
+// unpack fused ANE projections ([qkv; gate], [q; k; v]) into separate tensors.
+// 16x16 shared-memory tiled transpose for coalesced reads and writes.
+// Buffers: 0 src (FP16 surface), 1 dst (F32 [m, out_c]).
+// Params: 2 m, 3 out_c, 4 src_stride_u16, 5 ch_offset.
+// Grid::Threadgroups { groups: (ceil(m/16), ceil(out_c/16), 1), threadgroup: (16, 16, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_unpack_f16_to_f32
+shared float tile[16][17];
+
+void main() {
+    uint m = arg_u32(2);
+    uint out_c = arg_u32(3);
+    uint src_stride_u16 = arg_u32(4);
+    uint ch_offset = arg_u32(5);
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint br = threadgroup_position_in_grid.x * 16u;
+    uint bc = threadgroup_position_in_grid.y * 16u;
+
+    uint r = br + lx;
+    uint c = bc + ly;
+    if (c < out_c && r < m) {
+        tile[ly][lx] =
+            float(F16(arg(0) + 2u * ((uint64_t(ch_offset) + uint64_t(c)) * uint64_t(src_stride_u16))).v[r]);
+    }
+    barrier();
+
+    uint c2 = bc + lx;
+    uint r2 = br + ly;
+    if (r2 < m && c2 < out_c) {
+        F32(arg(1) + 4u * (uint64_t(r2) * out_c)).v[c2] = tile[lx][ly];
+    }
+}
+#endif

@@ -1,0 +1,891 @@
+use super::*;
+use crate::ane::{
+    DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17, build_sections_from_hwx, hwx_chip_family,
+};
+
+// ---------------------------------------------------------------------------
+// Independent Rust port of drivers/accel/ane/ane_h16_hwx.c + ane_h16_tasks.h
+// structural, container, relocation, and DMA-bounds validation.
+// ---------------------------------------------------------------------------
+
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+fn fixed_name(b: &[u8], off: usize, width: usize) -> &str {
+    let raw = &b[off..off + width];
+    let nul = raw.iter().position(|&x| x == 0).expect("missing NUL");
+    assert!(raw[nul..].iter().all(|&x| x == 0), "non-zero padding after NUL");
+    std::str::from_utf8(&raw[..nul]).unwrap()
+}
+
+fn check_disjoint(ranges: &[(u64, u64)], min_start: u64, max_end: Option<u64>) {
+    for &(s, sz) in ranges {
+        assert!(sz > 0, "empty range at {s:#x}");
+        assert!(s >= min_start, "range {s:#x} < min {min_start:#x}");
+        let end = s.checked_add(sz).expect("range overflow");
+        if let Some(cap) = max_end {
+            assert!(end <= cap, "range [{s:#x}, {end:#x}) exceeds {cap:#x}");
+        }
+    }
+    for i in 0..ranges.len() {
+        let (s0, z0) = ranges[i];
+        let e0 = s0 + z0;
+        for &(s1, z1) in &ranges[i + 1..] {
+            let e1 = s1 + z1;
+            assert!(
+                e0 <= s1 || e1 <= s0,
+                "overlapping ranges [{s0:#x}, {e0:#x}) and [{s1:#x}, {e1:#x})"
+            );
+        }
+    }
+}
+
+fn dma_index(addr: u32) -> Option<usize> {
+    if addr < 0x5c {
+        Some((addr / 4) as usize)
+    } else if (0x4d00..0x4e44).contains(&addr) {
+        Some(23 + ((addr - 0x4d00) / 4) as usize)
+    } else if (0x5100..0x5154).contains(&addr) {
+        Some(104 + ((addr - 0x5100) / 4) as usize)
+    } else if (0x5500..0x5620).contains(&addr) {
+        Some(125 + ((addr - 0x5500) / 4) as usize)
+    } else {
+        None
+    }
+}
+
+fn dma_base_idx(addr: u32) -> Option<usize> {
+    match addr {
+        0x4d10 => Some(0),
+        0x4d28 => Some(1),
+        0x5108 => Some(2),
+        0x5510 => Some(3),
+        0x5618 => Some(4),
+        _ => None,
+    }
+}
+
+fn dma_is_base_word(addr: u32) -> bool {
+    matches!(addr & !4, 0x4d10 | 0x4d28 | 0x5108 | 0x5510 | 0x5618)
+}
+
+fn dma_modelled(addr: u32) -> bool {
+    (0x4d00..=0x4d3c).contains(&addr)
+        || addr == 0x4d68
+        || addr == 0x4d6c
+        || addr == 0x5100
+        || addr == 0x5104
+        || (0x5108..=0x511c).contains(&addr)
+        || addr == 0x5138
+        || addr == 0x5500
+        || addr == 0x5504
+        || (0x5510..=0x55dc).contains(&addr)
+        || (0x5610..=0x561c).contains(&addr)
+}
+
+fn dma_config(addr: u32) -> bool {
+    addr == 0x4d00
+        || addr == 0x4d04
+        || addr == 0x5100
+        || (0x5520..=0x555c).contains(&addr)
+}
+
+fn dma_config_on(addr: u32, w: u32) -> bool {
+    w != 0 && !((0x5520..=0x555c).contains(&addr) && (w & 0xffff) == 0x20)
+}
+
+fn record_count(h: u32) -> usize {
+    if (h & (1 << 31)) != 0 {
+        1 + ((h >> 15) & 0xffff).count_ones() as usize
+    } else {
+        (((h >> 15) & 0x3f) as usize) + 1
+    }
+}
+
+fn record_addr(h: u32, i: usize) -> u32 {
+    let base = h & 0x7fff;
+    if (h & (1 << 31)) == 0 || i == 0 {
+        return (base + i as u32) * 4;
+    }
+    let mask = (h >> 15) & 0xffff;
+    let mut rem = i;
+    for bit in 0..16u32 {
+        if (mask & (1 << bit)) != 0 {
+            rem -= 1;
+            if rem == 0 {
+                return (base + bit + 1) * 4;
+            }
+        }
+    }
+    unreachable!("record_addr index out of bounds")
+}
+
+/// Validates an emitted `.hwx` against every structural rule in
+/// `drivers/accel/ane/ane_h16_hwx.c` and `ane_h16_tasks.h`.
+fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
+    assert!(hwx.len() >= 32 && hwx.len() <= MAX_HWX_BYTES);
+    assert_eq!(rd_u32(hwx, 0x00), 0xbeefface);
+    assert_eq!(rd_u32(hwx, 0x04), 0x80);
+    assert_eq!(rd_u32(hwx, 0x08), expected_target.cpu_subtype());
+    assert_eq!(rd_u32(hwx, 0x0c), 2);
+    let ncmds = rd_u32(hwx, 0x10) as usize;
+    let sizeofcmds = rd_u32(hwx, 0x14) as usize;
+    assert_eq!(rd_u32(hwx, 0x18), 0x200000);
+    assert_eq!(rd_u32(hwx, 0x1c), 0);
+    assert!((1..=64).contains(&ncmds));
+    let cmd_end = 32 + sizeofcmds;
+    assert!(cmd_end <= hwx.len());
+
+    #[derive(Clone, Copy, Default)]
+    struct Sect {
+        vm: u64,
+        size: u64,
+        offset: u32,
+        reloff: u32,
+        nreloc: u32,
+        ordinal: u32,
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Surf {
+        sect: Sect,
+        alloc: u64,
+        dir: u32,
+    }
+
+    let mut vm_ranges = Vec::new();
+    let mut sect_vm_ranges = Vec::new();
+    let mut file_ranges = Vec::new();
+    let mut all_sects = Vec::new();
+    let mut guard = false;
+    let mut scratch: Option<(Sect, u64)> = None;
+    let mut text = Sect::default();
+    let mut constants = Sect::default();
+    let mut kernel = Sect::default();
+    let mut surfaces: Vec<Surf> = Vec::new();
+    let mut symtab = None;
+    let mut refs = Vec::new();
+    let mut tensors = Vec::new();
+    let mut prog_off = None;
+
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(hwx, pos);
+        let len = rd_u32(hwx, pos + 4) as usize;
+        assert!(len >= 8 && len.is_multiple_of(8) && pos + len <= cmd_end);
+        match cmd {
+            0x19 => {
+                let seg = fixed_name(hwx, pos + 8, 16);
+                let vm = rd_u64(hwx, pos + 24);
+                let size = rd_u64(hwx, pos + 32);
+                let file = rd_u64(hwx, pos + 40);
+                let filesz = rd_u64(hwx, pos + 48);
+                let maxprot = rd_u32(hwx, pos + 56);
+                let prot = rd_u32(hwx, pos + 60);
+                let nsects = rd_u32(hwx, pos + 64) as usize;
+                let flags = rd_u32(hwx, pos + 68);
+                assert_eq!(len, 72 + nsects * 80);
+                assert_eq!(maxprot, prot);
+                vm_ranges.push((vm, size));
+
+                if seg == "__PAGEZERO" {
+                    assert!(
+                        !guard && vm == 0 && size == 0x4000 && file == 0 && filesz == 0
+                    );
+                    assert_eq!(prot, 0);
+                    assert_eq!(nsects, 0);
+                    assert_eq!(flags, 4);
+                    guard = true;
+                } else {
+                    if seg == "__DATA" {
+                        assert_eq!(file, 0);
+                        assert_eq!(filesz, 0);
+                        assert_eq!(vm % 0x4000, 0);
+                        assert_eq!(size % 0x4000, 0);
+                        assert_eq!(prot, 3);
+                        assert_eq!(nsects, 1);
+                        assert!(size <= MAX_SEGMENT_VM_BYTES as u64);
+                        assert_eq!(flags, 4);
+                    } else if seg == "__FVMLIB" {
+                        assert_eq!(file, 0);
+                        assert_eq!(filesz, 0);
+                        assert_eq!(vm % 0x4000, 0);
+                        assert_eq!(size % 0x4000, 0);
+                        assert_eq!(nsects, 1);
+                        assert!(size <= MAX_SEGMENT_VM_BYTES as u64);
+                        assert_eq!(flags, 6);
+                        assert!(prot == 1 || prot == 2);
+                    } else {
+                        assert!(filesz > 0 && filesz <= size);
+                        assert!(size <= MAX_SEGMENT_VM_BYTES as u64);
+                        assert_eq!(vm % 0x4000, 0);
+                        assert_eq!(file % 0x4000, 0);
+                        file_ranges.push((file, filesz));
+                        if seg == "__TEXT" {
+                            assert_eq!(prot, 5);
+                            assert_eq!(nsects, 2);
+                            assert_eq!(flags, if scratch.is_some() { 4 } else { 0 });
+                        } else if seg == "__KERN_0" {
+                            assert_eq!(prot, 1);
+                            assert_eq!(nsects, 1);
+                            assert_eq!(flags, 4);
+                        } else {
+                            panic!("unexpected segment {seg}");
+                        }
+                    }
+
+                    for si in 0..nsects {
+                        let s = pos + 72 + si * 80;
+                        let sname = fixed_name(hwx, s, 16);
+                        assert_eq!(&hwx[s + 16..s + 32], &hwx[pos + 8..pos + 24]);
+                        let sect = Sect {
+                            vm: rd_u64(hwx, s + 32),
+                            size: rd_u64(hwx, s + 40),
+                            offset: rd_u32(hwx, s + 48),
+                            reloff: rd_u32(hwx, s + 56),
+                            nreloc: rd_u32(hwx, s + 60),
+                            ordinal: (all_sects.len() + 1) as u32,
+                        };
+                        let align = rd_u32(hwx, s + 52);
+                        let sflags = rd_u32(hwx, s + 64);
+                        assert!(hwx[s + 68..s + 80].iter().all(|&x| x == 0));
+                        assert!(align <= 31);
+                        assert_eq!(sect.vm % (1u64 << align), 0);
+                        assert!(sect.vm >= vm && sect.vm - vm + sect.size <= size);
+                        sect_vm_ranges.push((sect.vm, sect.size));
+
+                        if seg == "__DATA" {
+                            assert_eq!(sname, "__bss");
+                            assert_eq!(sect.offset, 0);
+                            assert_eq!(sect.reloff, 0);
+                            assert_eq!(sect.nreloc, 0);
+                            assert_eq!(sect.vm, vm);
+                            assert_eq!(sflags, 0x25);
+                            scratch = Some((sect, size));
+                        } else if seg == "__FVMLIB" {
+                            assert_eq!(sect.offset, 0);
+                            assert_eq!(sect.reloff, 0);
+                            assert_eq!(sect.nreloc, 0);
+                            assert_eq!(sect.vm, vm);
+                            if prot == 1 {
+                                assert_eq!(sname, "__const");
+                                assert_eq!(sflags, 0x21);
+                            } else {
+                                assert_eq!(sname, "__data");
+                                assert_eq!(sflags, 0x23);
+                            }
+                            surfaces.push(Surf { sect, alloc: size, dir: prot });
+                        } else {
+                            assert!(u64::from(sect.offset) >= file);
+                            assert_eq!(u64::from(sect.offset) % (1u64 << align), 0);
+                            assert_eq!(u64::from(sect.offset) - file, sect.vm - vm);
+                            assert!(
+                                u64::from(sect.offset) - file + sect.size <= filesz
+                            );
+                            if seg == "__TEXT" && sname == "__text" {
+                                assert_eq!(
+                                    sflags,
+                                    if sect.nreloc > 0 { 0x128 } else { 0x28 }
+                                );
+                                if sect.nreloc > 0 {
+                                    file_ranges.push((
+                                        u64::from(sect.reloff),
+                                        u64::from(sect.nreloc) * 8,
+                                    ));
+                                }
+                                text = sect;
+                            } else if seg == "__TEXT" && sname == "__const" {
+                                assert_eq!(sflags, 0x26);
+                                constants = sect;
+                            } else if seg == "__KERN_0" && sname == "__kern_0" {
+                                assert_eq!(sflags, 0x26);
+                                assert_eq!(sect.vm % 64, 0);
+                                kernel = sect;
+                            } else {
+                                panic!("unexpected section {seg},{sname}");
+                            }
+                        }
+                        all_sects.push(sect);
+                    }
+                }
+            }
+            2 => {
+                assert_eq!(len, 24);
+                symtab = Some((
+                    rd_u32(hwx, pos + 8),
+                    rd_u32(hwx, pos + 12),
+                    rd_u32(hwx, pos + 16),
+                    rd_u32(hwx, pos + 20),
+                ));
+            }
+            4 => match rd_u32(hwx, pos + 8) {
+                3 => tensors.push(pos),
+                4 => prog_off = Some(pos),
+                other => panic!("unexpected descriptor subtype {other}"),
+            },
+            0x40 => {
+                assert_eq!(len, 32);
+                refs.push(pos);
+            }
+            8 => {
+                let nul = hwx[pos + 8..pos + len].iter().position(|&b| b == 0).unwrap();
+                assert!(hwx[pos + 8 + nul..pos + len].iter().all(|&b| b == 0));
+            }
+            other => panic!("unexpected load command {other:#x}"),
+        }
+        pos += len;
+    }
+    assert_eq!(pos, cmd_end);
+    assert!(guard && text.size > 0 && constants.size > 0 && kernel.size > 0);
+    assert_eq!(surfaces.len(), 2);
+    assert_eq!(refs.len(), 2);
+    assert_eq!(tensors.len(), 2);
+
+    // Symtab, buffer-ref, and tensor descriptor checks (hwx_tensor + hwx_symbols)
+    let (symoff, nsyms, stroff, strsize) = symtab.expect("missing LC_SYMTAB");
+    assert_eq!(nsyms, 2);
+    assert_eq!(hwx[stroff as usize], 0);
+    file_ranges.push((u64::from(symoff), u64::from(nsyms) * 16));
+    file_ranges.push((u64::from(stroff), u64::from(strsize)));
+
+    for (i, surf) in surfaces.iter().enumerate() {
+        let rpos = refs[i];
+        assert_eq!(rd_u64(hwx, rpos + 8), 0x18);
+        assert_eq!(rd_u64(hwx, rpos + 0x10), surf.sect.vm);
+        let rname = fixed_name(hwx, rpos + 0x18, 8);
+
+        let tpos = tensors[i];
+        let tlen = rd_u32(hwx, tpos + 4) as usize;
+        assert!((0xd48..=0x4000).contains(&tlen));
+        assert_eq!(rd_u32(hwx, tpos + 0x0c), 0x34a);
+        assert_eq!(rd_u32(hwx, tpos + 0x10), 3);
+        assert_eq!(rd_u32(hwx, tpos + 0x14), surf.dir);
+        assert_eq!(rd_u32(hwx, tpos + 0x18), 0xd38);
+        assert_eq!(rd_u32(hwx, tpos + 0x20), 0xd3d);
+        assert_eq!(rd_u32(hwx, tpos + 0x24), 5);
+        assert_eq!(rd_u32(hwx, tpos + 0x38), 1);
+        assert_eq!(rd_u64(hwx, tpos + 0x68), 2);
+        assert_eq!(rd_u32(hwx, tpos + 0x78), 1);
+        let batch = rd_u64(hwx, tpos + 0x50);
+        let plane = rd_u64(hwx, tpos + 0x58);
+        let row = rd_u64(hwx, tpos + 0x60);
+        assert_eq!(rd_u64(hwx, tpos + 0x70), batch);
+        assert_eq!(rd_u64(hwx, tpos + 0x80), batch);
+        assert!(row >= u64::from(rd_u32(hwx, tpos + 0x34)) * 2);
+        assert!(plane >= u64::from(rd_u32(hwx, tpos + 0x30)) * row);
+        assert!(batch >= u64::from(rd_u32(hwx, tpos + 0x2c)) * plane);
+        assert!(u64::from(rd_u32(hwx, tpos + 0x28)) * batch <= surf.sect.size);
+        assert_eq!(&hwx[tpos + 0xd38..tpos + 0xd3d], b"main\0");
+        let shortoff = rd_u32(hwx, tpos + 0x7c) as usize;
+        let sym_end = hwx[tpos + 0xd3d..tpos + tlen]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("unterminated tensor symbol");
+        assert_eq!(shortoff, 0xd3d + sym_end + 1);
+        let short_end = hwx[tpos + shortoff..tpos + tlen]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("unterminated tensor short name");
+        let tname =
+            std::str::from_utf8(&hwx[tpos + shortoff..tpos + shortoff + short_end])
+                .unwrap();
+        assert_eq!(tname, rname);
+        assert!(
+            hwx[tpos + shortoff + short_end + 1..tpos + tlen].iter().all(|&b| b == 0)
+        );
+
+        // Corresponding symbol entry in LC_SYMTAB
+        let spos = symoff as usize + i * 16;
+        let strx = rd_u32(hwx, spos) as usize;
+        assert_eq!(hwx[spos + 4] & !1, 0x0e);
+        assert_eq!(u32::from(hwx[spos + 5]), surf.sect.ordinal);
+        assert_eq!(rd_u64(hwx, spos + 8), surf.sect.vm);
+        let sname_end = hwx[stroff as usize + strx..stroff as usize + strsize as usize]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap();
+        let sname = std::str::from_utf8(
+            &hwx[stroff as usize + strx..stroff as usize + strx + sname_end],
+        )
+        .unwrap();
+        assert_eq!(sname, rname);
+    }
+
+    check_disjoint(&vm_ranges, 0, None);
+    check_disjoint(&sect_vm_ranges, 0, None);
+    check_disjoint(&file_ranges, cmd_end as u64, Some(hwx.len() as u64));
+
+    // Program descriptor exact check
+    let poff = prog_off.expect("missing program descriptor");
+    if let Some((sc, _)) = scratch {
+        assert_eq!(rd_u32(hwx, poff + 4), 0x8c0);
+        assert_eq!(rd_u32(hwx, poff + 0x0c), 0x22a);
+        assert_eq!(rd_u64(hwx, poff + 0x40), sc.vm);
+        assert_eq!(rd_u32(hwx, poff + 0x858), sc.size as u32);
+        assert_eq!(rd_u32(hwx, poff + 0x870), 4);
+        assert_eq!(rd_u32(hwx, poff + 0x8a0), 0x461c_4000);
+        assert_eq!(&hwx[poff + 0x8b8..poff + 0x8bd], b"main\0");
+    } else {
+        assert_eq!(rd_u32(hwx, poff + 4), 0x8a0);
+        assert_eq!(rd_u32(hwx, poff + 0x0c), 0x222);
+        assert_eq!(rd_u32(hwx, poff + 0x870), 2);
+        assert_eq!(rd_u32(hwx, poff + 0x880), 0x461c_4000);
+        assert_eq!(&hwx[poff + 0x898..poff + 0x89d], b"main\0");
+    }
+    assert_eq!(rd_u64(hwx, poff + 0x10), text.vm);
+    assert_eq!(rd_u64(hwx, poff + 0x20), constants.vm);
+    assert_eq!(rd_u64(hwx, poff + 0x70), surfaces[0].sect.vm);
+    assert_eq!(rd_u64(hwx, poff + 0x80), surfaces[1].sect.vm);
+    assert_eq!(rd_u64(hwx, poff + 0x90), kernel.vm);
+    assert_eq!(rd_u64(hwx, poff + 0x810), text.vm);
+    assert_eq!(rd_u32(hwx, poff + 0x820), 4);
+    assert_eq!(u64::from(rd_u32(hwx, poff + 0x824)) * 4, text.size);
+    let expected_tasks = rd_u32(hwx, poff + 0x830);
+    let expected_records = rd_u32(hwx, poff + 0x860);
+    assert_eq!(rd_u32(hwx, poff + 0x868), 4);
+
+    // Task stream + relocation + DMA bounds validation (ane_h16_tasks.h)
+    let text_bytes =
+        &hwx[text.offset as usize..text.offset as usize + text.size as usize];
+    let prologue = rd_u32(text_bytes, 0);
+    assert_eq!(prologue, expected_target.profile().default_prologue);
+    assert!(text_bytes[4..16].iter().all(|&b| b == 0));
+
+    let mut bound = [0u64; 64];
+    if let Some((sc, sc_vm)) = scratch {
+        bound[3] = sc.size.min(sc_vm);
+    }
+    bound[6] = surfaces[0].alloc;
+    bound[7] = surfaces[1].alloc;
+    bound[8] = kernel.size;
+
+    let mut payload_sites = vec![false; text_bytes.len() / 4];
+    let mut tpos = 16usize;
+    let mut task_count = 0u32;
+    let mut expected_relocs = 0u32;
+    let mut record_limit = 0u32;
+    let mut final_end = 0usize;
+
+    while tpos < text_bytes.len() {
+        let w0 = rd_u32(text_bytes, tpos);
+        let words = ((w0 >> 16) & 0x7ff) as usize;
+        assert!(words >= 9, "task words {words} < 9");
+        let end = tpos + words * 4;
+        assert!(end <= text_bytes.len());
+        let w8 = rd_u32(text_bytes, tpos + 32);
+        let hdr_words = if (w8 & 3) == 3 { 10 } else { 9 };
+        let rec_start = tpos + hdr_words * 4;
+        record_limit += ((end - rec_start) / 8) as u32;
+
+        // Per-task DMA state (reset defaults from ane_hx_dma_defaults)
+        let mut img = [0u32; 197];
+        img[dma_index(0x0c).unwrap()] = 16;
+        img[dma_index(0x1c).unwrap()] = 16;
+        img[dma_index(0x40).unwrap()] = 3;
+        for s in 0..16 {
+            img[dma_index(0x55a0 + 4 * s).unwrap()] = 64;
+        }
+        let mut set = [false; 197];
+        let mut offsets = [0u64; 5];
+        let mut slots = [0u8; 5];
+        let mut written = 0u8;
+
+        let mut rec = rec_start;
+        while rec < end {
+            let h = rd_u32(text_bytes, rec);
+            let cnt = record_count(h);
+            let reloc = (h & (1 << 31)) == 0 && (h & (1 << 29)) != 0;
+            let slot = ((h >> 23) & 0x3f) as u8;
+            let first = (h & 0x7fff) * 4;
+            rec += 4;
+            assert!(cnt <= (end - rec) / 4);
+            if (h & (1 << 31)) == 0 {
+                assert_eq!(h & ((1 << 21) | (1 << 22) | (1 << 30)), 0);
+                if !reloc {
+                    assert_eq!(slot, 0);
+                }
+            }
+            if reloc && cnt == 2 && dma_is_base_word(first) && (first & 4) == 0 {
+                let b = dma_base_idx(first).unwrap();
+                let off = u64::from(rd_u32(text_bytes, rec))
+                    | (u64::from(rd_u32(text_bytes, rec + 4)) << 32);
+                offsets[b] = off;
+                slots[b] = slot;
+                written |= 1 << b;
+            } else if reloc {
+                assert_eq!(slot, 4);
+                for i in 0..cnt {
+                    let a = first + 4 * i as u32;
+                    let w = rd_u32(text_bytes, rec + 4 * i);
+                    assert!(dma_config(a) && dma_config_on(a, w));
+                }
+            }
+            for i in 0..cnt {
+                let a = record_addr(h, i);
+                assert!(is_allowed_reg_word((a / 4) as usize));
+                payload_sites[(rec + 4 * i) / 4] = true;
+                let w = rd_u32(text_bytes, rec + 4 * i);
+                if !reloc {
+                    assert!(!dma_is_base_word(a));
+                }
+                if let Some(idx) = dma_index(a) {
+                    if set[idx] {
+                        assert_eq!(img[idx], w);
+                    }
+                    set[idx] = true;
+                    img[idx] = w;
+                }
+            }
+            rec += cnt * 4;
+        }
+        assert_eq!(rec, end);
+
+        // DMA image & bounds checks (ane_hx_dma_image_check / enabled_check / fits)
+        for i in 23..197 {
+            let addr = if i < 104 {
+                0x4d00 + (i - 23) as u32 * 4
+            } else if i < 125 {
+                0x5100 + (i - 104) as u32 * 4
+            } else {
+                0x5500 + (i - 125) as u32 * 4
+            };
+            if img[i] != 0 {
+                assert!(dma_modelled(addr), "unmodelled DMA reg {addr:#x} non-zero");
+            }
+        }
+        assert_eq!(img[dma_index(0x4d08).unwrap()] & !0xff, 0);
+        assert_eq!(img[dma_index(0x4d68).unwrap()] & !0x0f00_3031, 0);
+        assert_eq!(img[dma_index(0x5138).unwrap()] & !0x0f30_3031, 0);
+        assert!((img[dma_index(0x40).unwrap()] & 7) <= 5);
+
+        // Input tile extent (base 0 = 0x4d10) when DMA-backed
+        if (written & (1 << 0)) != 0 {
+            let in_w = img[dma_index(0x04).unwrap()] as u64;
+            let in_h = img[dma_index(0x08).unwrap()] as u64;
+            let in_c = img[dma_index(0x0c).unwrap()] as u64;
+            let in_rs = img[dma_index(0x4d18).unwrap()] as u64;
+            let in_ps = img[dma_index(0x4d1c).unwrap()] as u64;
+            let in_ext = in_w * 2 + (in_h - 1) * in_rs + (in_c - 1) * in_ps;
+            let in_last = (offsets[0] + in_ext + 63) & !63;
+            assert!(in_last <= bound[slots[0] as usize], "input DMA out of bounds");
+        }
+
+        // Output tile extent (base 2 = 0x5108) when DMA-backed
+        if (written & (1 << 2)) != 0 {
+            let out_w = img[dma_index(0x14).unwrap()] as u64;
+            let out_h = img[dma_index(0x18).unwrap()] as u64;
+            let out_c = img[dma_index(0x1c).unwrap()] as u64;
+            let out_rs = img[dma_index(0x5110).unwrap()] as u64;
+            let out_ps = img[dma_index(0x5114).unwrap()] as u64;
+            let out_ext = out_w * 2 + (out_h - 1) * out_rs + (out_c - 1) * out_ps;
+            let out_last = (offsets[2] + out_ext + 63) & !63;
+            assert!(out_last <= bound[slots[2] as usize], "output DMA out of bounds");
+        }
+
+        // Kernel DMA extent (base 3 = 0x5510)
+        if (written & (1 << 3)) != 0 {
+            expected_relocs += 1;
+            let mut lanes = 0u64;
+            for s in 0..16 {
+                let sz = u64::from(img[dma_index(0x55a0 + 4 * s).unwrap()]);
+                assert!(sz > 0);
+                lanes = lanes.max(u64::from(img[dma_index(0x5560 + 4 * s).unwrap()]) + sz);
+            }
+            let kern_last = (offsets[3] + lanes + 63) & !63;
+            assert!(
+                kern_last <= bound[slots[3] as usize],
+                "kernel DMA out of bounds: {kern_last} > {}",
+                bound[slots[3] as usize]
+            );
+        }
+
+        // Standalone LUT DMA extent (base 4 = 0x5618)
+        if (written & (1 << 4)) != 0 {
+            expected_relocs += 1;
+            let lut_sz = u64::from(img[dma_index(0x5614).unwrap()]);
+            assert_eq!(lut_sz, 128);
+            let lut_last = (offsets[4] + lut_sz + 63) & !63;
+            assert!(
+                lut_last <= bound[slots[4] as usize],
+                "LUT DMA out of bounds: {lut_last} > {}",
+                bound[slots[4] as usize]
+            );
+        }
+
+        task_count += 1;
+        final_end = end;
+        let next = if end == text_bytes.len() { end } else { align_up(end, 16) };
+        assert!(text_bytes[end..next].iter().all(|&b| b == 0));
+        tpos = next;
+    }
+
+    assert_eq!(task_count, expected_tasks);
+    assert!(expected_records >= 1 && expected_records <= record_limit);
+    if expected_target.profile().require_tight_end {
+        assert_eq!(final_end, text_bytes.len(), "H16 requires tight task stream end");
+    }
+
+    // Relocations check
+    assert_eq!(text.nreloc, expected_relocs);
+    let mut seen_reloc = vec![false; text_bytes.len() / 4];
+    for i in 0..text.nreloc as usize {
+        let roff = text.reloff as usize + i * 8;
+        let patch = rd_u32(hwx, roff) as usize;
+        let info = rd_u32(hwx, roff + 4);
+        assert!(patch.is_multiple_of(4) && patch + 4 <= text_bytes.len());
+        assert_eq!(info >> 24, 7);
+        assert_eq!(info & 0x00ff_ffff, kernel.ordinal);
+        assert!(!seen_reloc[patch / 4]);
+        seen_reloc[patch / 4] = true;
+        assert!(payload_sites[patch / 4], "relocation outside record payload");
+        let addend = u64::from(rd_u32(text_bytes, patch));
+        assert!(addend < kernel.size, "relocation addend {addend} >= kernel size");
+    }
+
+    // Also verify build_sections_from_hwx() accepts the container cleanly.
+    assert_eq!(hwx_chip_family(hwx).unwrap(), expected_target.chip_family());
+    let secs = build_sections_from_hwx(hwx).expect("build_sections_from_hwx failed");
+    assert_eq!(rd_u32(&secs.text_properties, 0x0c), expected_tasks);
+    assert_eq!(rd_u64(&secs.text_properties, 0x20), text.size);
+}
+
+#[test]
+fn surface_pack_unpack_roundtrip() {
+    let (m, c) = (37, 19);
+    let src: Vec<u16> = (0..m * c).map(|i| ((i * 257 + 13) & 0x7bff) as u16).collect();
+    let mut buf = vec![0xaau8; surface_alloc_bytes(c, m)];
+    pack_fp16_surface(&src, m, c, &mut buf).unwrap();
+    // Row stride padding bytes must be zeroed.
+    let rs = surface_row_stride(m);
+    assert_eq!(rs, 128);
+    assert!(buf[2 * m..rs].iter().all(|&b| b == 0));
+    let mut dst = vec![0u16; m * c];
+    unpack_fp16_surface(&buf, m, c, &mut dst).unwrap();
+    assert_eq!(dst, src);
+}
+
+#[test]
+fn compile_linear_fp16_small_vit_and_qwen_shapes() {
+    let shapes = [
+        (32, 64, 64, false),
+        (32, 64, 64, true),
+        (32, 64, 1, true), // scalar bias edge case
+        (256, 1024, 4096, true),
+        (256, 4096, 1024, false),
+        (256, 2560, 9216, false),
+        (256, 9216, 2560, false),
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, k, n, with_bias) in &shapes {
+            let weights = vec![0x3800u16; n * k];
+            let bias = with_bias.then(|| vec![0x3400u16; n]);
+            let compiled =
+                compile_linear_fp16(chip, m, k, n, &weights, bias.as_deref()).unwrap();
+            assert_eq!(compiled.target, target);
+            assert_eq!(compiled.quant, LinearQuant::Fp16);
+            assert_eq!(compiled.slices.iter().sum::<usize>(), n);
+            assert!(compiled.hwx.len() <= MAX_HWX_BYTES);
+            validate_hwx_like_kernel(&compiled.hwx, target);
+        }
+    }
+}
+
+#[test]
+fn compile_linear_int8_and_int4_small_vit_and_qwen_shapes() {
+    let shapes = [
+        (32, 64, 64, true),
+        (256, 1024, 4096, true),
+        (256, 4096, 1024, false),
+        (256, 2560, 9216, false),
+        (256, 9216, 2560, false),
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, k, n, with_bias) in &shapes {
+            let scales = vec![0.025f32; n];
+            let bias = with_bias.then(|| vec![0x3400u16; n]);
+
+            let codes_i8 = vec![3i8; n * k];
+            let c8 =
+                compile_linear_int8(chip, m, k, n, &codes_i8, &scales, bias.as_deref())
+                    .unwrap();
+            assert_eq!(c8.slices.iter().sum::<usize>(), n);
+            validate_hwx_like_kernel(&c8.hwx, target);
+
+            let codes_i4 = vec![-3i8; n * k];
+            let c4 =
+                compile_linear_int4(chip, m, k, n, &codes_i4, &scales, bias.as_deref())
+                    .unwrap();
+            assert_eq!(c4.slices.iter().sum::<usize>(), n);
+            validate_hwx_like_kernel(&c4.hwx, target);
+
+            // INT4 kernel should be dramatically smaller than INT8 for large shapes.
+            if n * k >= 1024 * 4096 {
+                assert!(c4.kernel_bytes * 3 < c8.kernel_bytes * 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn quantize_per_channel_bounds_and_accuracy() {
+    let (n, k) = (8, 64);
+    let weights: Vec<f32> =
+        (0..n * k).map(|i| (((i % 29) as f32) - 14.0) * 0.05).collect();
+    let (c8, s8) = quantize_weights_per_channel_int8(&weights, n, k).unwrap();
+    let (c4, s4) = quantize_weights_per_channel_int4(&weights, n, k).unwrap();
+    assert_eq!(c8.len(), n * k);
+    assert_eq!(s8.len(), n);
+    assert_eq!(c4.len(), n * k);
+    assert_eq!(s4.len(), n);
+    for &q in &c4 {
+        assert!((-7..=7).contains(&q));
+    }
+    let mut max_err_i8 = 0.0f32;
+    let mut max_err_i4 = 0.0f32;
+    for o in 0..n {
+        for i in 0..k {
+            let w = weights[o * k + i];
+            max_err_i8 = max_err_i8.max((w - f32::from(c8[o * k + i]) * s8[o]).abs());
+            max_err_i4 = max_err_i4.max((w - f32::from(c4[o * k + i]) * s4[o]).abs());
+        }
+    }
+    assert!(max_err_i8 < 0.01);
+    assert!(max_err_i4 < 0.08);
+}
+
+#[test]
+fn compile_swiglu_ffn_small_and_qwen35_shapes() {
+    let shapes = [
+        (32, 64, 128),
+        (256, 2560, 9216), // Qwen3.5-4B full dense FFN
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, hidden, ff) in &shapes {
+            // INT4
+            let codes_g = vec![3i8; ff * hidden];
+            let codes_u = vec![-2i8; ff * hidden];
+            let codes_d = vec![2i8; hidden * ff];
+            let scales_ff = vec![0.02f32; ff];
+            let scales_h = vec![0.02f32; hidden];
+            let c4 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int4 { codes: &codes_g, scales: &scales_ff, bias: None },
+                WeightMatrix::Int4 { codes: &codes_u, scales: &scales_ff, bias: None },
+                WeightMatrix::Int4 { codes: &codes_d, scales: &scales_h, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c4.target, target);
+            assert_eq!(c4.quant, LinearQuant::Int4);
+            assert!(c4.task_count <= MAX_SPLIT_TASKS);
+            assert!(c4.l2_peak_bytes <= L2_CAPACITY_BYTES);
+            assert!(c4.scratch_bytes >= ff * surface_row_stride(m));
+            validate_hwx_like_kernel(&c4.hwx, target);
+
+            // INT8
+            let c8 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Int8 { codes: &codes_g, scales: &scales_ff, bias: None },
+                WeightMatrix::Int8 { codes: &codes_u, scales: &scales_ff, bias: None },
+                WeightMatrix::Int8 { codes: &codes_d, scales: &scales_h, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c8.quant, LinearQuant::Int8);
+            assert!(c8.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c8.hwx, target);
+
+            // FP16 (fused SiLU LUT in gate conv1x1)
+            let w_g = vec![0x3400u16; ff * hidden];
+            let w_u = vec![0x3400u16; ff * hidden];
+            let w_d = vec![0x3400u16; hidden * ff];
+            let c16 = compile_swiglu_ffn(
+                chip,
+                m,
+                hidden,
+                ff,
+                WeightMatrix::Fp16 { weights: &w_g, bias: None },
+                WeightMatrix::Fp16 { weights: &w_u, bias: None },
+                WeightMatrix::Fp16 { weights: &w_d, bias: None },
+            )
+            .unwrap();
+            assert_eq!(c16.quant, LinearQuant::Fp16);
+            assert!(c16.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c16.hwx, target);
+        }
+    }
+}
+
+#[test]
+fn compile_gelu_mlp_vit_and_projector_shapes() {
+    let shapes = [
+        (32, 64, 128, 64, true),
+        (256, 1024, 4096, 1024, true),  // Inkling2Vision ViT block MLP
+        (256, 4096, 4096, 2304, false), // Inkling2Vision 2-layer projector
+    ];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        for &(m, in_c, mid_c, out_c, with_bias) in &shapes {
+            let w_up = vec![0x3400u16; mid_c * in_c];
+            let w_dn = vec![0x3400u16; out_c * mid_c];
+            let b_up = with_bias.then(|| vec![0x3000u16; mid_c]);
+            let b_dn = with_bias.then(|| vec![0x3000u16; out_c]);
+            let c16 = compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Fp16 { weights: &w_up, bias: b_up.as_deref() },
+                WeightMatrix::Fp16 { weights: &w_dn, bias: b_dn.as_deref() },
+            )
+            .unwrap();
+            assert_eq!(c16.target, target);
+            assert_eq!(c16.quant, LinearQuant::Fp16);
+            assert!(c16.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c16.hwx, target);
+
+            // Also test quantized INT4 GELU MLP (L2-chained standalone NE GELU LUT).
+            let codes_up = vec![3i8; mid_c * in_c];
+            let codes_dn = vec![-2i8; out_c * mid_c];
+            let s_mid = vec![0.02f32; mid_c];
+            let s_out = vec![0.02f32; out_c];
+            let c4 = compile_gelu_mlp(
+                chip,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                WeightMatrix::Int4 {
+                    codes: &codes_up,
+                    scales: &s_mid,
+                    bias: b_up.as_deref(),
+                },
+                WeightMatrix::Int4 {
+                    codes: &codes_dn,
+                    scales: &s_out,
+                    bias: b_dn.as_deref(),
+                },
+            )
+            .unwrap();
+            assert_eq!(c4.quant, LinearQuant::Int4);
+            assert!(c4.task_count <= MAX_SPLIT_TASKS);
+            validate_hwx_like_kernel(&c4.hwx, target);
+        }
+    }
+}

@@ -43,6 +43,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -407,6 +408,20 @@ fn spirv_capabilities(words: &[u32]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
+/// Embedded SPIR-V bytes of a compiled Vulkan kernel, if built into this crate.
+#[cfg(test)]
+pub(crate) fn kernel_spirv(name: &str) -> Option<&'static [u8]> {
+    KERNELS.iter().find(|(kernel, _)| *kernel == name).map(|(_, bytes)| *bytes)
+}
+
+/// Whether the SPIR-V module `bytes` declares any capability in [`NEEDS_MATRIX_UNITS`].
+#[cfg(test)]
+pub(crate) fn spirv_needs_matrix_units(bytes: &[u8]) -> Result<bool> {
+    let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))
+        .context("decoding SPIR-V module")?;
+    Ok(spirv_capabilities(&words).any(|c| NEEDS_MATRIX_UNITS.contains(&c)))
+}
+
 /// The device and what lives as long as it: shared by the context, its
 /// buffers and its two threads, destroyed with the last of them.
 struct Dev {
@@ -428,6 +443,25 @@ struct Dev {
     /// VK_EXT_external_memory_host, when the device has it: buffers over host
     /// memory, without a copy.
     host_import: Option<HostImport>,
+    /// VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf, when the
+    /// device has both and reports DMA-BUF import/export support for our buffer
+    /// usage flags: zero-copy DMA-BUF buffer import/export with other DRM or
+    /// accel devices (such as `accel/ane`).
+    dma_buf: Option<DmaBufExt>,
+    /// VK_EXT_queue_family_foreign, required for queue-family ownership
+    /// transfers between Vulkan and a separate device/driver (`accel/ane`).
+    queue_family_foreign: bool,
+    /// VK_KHR_external_semaphore_fd, when the device has it: cross-device
+    /// `SYNC_FILE` / `OPAQUE_FD` semaphore import/export for in-kernel fencing.
+    ext_sem_fd: Option<ExtSemaphoreFd>,
+    /// Number of submitted Vulkan batches currently waiting on an external
+    /// semaphore (`WaitExternal`), decremented once the batch's fence completes.
+    ext_wait_in_flight: AtomicUsize,
+    /// Set once any accepted queue wait fails without confirmed completion
+    /// (e.g. a timed-out external semaphore wait); prevents Drop paths from
+    /// destroying buffers, semaphores, query pools, or command pools that the
+    /// GPU may still reference.
+    queue_unconfirmed: AtomicBool,
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
@@ -460,6 +494,38 @@ struct HostImport {
     /// `minImportedHostPointerAlignment`: the address and size of host memory
     /// a buffer is made over are multiples of it.
     alignment: usize,
+}
+
+/// How the device imports and exports DMA-BUF file descriptors.
+struct DmaBufExt {
+    fns: ash::khr::external_memory_fd::Device,
+    importable: bool,
+    exportable: bool,
+    dedicated_only: bool,
+}
+
+/// How the device imports and exports external semaphore file descriptors.
+struct ExtSemaphoreFd {
+    fns: ash::khr::external_semaphore_fd::Device,
+    sync_file_import: bool,
+    sync_file_export: bool,
+    opaque_fd_import: bool,
+    opaque_fd_export: bool,
+}
+
+/// External memory and synchronization capabilities reported by the Vulkan
+/// device, for zero-copy cross-accelerator interop (e.g. `accel/ane` <-> AGX).
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalInteropCaps {
+    pub host_memory: bool,
+    pub host_alignment: usize,
+    pub dma_buf: bool,
+    pub queue_family_foreign: bool,
+    pub external_semaphore_fd: bool,
+    pub sync_file_import: bool,
+    pub sync_file_export: bool,
+    pub opaque_fd_import: bool,
+    pub opaque_fd_export: bool,
 }
 
 // SAFETY: Vulkan handles are plain values; the queue is used by the
@@ -670,6 +736,10 @@ impl Dev {
                 && cooperative2.reductions == vk::TRUE
                 && cooperative2.per_element_operations == vk::TRUE;
             let import = has(ash::ext::external_memory_host::NAME);
+            let has_dma_buf = has(ash::khr::external_memory_fd::NAME)
+                && has(ash::ext::external_memory_dma_buf::NAME);
+            let queue_family_foreign = has(ash::ext::queue_family_foreign::NAME);
+            let has_ext_sem_fd = has(ash::khr::external_semaphore_fd::NAME);
 
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
@@ -685,6 +755,16 @@ impl Dev {
             }
             if import {
                 names.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            if has_dma_buf {
+                names.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                names.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+            }
+            if queue_family_foreign {
+                names.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+            }
+            if has_ext_sem_fd {
+                names.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
             }
             if enable_cooperative2 {
                 names.push(COOPERATIVE_MATRIX2_EXTENSION.as_ptr());
@@ -739,6 +819,61 @@ impl Dev {
             } else {
                 None
             };
+            let dma_buf = has_dma_buf.then(|| {
+                let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+                let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(usage)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let mut props = vk::ExternalBufferProperties::default();
+                instance.get_physical_device_external_buffer_properties(
+                    physical,
+                    &info,
+                    &mut props,
+                );
+                let feats = props.external_memory_properties.external_memory_features;
+                DmaBufExt {
+                    fns: ash::khr::external_memory_fd::Device::new(&instance, &device),
+                    importable: feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE),
+                    exportable: feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
+                    dedicated_only: feats
+                        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+                }
+            });
+            let ext_sem_fd = has_ext_sem_fd.then(|| {
+                let query = |handle_type: vk::ExternalSemaphoreHandleTypeFlags| {
+                    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                        .handle_type(handle_type);
+                    let mut props = vk::ExternalSemaphoreProperties::default();
+                    instance.get_physical_device_external_semaphore_properties(
+                        physical,
+                        &info,
+                        &mut props,
+                    );
+                    (
+                        props
+                            .external_semaphore_features
+                            .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE),
+                        props
+                            .external_semaphore_features
+                            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE),
+                    )
+                };
+                let (sync_file_import, sync_file_export) =
+                    query(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                let (opaque_fd_import, opaque_fd_export) =
+                    query(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+                ExtSemaphoreFd {
+                    fns: ash::khr::external_semaphore_fd::Device::new(&instance, &device),
+                    sync_file_import,
+                    sync_file_export,
+                    opaque_fd_import,
+                    opaque_fd_export,
+                }
+            });
             let priority = prioritize
                 .then(|| ash::ext::pageable_device_local_memory::Device::new(&instance, &device));
             let g16 = instance
@@ -795,6 +930,11 @@ impl Dev {
                 allocated: AtomicUsize::new(0),
                 allocations: AtomicUsize::new(0),
                 host_import,
+                dma_buf,
+                queue_family_foreign,
+                ext_sem_fd,
+                ext_wait_in_flight: AtomicUsize::new(0),
+                queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
                 cooperative_matrix_register_ops,
@@ -969,7 +1109,7 @@ impl Dev {
                 dev: self.clone(),
                 buffer,
                 memory,
-                ptr,
+                ptr: Some(ptr),
                 len,
                 reserved: requirements.size as usize,
                 address,
@@ -1079,11 +1219,274 @@ impl Dev {
                 dev: self.clone(),
                 buffer,
                 memory,
-                ptr,
+                ptr: Some(ptr),
                 len,
                 reserved: size as usize,
                 address,
                 file,
+                kept: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+    }
+
+    /// Allocates a host-visible buffer whose backing pages can be exported as a
+    /// Linux `dma-buf` file descriptor (`VK_KHR_external_memory_fd` +
+    /// `VK_EXT_external_memory_dma_buf`) for zero-copy sharing with another
+    /// device such as `accel/ane`.
+    fn new_buffer_exportable_dma_buf(
+        self: &Arc<Self>,
+        len: usize,
+        zero: bool,
+    ) -> Result<(Buffer, OwnedFd)> {
+        let ext = self.dma_buf.as_ref().ok_or_else(|| {
+            anyhow!(
+                "the Vulkan device lacks VK_KHR_external_memory_fd / \
+                 VK_EXT_external_memory_dma_buf"
+            )
+        })?;
+        ensure!(
+            ext.exportable,
+            "the Vulkan device does not support exporting DMA-BUF storage buffers"
+        );
+        let fns = &ext.fns;
+        ensure!(len > 0, "exportable dma-buf buffer of zero bytes");
+        // SAFETY: sysconf has no preconditions.
+        let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
+        let size = len.next_multiple_of(page) as u64;
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        // SAFETY: plain Vulkan calls; every error path cleans up its handles.
+        unsafe {
+            let mut ext_buf =
+                vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+            let buffer = self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::INDIRECT_BUFFER
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .push_next(&mut ext_buf),
+                None,
+            )?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut export =
+                vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(self.memory_type)
+                .push_next(&mut flags)
+                .push_next(&mut export);
+            if ext.dedicated_only {
+                alloc = alloc.push_next(&mut dedicated);
+            }
+            let memory = match self.device.allocate_memory(&alloc, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    bail!("failed to allocate {size}-byte exportable dma-buf buffer: {e}");
+                }
+            };
+            let mapped = self
+                .device
+                .bind_buffer_memory(buffer, memory, 0)
+                .and_then(|()| {
+                    self.device.map_memory(
+                        memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                });
+            let ptr = match mapped {
+                Ok(ptr) => NonNull::new(ptr).ok_or_else(|| {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    anyhow!("mapped exportable dma-buf memory is null")
+                })?,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    bail!("failed to map {size}-byte exportable dma-buf buffer: {e}");
+                }
+            };
+            let fd_raw = match fns.get_memory_fd(
+                &vk::MemoryGetFdInfoKHR::default()
+                    .memory(memory)
+                    .handle_type(handle_type),
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    bail!("vkGetMemoryFdKHR (dma-buf) failed: {e}");
+                }
+            };
+            let fd = OwnedFd::from_raw_fd(fd_raw);
+            if zero {
+                core::ptr::write_bytes(ptr.as_ptr().cast::<u8>(), 0, len);
+            }
+            let address = self.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+            );
+            self.allocated.fetch_add(requirements.size as usize, Ordering::Relaxed);
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+            let buf = Rc::new(GpuBuffer {
+                dev: self.clone(),
+                buffer,
+                memory,
+                ptr: Some(ptr),
+                len,
+                reserved: requirements.size as usize,
+                address,
+                file: None,
+                kept: Arc::new(AtomicBool::new(false)),
+            });
+            Ok((buf, fd))
+        }
+    }
+
+    /// Imports an existing Linux `dma-buf` file descriptor into Vulkan as a
+    /// zero-copy GPU buffer (`VK_KHR_external_memory_fd` +
+    /// `VK_EXT_external_memory_dma_buf`). When `map_cpu` is false, skips
+    /// `vkMapMemory` (required for read-only exported dma-bufs such as ANE
+    /// output surfaces and avoids unused CPU VMAs).
+    fn import_dma_buf(
+        self: &Arc<Self>,
+        fd: OwnedFd,
+        len: usize,
+        map_cpu: bool,
+    ) -> Result<Buffer> {
+        let ext = self.dma_buf.as_ref().ok_or_else(|| {
+            anyhow!(
+                "the Vulkan device lacks VK_KHR_external_memory_fd / \
+                 VK_EXT_external_memory_dma_buf"
+            )
+        })?;
+        ensure!(
+            ext.importable,
+            "the Vulkan device does not support importing DMA-BUF storage buffers"
+        );
+        let fns = &ext.fns;
+        ensure!(len > 0, "importing a zero-byte dma-buf");
+        // SAFETY: `lseek(..., 0, SEEK_END)` on a Linux dma-buf returns its exact byte size.
+        let dmabuf_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
+        let alloc_size = if dmabuf_size > 0 {
+            let s = u64::try_from(dmabuf_size)?;
+            ensure!(s >= len as u64, "dma-buf size {s} is smaller than requested {len} bytes");
+            s
+        } else {
+            // SAFETY: sysconf has no preconditions.
+            let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
+            len.next_multiple_of(page) as u64
+        };
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        // SAFETY: plain Vulkan calls; `fd` ownership transfers to Vulkan only if
+        // `allocate_memory` succeeds (`std::mem::forget(fd)`), otherwise `fd` drops cleanly.
+        unsafe {
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            (fns.fp().get_memory_fd_properties_khr)(
+                self.device.handle(),
+                handle_type,
+                fd.as_raw_fd(),
+                &mut fd_props,
+            )
+            .result()
+            .context("vkGetMemoryFdPropertiesKHR (dma-buf)")?;
+            let mut ext_buf =
+                vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+            let buffer = self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(alloc_size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::INDIRECT_BUFFER
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .push_next(&mut ext_buf),
+                None,
+            )?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let types = fd_props.memory_type_bits & requirements.memory_type_bits;
+            if types == 0 || requirements.size > alloc_size {
+                self.device.destroy_buffer(buffer, None);
+                bail!(
+                    "no memory type for {alloc_size}-byte dma-buf \
+                     (fd types {:#x}, buffer types {:#x}, {} bytes needed)",
+                    fd_props.memory_type_bits,
+                    requirements.memory_type_bits,
+                    requirements.size
+                );
+            }
+            let memory_type_index = if (types & (1u32 << self.memory_type)) != 0 {
+                self.memory_type
+            } else {
+                types.trailing_zeros()
+            };
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(handle_type)
+                .fd(fd.as_raw_fd());
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(alloc_size)
+                .memory_type_index(memory_type_index)
+                .push_next(&mut flags)
+                .push_next(&mut import);
+            if ext.dedicated_only {
+                alloc = alloc.push_next(&mut dedicated);
+            }
+            let memory = match self.device.allocate_memory(&alloc, None) {
+                Ok(m) => {
+                    // Per VK_KHR_external_memory_fd, a successful import takes ownership of `fd`.
+                    std::mem::forget(fd);
+                    m
+                }
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    bail!("failed to import {alloc_size}-byte dma-buf: {e}");
+                }
+            };
+            if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                bail!("failed to bind imported {alloc_size}-byte dma-buf: {e}");
+            }
+            // Read-only dma-bufs (such as ANE output surfaces exported with O_RDONLY)
+            // cannot be CPU-mapped read-write via `vkMapMemory`, and GPU-only paths
+            // only need their device address / buffer handle.
+            let ptr = if map_cpu {
+                self.device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .ok()
+                    .and_then(NonNull::new)
+            } else {
+                None
+            };
+            let address = self.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+            );
+            self.allocated.fetch_add(alloc_size as usize, Ordering::Relaxed);
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+            Ok(Rc::new(GpuBuffer {
+                dev: self.clone(),
+                buffer,
+                memory,
+                ptr,
+                len,
+                reserved: alloc_size as usize,
+                address,
+                file: None,
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
@@ -1159,7 +1562,7 @@ pub struct GpuBuffer {
     dev: Arc<Dev>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    ptr: NonNull<c_void>,
+    ptr: Option<NonNull<c_void>>,
     len: usize,
     reserved: usize,
     address: u64,
@@ -1177,7 +1580,14 @@ impl GpuBuffer {
 
     /// The buffer's memory, mapped for as long as it lives.
     pub fn contents(&self) -> NonNull<c_void> {
-        self.ptr
+        self.ptr.expect(
+            "GpuBuffer has no CPU mapping (device-only or read-only imported dma-buf)",
+        )
+    }
+
+    /// Whether the buffer has a live CPU mapping.
+    pub fn is_mapped(&self) -> bool {
+        self.ptr.is_some()
     }
 
     /// The buffer's size in bytes, as requested.
@@ -1204,6 +1614,13 @@ impl GpuBuffer {
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            // Queue completion was not confirmed: retain the Vulkan buffer,
+            // device memory, and any host/file mapping backing it so in-flight
+            // GPU work cannot reference destroyed handles.
+            std::mem::forget(self.file.take());
+            return;
+        }
         // SAFETY: the owner dropped the last handle after every pass that
         // used the buffer completed.
         unsafe {
@@ -1322,6 +1739,151 @@ impl Fault {
     }
 }
 
+/// A Vulkan binary semaphore enabled for cross-device `SYNC_FILE` (or
+/// `OPAQUE_FD`) import/export (`VK_KHR_external_semaphore_fd`).
+///
+/// Used to chain GPU submissions directly with another DRM/accel device's
+/// `dma_fence` / `sync_file` in kernel space without bouncing back to userspace.
+#[derive(Clone)]
+pub struct ExternalSemaphore {
+    inner: Arc<ExternalSemaphoreInner>,
+}
+
+#[derive(Default)]
+struct ExternalSemaphoreState {
+    /// Number of in-flight queue submissions referencing this semaphore
+    /// (decremented by the watcher only after the submission's fence signals).
+    in_flight: usize,
+    /// Whether a wait payload has been imported and not yet consumed by a
+    /// submitted wait or export.
+    wait_ready: bool,
+    /// Whether a `vkQueueSubmit` has queued a signal whose `SYNC_FD` payload
+    /// has not yet been exported.
+    exportable_signal: bool,
+}
+
+struct ExternalSemaphoreInner {
+    dev: Arc<Dev>,
+    semaphore: vk::Semaphore,
+    /// Host synchronization lock per Vulkan external-sync rules, serializing
+    /// `vkImportSemaphoreFdKHR`, `vkGetSemaphoreFdKHR`, and `vkQueueSubmit`
+    /// state transitions on this semaphore.
+    state: Mutex<ExternalSemaphoreState>,
+}
+
+impl Drop for ExternalSemaphoreInner {
+    fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: the watcher holds an Arc clone until the submission's
+        // `vk::Fence` signals, so `drop` runs only after every wait/signal
+        // operation on this semaphore has completed.
+        unsafe { self.dev.device.destroy_semaphore(self.semaphore, None) };
+    }
+}
+
+impl ExternalSemaphore {
+    fn new_sync_file(dev: &Arc<Dev>) -> Result<Self> {
+        let ext = dev.ext_sem_fd.as_ref().ok_or_else(|| {
+            anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
+        })?;
+        ensure!(
+            ext.sync_file_import && ext.sync_file_export,
+            "the Vulkan device does not support SYNC_FILE semaphore import/export"
+        );
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: valid device handle with VK_KHR_external_semaphore_fd enabled.
+        let semaphore = unsafe {
+            dev.device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut export),
+                None,
+            )
+        }
+        .context("creating SYNC_FILE external semaphore")?;
+        Ok(Self {
+            inner: Arc::new(ExternalSemaphoreInner {
+                dev: dev.clone(),
+                semaphore,
+                state: Mutex::new(ExternalSemaphoreState::default()),
+            }),
+        })
+    }
+
+    /// Temporarily imports a Linux `sync_file` fd into this semaphore
+    /// (`VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`) so the next `vkQueueSubmit` wait
+    /// stalls in-kernel on that fence. `None` imports `-1` (already signaled
+    /// per Vulkan `SYNC_FD` rules). Ownership of `fd` transfers to Vulkan on
+    /// success.
+    ///
+    /// Returns an error if a previous GPU submission using this semaphore has
+    /// not yet completed.
+    pub fn import_sync_file(&self, fd: Option<OwnedFd>) -> Result<()> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            state.in_flight == 0,
+            "cannot import into ExternalSemaphore while a prior GPU submission is still in flight"
+        );
+        ensure!(
+            !state.exportable_signal,
+            "cannot import into ExternalSemaphore while an unexported signal payload is pending"
+        );
+        let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
+            anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
+        })?;
+        let raw_fd = fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(self.inner.semaphore)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+            .fd(raw_fd);
+        // SAFETY: valid semaphore and open sync_file fd (or -1), serialized
+        // against submission under `state`; ownership transfers on Ok(()).
+        match unsafe { ext.fns.import_semaphore_fd(&info) } {
+            Ok(()) => {
+                if let Some(owned) = fd {
+                    std::mem::forget(owned);
+                }
+                state.wait_ready = true;
+                state.exportable_signal = false;
+                Ok(())
+            }
+            Err(e) => bail!("vkImportSemaphoreFdKHR (SYNC_FILE) failed: {e}"),
+        }
+    }
+
+    /// Exports the `sync_file` fd representing the fence of the most recently
+    /// submitted signal operation on this semaphore. Returns `Ok(None)` when
+    /// Vulkan returns `-1` (signal already completed). Returns an error if no
+    /// unexported signal operation has been submitted on this semaphore.
+    pub fn export_sync_file(&self) -> Result<Option<OwnedFd>> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            state.exportable_signal,
+            "ExternalSemaphore has no submitted signal payload to export"
+        );
+        let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
+            anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
+        })?;
+        let info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(self.inner.semaphore)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: valid semaphore handle with an unexported signal payload,
+        // serialized against submission under `state`.
+        let raw = unsafe { ext.fns.get_semaphore_fd(&info) }
+            .map_err(|e| anyhow!("vkGetSemaphoreFdKHR (SYNC_FILE) failed: {e}"))?;
+        // SYNC_FD export has transference semantics: payload is consumed.
+        state.exportable_signal = false;
+        state.wait_ready = false;
+        if raw < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `raw >= 0` is a newly created fd returned by Vulkan.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+}
+
 /// One step of a pass's program.
 enum Item {
     /// A command buffer, in profile mode the kernel it holds, and under the
@@ -1329,12 +1891,17 @@ enum Item {
     Cmd(vk::CommandBuffer, &'static str, u32),
     Wait(SharedEvent, u64),
     Signal(SharedEvent, u64),
+    /// In-kernel Vulkan semaphore wait attached to the next `vkQueueSubmit`.
+    WaitExternal(ExternalSemaphore),
+    /// In-kernel Vulkan semaphore signal attached to the preceding `vkQueueSubmit`.
+    SignalExternal(ExternalSemaphore),
 }
 
 /// What the submitter learns of a pass as it runs, for
-/// [`CompletedPass::timing`] and the profile.
+/// [`CompletedPass::timing`], [`PendingPass::wait_submitted`], and the profile.
 #[derive(Default)]
 struct FeedbackState {
+    submitted: bool,
     done: bool,
     gpu_start_secs: f64,
     gpu_end_secs: f64,
@@ -1347,8 +1914,28 @@ struct Feedback {
 }
 
 impl Feedback {
+    fn mark_submitted(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.submitted = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_submitted(&self, fault: &Fault) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.submitted {
+            fault.check()?;
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        fault.check()
+    }
+
     fn finish(&self, start: f64, end: f64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.submitted = true;
         state.done = true;
         state.gpu_start_secs = start;
         state.gpu_end_secs = end;
@@ -1393,8 +1980,11 @@ struct Completion {
 enum Then {
     Signal(SharedEvent, u64),
     /// A pass's end: its feedback, the host time of its first submission
-    /// (none for a pass without command buffers) and its fence value.
-    Fence(Arc<Feedback>, Option<f64>, u64),
+    /// (none for a pass without command buffers), its fence value, and any
+    /// submitted `(vk::Fence, has_wait, external semaphores)` batches retained
+    /// until each batch's fence confirms every wait and signal semaphore
+    /// operation has completed.
+    Fence(Arc<Feedback>, Option<f64>, u64, Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)>),
     /// The trace: the command buffer of this slot completed.
     Seen(u32),
 }
@@ -1578,40 +2168,65 @@ impl Submitter {
             let began = host_secs();
             let pass = submission.pass;
             trace::event("taken", "", pass, 0, 0);
-            for item in &submission.items {
+            let mut pending_waits: Vec<ExternalSemaphore> = Vec::new();
+            let mut ext_batches: Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)> = Vec::new();
+            let mut idx = 0usize;
+            while idx < submission.items.len() {
                 if self.fault.is_set() {
                     break;
                 }
-                match item {
+                match &submission.items[idx] {
                     Item::Cmd(cmd, name, slot) => {
+                        let cmd = *cmd;
+                        let name = *name;
+                        let slot = *slot;
+                        // Attach any immediately following external signals to this submit
+                        // so a `SYNC_FILE` export reflects this command buffer's fence directly.
+                        let mut ext_signals: Vec<ExternalSemaphore> = Vec::new();
+                        while let Some(Item::SignalExternal(sem)) = submission.items.get(idx + 1) {
+                            ext_signals.push(sem.clone());
+                            idx += 1;
+                        }
                         let at = host_secs();
                         first.get_or_insert(at);
-                        let submitted = self.submit(*cmd, pass, *slot);
-                        if *slot != NO_SLOT {
-                            let _ = self.completions.send(Completion {
-                                serial: self.serial,
-                                then: Then::Seen(*slot),
-                            });
-                        }
-                        if let Err(e) = submitted {
-                            self.fault.record(format!("{e:#}"));
-                        } else if self.profile {
-                            self.wait_completed(self.serial);
-                            let gpu_secs = match &self.stamps {
-                                Some(stamps) => match stamps.take(&self.dev.device) {
-                                    Ok(secs) => secs,
-                                    Err(e) => {
-                                        self.fault.record(format!("profile timestamps: {e:#}"));
-                                        0.0
-                                    }
-                                },
-                                None => {
-                                    let floor =
-                                        PROFILE_FLOOR_NS.load(Ordering::Relaxed) as f64 * 1e-9;
-                                    (host_secs() - at - floor).max(0.0)
+                        let submitted =
+                            self.submit(cmd, pass, slot, &pending_waits, &ext_signals);
+                        pending_waits.clear();
+                        match submitted {
+                            Err(e) => {
+                                self.fault.record(format!("{e:#}"));
+                            }
+                            Ok(ext_batch) => {
+                                if slot != NO_SLOT {
+                                    let _ = self.completions.send(Completion {
+                                        serial: self.serial,
+                                        then: Then::Seen(slot),
+                                    });
                                 }
-                            };
-                            kernels.push(profile::KernelSample { name, gpu_secs });
+                                if let Some(batch) = ext_batch {
+                                    ext_batches.push(batch);
+                                }
+                                if self.profile && self.wait_completed(self.serial) {
+                                    let gpu_secs = match &self.stamps {
+                                        Some(stamps) => match stamps.take(&self.dev.device) {
+                                            Ok(secs) => secs,
+                                            Err(e) => {
+                                                self.fault.record(format!(
+                                                    "profile timestamps: {e:#}"
+                                                ));
+                                                0.0
+                                            }
+                                        },
+                                        None => {
+                                            let floor = PROFILE_FLOOR_NS.load(Ordering::Relaxed)
+                                                as f64
+                                                * 1e-9;
+                                            (host_secs() - at - floor).max(0.0)
+                                        }
+                                    };
+                                    kernels.push(profile::KernelSample { name, gpu_secs });
+                                }
+                            }
                         }
                     }
                     Item::Wait(event, value) => {
@@ -1625,8 +2240,35 @@ impl Submitter {
                             then: Then::Signal(event.clone(), *value),
                         });
                     }
+                    Item::WaitExternal(sem) => {
+                        pending_waits.push(sem.clone());
+                    }
+                    Item::SignalExternal(sem) => {
+                        // Standalone signal with no preceding Cmd: submit an empty barrier
+                        // batch carrying any pending waits and this signal semaphore.
+                        let ext_signals = [sem.clone()];
+                        match self.submit_sync_only(pass, &pending_waits, &ext_signals) {
+                            Ok(Some(batch)) => ext_batches.push(batch),
+                            Ok(None) => {}
+                            Err(e) => self.fault.record(format!("{e:#}")),
+                        }
+                        pending_waits.clear();
+                    }
                 }
+                idx += 1;
             }
+            if !pending_waits.is_empty() && !self.fault.is_set() {
+                match self.submit_sync_only(pass, &pending_waits, &[]) {
+                    Ok(Some(batch)) => ext_batches.push(batch),
+                    Ok(None) => {}
+                    Err(e) => self.fault.record(format!("{e:#}")),
+                }
+                pending_waits.clear();
+            }
+            // All `vkQueueSubmit` calls for this pass have returned (or faulted):
+            // wake callers of `PendingPass::wait_submitted` so they can export
+            // `SYNC_FILE` fds from signaled external semaphores while the GPU runs.
+            submission.feedback.mark_submitted();
             if let Some(label) = submission.profile {
                 profile::record(profile::PassProfile {
                     label,
@@ -1636,44 +2278,189 @@ impl Submitter {
             }
             let _ = self.completions.send(Completion {
                 serial: self.serial,
-                then: Then::Fence(submission.feedback, first, submission.fence_value),
+                then: Then::Fence(
+                    submission.feedback,
+                    first,
+                    submission.fence_value,
+                    ext_batches,
+                ),
             });
         }
     }
 
-    /// Submits one command buffer, which signals the completion counter,
-    /// once fewer than the window are in flight.
-    fn submit(&mut self, cmd: vk::CommandBuffer, pass: u64, slot: u32) -> Result<()> {
+    /// Submits one command buffer, which signals the completion counter (and
+    /// any external binary semaphores), once fewer than the window are in flight.
+    fn submit(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        pass: u64,
+        slot: u32,
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         let slot = u64::from(slot);
         if self.serial >= self.window {
             trace::event("window", "", pass, slot, self.serial + 1);
             self.wait_completed(self.serial + 1 - self.window);
         }
         self.fault.check()?;
-        self.serial += 1;
-        trace::event("submit", "", pass, slot, self.serial);
-        let values = [self.serial];
-        let mut timeline =
-            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let next_serial = self.serial + 1;
+        trace::event("submit", "", pass, slot, next_serial);
         let cmds = [cmd];
-        let semaphores = [self.dev.completed];
-        let info = [vk::SubmitInfo::default()
-            .command_buffers(&cmds)
-            .signal_semaphores(&semaphores)
-            .push_next(&mut timeline)];
-        // SAFETY: this thread alone uses the queue; the command buffer is
-        // complete and stays alive until its pass was waited for.
-        let submitted =
-            unsafe { self.dev.device.queue_submit(self.dev.queue, &info, vk::Fence::null()) }
-                .map_err(|e| anyhow!("queue submission failed: {e}"));
+        let submitted = self.queue_submit(&cmds, next_serial, ext_waits, ext_signals);
+        if submitted.is_ok() {
+            self.serial = next_serial;
+        }
         trace::event("submitted", "", pass, slot, self.serial);
         submitted
     }
 
+    fn submit_sync_only(
+        &mut self,
+        pass: u64,
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
+        self.fault.check()?;
+        let next_serial = self.serial + 1;
+        trace::event("submit", "", pass, u64::from(NO_SLOT), next_serial);
+        let submitted = self.queue_submit(&[], next_serial, ext_waits, ext_signals);
+        if submitted.is_ok() {
+            self.serial = next_serial;
+        }
+        trace::event("submitted", "", pass, u64::from(NO_SLOT), self.serial);
+        submitted
+    }
+
+    fn queue_submit(
+        &self,
+        cmds: &[vk::CommandBuffer],
+        serial: u64,
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
+        if ext_waits.is_empty() && ext_signals.is_empty() {
+            let values = [serial];
+            let mut timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let semaphores = [self.dev.completed];
+            let info = [vk::SubmitInfo::default()
+                .command_buffers(cmds)
+                .signal_semaphores(&semaphores)
+                .push_next(&mut timeline)];
+            // SAFETY: this thread alone uses the queue; the command buffers stay alive until
+            // their pass completes.
+            unsafe {
+                self.dev.device.queue_submit(self.dev.queue, &info, vk::Fence::null())
+            }
+            .map_err(|e| anyhow!("queue submission failed: {e}"))?;
+            return Ok(None);
+        }
+
+        // Lock every external semaphore referenced by this batch in canonical
+        // pointer order so `vkQueueSubmit` is serialized against host-side
+        // `import_sync_file` / `export_sync_file` calls and can never deadlock.
+        let mut locked_order: Vec<(usize, bool, &ExternalSemaphore)> =
+            Vec::with_capacity(ext_waits.len() + ext_signals.len());
+        for sem in ext_waits {
+            locked_order.push((Arc::as_ptr(&sem.inner) as usize, false, sem));
+        }
+        for sem in ext_signals {
+            locked_order.push((Arc::as_ptr(&sem.inner) as usize, true, sem));
+        }
+        locked_order.sort_by_key(|&(addr, _, _)| addr);
+        for pair in locked_order.windows(2) {
+            ensure!(
+                pair[0].0 != pair[1].0,
+                "ExternalSemaphore referenced more than once in the same Vulkan submit batch"
+            );
+        }
+        let mut guards: Vec<(bool, std::sync::MutexGuard<'_, ExternalSemaphoreState>)> =
+            Vec::with_capacity(locked_order.len());
+        for &(_, is_signal, sem) in &locked_order {
+            let guard = sem.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if is_signal {
+                ensure!(
+                    guard.in_flight == 0 && !guard.exportable_signal && !guard.wait_ready,
+                    "cannot signal ExternalSemaphore while still in flight, holding an unexported signal, or holding an imported wait payload"
+                );
+            } else {
+                ensure!(
+                    guard.wait_ready,
+                    "cannot wait on ExternalSemaphore without an imported SYNC_FILE payload"
+                );
+            }
+            guards.push((is_signal, guard));
+        }
+
+        // Attach a `vk::Fence` to this external-semaphore submit so the watcher
+        // confirms every wait and binary signal semaphore operation completed
+        // (Vulkan does not order two semaphore signals within the same batch).
+        // SAFETY: valid device handle.
+        let fence = unsafe {
+            self.dev
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| anyhow!("creating external-semaphore submission fence failed: {e}"))?;
+
+        let raw_waits: Vec<vk::Semaphore> =
+            ext_waits.iter().map(|s| s.inner.semaphore).collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> =
+            vec![vk::PipelineStageFlags::ALL_COMMANDS; raw_waits.len()];
+        let wait_values = vec![0u64; raw_waits.len()];
+        let mut sig_sems = Vec::with_capacity(1 + ext_signals.len());
+        let mut sig_values = Vec::with_capacity(1 + ext_signals.len());
+        sig_sems.push(self.dev.completed);
+        sig_values.push(serial);
+        for s in ext_signals {
+            sig_sems.push(s.inner.semaphore);
+            sig_values.push(0);
+        }
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&sig_values);
+        let info = [vk::SubmitInfo::default()
+            .wait_semaphores(&raw_waits)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(cmds)
+            .signal_semaphores(&sig_sems)
+            .push_next(&mut timeline)];
+        // SAFETY: this thread alone uses the queue; every external semaphore is
+        // locked in `guards` and kept alive by the returned batch until `fence`
+        // signals in the watcher.
+        let submit_res = unsafe { self.dev.device.queue_submit(self.dev.queue, &info, fence) };
+        match submit_res {
+            Ok(()) => {
+                let has_wait = !ext_waits.is_empty();
+                if has_wait {
+                    self.dev.ext_wait_in_flight.fetch_add(1, Ordering::AcqRel);
+                }
+                for (is_signal, guard) in &mut guards {
+                    guard.in_flight += 1;
+                    if *is_signal {
+                        guard.exportable_signal = true;
+                        guard.wait_ready = false;
+                    } else {
+                        guard.wait_ready = false;
+                    }
+                }
+                let batch_sems: Vec<ExternalSemaphore> =
+                    locked_order.into_iter().map(|(_, _, s)| s.clone()).collect();
+                Ok(Some((fence, has_wait, batch_sems)))
+            }
+            Err(e) => {
+                // SAFETY: `fence` was never submitted to any queue.
+                unsafe { self.dev.device.destroy_fence(fence, None) };
+                Err(anyhow!("queue submission failed: {e}"))
+            }
+        }
+    }
+
     /// Blocks until the queue has completed `serial` command buffers, or a
-    /// fault.
-    fn wait_completed(&self, serial: u64) {
-        wait_completed(&self.dev, &self.fault, serial);
+    /// fault. Returns `true` only when completion was confirmed by the device.
+    fn wait_completed(&self, serial: u64) -> bool {
+        wait_completed(&self.dev, &self.fault, serial)
     }
 
     /// Blocks until the host has raised `event` to `value`.
@@ -1700,21 +2487,64 @@ impl Submitter {
     }
 }
 
-/// Blocks until the queue has completed `serial` command buffers; a device
-/// error becomes the context's fault, which also ends the wait.
-fn wait_completed(dev: &Dev, fault: &Fault, serial: u64) {
+/// Marks queue completion as unconfirmed and keeps the Vulkan device alive
+/// (leaking at most one `Arc<Dev>` clone) so subsequent Drops never destroy
+/// buffers, semaphores, query pools, or command pools while GPU commands may
+/// still reference them.
+fn mark_queue_unconfirmed(dev: &Arc<Dev>) {
+    if !dev.queue_unconfirmed.swap(true, Ordering::AcqRel) {
+        std::mem::forget(dev.clone());
+    }
+}
+
+/// Blocks until the queue has completed `serial` accepted submissions; a device
+/// error becomes the context's fault, which also ends the wait. Even after a
+/// later submission faults (e.g. `VK_ERROR_OUT_OF_DEVICE_MEMORY`), still waits
+/// for already-accepted work up to `GATE_PATIENCE` so confirmed completion
+/// allows normal resource teardown; marks `queue_unconfirmed` only when
+/// accepted work cannot be confirmed completed (and device loss did not stop
+/// the queue).
+///
+/// Returns `true` only when `serial == 0` or the timeline semaphore reached
+/// `serial`.
+fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) -> bool {
+    if serial == 0 {
+        return true;
+    }
+    if dev.queue_unconfirmed.load(Ordering::Acquire) {
+        return false;
+    }
     let semaphores = [dev.completed];
     let values = [serial];
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-    while !fault.is_set() {
+    let started = Instant::now();
+    loop {
+        let slice_ns = if fault.is_set() { 100_000_000 } else { 1_000_000_000 };
         // SAFETY: a valid timeline semaphore.
-        match unsafe { dev.device.wait_semaphores(&info, 1_000_000_000) } {
-            Ok(()) => return,
-            Err(vk::Result::TIMEOUT) => {}
+        match unsafe { dev.device.wait_semaphores(&info, slice_ns) } {
+            Ok(()) => return true,
+            Err(vk::Result::TIMEOUT) => {
+                if (fault.is_set() || dev.ext_wait_in_flight.load(Ordering::Acquire) > 0)
+                    && started.elapsed() > GATE_PATIENCE
+                {
+                    let message = format!(
+                        "waiting for GPU completion timed out after {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    eprintln!("vulkan: {message}");
+                    fault.record(message);
+                    mark_queue_unconfirmed(dev);
+                    return false;
+                }
+            }
             Err(e) => {
                 let message = format!("waiting for the GPU failed: {e}");
                 eprintln!("vulkan: {message}");
                 fault.record(message);
+                if e != vk::Result::ERROR_DEVICE_LOST {
+                    mark_queue_unconfirmed(dev);
+                }
+                return false;
             }
         }
     }
@@ -1734,9 +2564,11 @@ fn watch(
     // The trace: host time minus GPU time, and when it was last measured.
     let mut calibration = (0.0f64, f64::NEG_INFINITY);
     while let Ok(Completion { serial, then }) = completions.recv() {
-        if serial > 0 {
-            wait_completed(&dev, &fault, serial);
-        }
+        let completed = if serial > 0 {
+            wait_completed(&dev, &fault, serial)
+        } else {
+            !fault.is_set()
+        };
         let now = host_secs();
         match then {
             Then::Signal(event, value) => {
@@ -1745,7 +2577,7 @@ fn watch(
             }
             Then::Seen(slot) => {
                 trace::event_at(now, "seen", "", 0, u64::from(slot), serial);
-                if let Some(stamps) = &stamps {
+                if completed && let Some(stamps) = &stamps {
                     if now - calibration.1 > 0.05
                         && let Some(offset) = stamps.offset(&dev)
                     {
@@ -1761,7 +2593,64 @@ fn watch(
                     }
                 }
             }
-            Then::Fence(feedback, first, value) => {
+            Then::Fence(feedback, first, value, ext_batches) => {
+                // Retire every submitted external-semaphore batch only after its
+                // own `vk::Fence` confirms all wait and binary signal semaphore
+                // operations have finished. Bound waiting by `GATE_PATIENCE` (and
+                // shorten once another submit has faulted) so a stalled external
+                // fence cannot hang inference or context teardown; if completion
+                // cannot be confirmed, retain both handles and `Dev` so Vulkan
+                // never destroys an in-use semaphore, fence, or device.
+                for (vk_fence, has_wait, batch_sems) in ext_batches {
+                    let wait_start = Instant::now();
+                    let wait_res = loop {
+                        let unconfirmed = dev.queue_unconfirmed.load(Ordering::Acquire);
+                        let slice_ns = if unconfirmed { 50_000_000 } else { 1_000_000_000 };
+                        // SAFETY: `vk_fence` was submitted by `Submitter::queue_submit`.
+                        match unsafe { dev.device.wait_for_fences(&[vk_fence], true, slice_ns) } {
+                            Ok(()) => break Ok(()),
+                            Err(vk::Result::TIMEOUT) => {
+                                if unconfirmed || wait_start.elapsed() > GATE_PATIENCE {
+                                    break Err(vk::Result::TIMEOUT);
+                                }
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    match wait_res {
+                        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            if let Err(e) = wait_res {
+                                fault.record(format!(
+                                    "waiting for external-semaphore fence failed: {e}"
+                                ));
+                            }
+                            if has_wait {
+                                dev.ext_wait_in_flight.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            // SAFETY: fence signaled (or device lost so queue execution stopped).
+                            unsafe { dev.device.destroy_fence(vk_fence, None) };
+                            for sem in &batch_sems {
+                                let mut state = sem
+                                    .inner
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                state.in_flight = state.in_flight.saturating_sub(1);
+                            }
+                            drop(batch_sems);
+                        }
+                        Err(e) => {
+                            fault.record(format!(
+                                "waiting for external-semaphore fence timed out or failed: {e}"
+                            ));
+                            // Queue completion is unconfirmed: keep the semaphores,
+                            // fence, buffers, pools, and device alive rather than
+                            // destroying in-use Vulkan handles or blocking teardown.
+                            mark_queue_unconfirmed(&dev);
+                            std::mem::forget(batch_sems);
+                        }
+                    }
+                }
                 trace::event_at(now, "fence", "", 0, value, serial);
                 let (start, end) = match first {
                     Some(first) => (first.max(last_end), now),
@@ -1810,13 +2699,15 @@ impl Drop for MetalContext {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        if let Some(stamps) = self.stamps.take() {
-            // SAFETY: the submitter, its last user, has ended.
-            unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
-        }
-        if let Some(stamps) = self.trace_stamps.take() {
-            // SAFETY: the watcher, its last user, has ended.
-            unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+        if !self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            if let Some(stamps) = self.stamps.take() {
+                // SAFETY: the submitter, its last user, has ended and queue completion was confirmed.
+                unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+            }
+            if let Some(stamps) = self.trace_stamps.take() {
+                // SAFETY: the watcher, its last user, has ended and queue completion was confirmed.
+                unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+            }
         }
         trace::dump();
     }
@@ -2062,6 +2953,80 @@ impl MetalContext {
         unsafe { self.dev.import_host(ptr, len, None) }
     }
 
+    /// Vulkan physical device name reported by the driver.
+    pub fn device_name(&self) -> String {
+        // SAFETY: valid instance and physical device handles.
+        let props = unsafe { self.dev.instance.get_physical_device_properties(self.dev.physical) };
+        props
+            .device_name_as_c_str()
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| String::from("unknown"))
+    }
+
+    /// External memory and fence interop capabilities reported by this Vulkan
+    /// device (`VK_EXT_external_memory_host`, `dma-buf`, `SYNC_FILE` / `OPAQUE_FD`).
+    pub fn external_interop_caps(&self) -> ExternalInteropCaps {
+        let (host_memory, host_alignment) = match &self.dev.host_import {
+            Some(h) => (true, h.alignment),
+            None => (false, 0),
+        };
+        let (ext_sem, sf_in, sf_out, of_in, of_out) = match &self.dev.ext_sem_fd {
+            Some(s) => (
+                true,
+                s.sync_file_import,
+                s.sync_file_export,
+                s.opaque_fd_import,
+                s.opaque_fd_export,
+            ),
+            None => (false, false, false, false, false),
+        };
+        ExternalInteropCaps {
+            host_memory,
+            host_alignment,
+            dma_buf: self
+                .dev
+                .dma_buf
+                .as_ref()
+                .is_some_and(|d| d.importable && d.exportable),
+            queue_family_foreign: self.dev.queue_family_foreign,
+            external_semaphore_fd: ext_sem,
+            sync_file_import: sf_in,
+            sync_file_export: sf_out,
+            opaque_fd_import: of_in,
+            opaque_fd_export: of_out,
+        }
+    }
+
+    /// Allocates a zero-initialized GPU buffer and exports its backing pages as
+    /// a Linux `dma-buf` fd (`VK_KHR_external_memory_fd` +
+    /// `VK_EXT_external_memory_dma_buf`).
+    pub fn new_buffer_exportable_dma_buf(&self, len: usize) -> Result<(Buffer, OwnedFd)> {
+        self.dev.new_buffer_exportable_dma_buf(len, true)
+    }
+
+    /// Imports an existing Linux `dma-buf` fd as a zero-copy GPU buffer (and
+    /// best-effort CPU mapping when the fd is writable).
+    pub fn import_dma_buf(&self, fd: OwnedFd, len: usize) -> Result<Buffer> {
+        self.dev.import_dma_buf(fd, len, true)
+    }
+
+    /// Imports an existing Linux `dma-buf` fd as a device-addressable GPU
+    /// buffer without calling `vkMapMemory` (avoids writable mmap attempts on
+    /// read-only dma-bufs such as ANE output surfaces).
+    pub fn import_dma_buf_device_only(
+        &self,
+        fd: OwnedFd,
+        len: usize,
+    ) -> Result<Buffer> {
+        self.dev.import_dma_buf(fd, len, false)
+    }
+
+    /// Creates an external binary semaphore supporting `SYNC_FILE` fd
+    /// import/export for zero-CPU-round-trip cross-device fencing.
+    pub fn new_external_semaphore_sync_file(&self) -> Result<ExternalSemaphore> {
+        ExternalSemaphore::new_sync_file(&self.dev)
+    }
+
     /// Whether buffers can be kept resident ([`GpuBuffer::residency`]).
     pub fn can_keep_resident(&self) -> bool {
         self.dev.priority.is_some()
@@ -2254,11 +3219,12 @@ impl MetalContext {
         Ok(fence_value)
     }
 
-    /// Blocks until the fence reaches `value`, bailing early on a fault.
+    /// Blocks until the watcher reaches `value` (so the submitter has finished
+    /// issuing work for this pass and the watcher has confirmed completion of
+    /// every accepted submission up through it, or marked `queue_unconfirmed`),
+    /// then reports any context fault.
     fn wait_fence(&self, value: u64) -> Result<()> {
-        while !self.fence.wait_until(value, 1000) {
-            self.fault.check()?;
-        }
+        while !self.fence.wait_until(value, 1000) {}
         trace::event("woke", "", 0, value, 0);
         self.fault.check()
     }
@@ -2392,6 +3358,9 @@ impl SlotInner {
 
 impl Drop for SlotInner {
     fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: dropped with its pool (or after a fault, when nothing is
         // submitted any more).
         unsafe { self.dev.device.destroy_command_pool(self.pool, None) };
@@ -3006,6 +3975,121 @@ impl<'a> ComputePass<'a> {
         Ok(())
     }
 
+    /// Waits on an external Vulkan binary semaphore (`SYNC_FILE` / `OPAQUE_FD`)
+    /// directly in the next `vkQueueSubmit` (in-kernel `drm_sched` wait, no
+    /// userspace stall).
+    pub fn wait_external_semaphore(&self, sem: &ExternalSemaphore) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&sem.inner.dev, &self.ctx.dev),
+            "ExternalSemaphore belongs to a different Vulkan device"
+        );
+        self.close_segment(true)?;
+        self.program.borrow_mut().push(Item::WaitExternal(sem.clone()));
+        Ok(())
+    }
+
+    /// Signals an external Vulkan binary semaphore directly on completion of
+    /// the preceding command buffer inside `vkQueueSubmit`.
+    pub fn signal_external_semaphore(&self, sem: &ExternalSemaphore) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&sem.inner.dev, &self.ctx.dev),
+            "ExternalSemaphore belongs to a different Vulkan device"
+        );
+        self.close_segment(true)?;
+        self.program.borrow_mut().push(Item::SignalExternal(sem.clone()));
+        Ok(())
+    }
+
+    /// Releases an external `dma-buf` buffer from the Vulkan compute queue to
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT` so a separate device/driver (e.g.
+    /// `accel/ane`) observes prior GPU writes / completed reads once the
+    /// accompanying semaphore signals.
+    pub fn external_buffer_release(&self, buf: &GpuBuffer) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&buf.dev, &self.ctx.dev),
+            "external buffer belongs to a different Vulkan device"
+        );
+        ensure!(
+            self.ctx.dev.queue_family_foreign,
+            "the Vulkan device lacks VK_EXT_queue_family_foreign"
+        );
+        let qf = self.ctx.dev.queue_family;
+        self.with_cmd(|device, seg, _| {
+            let barriers = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(qf)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .buffer(buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: valid recording command buffer and buffer belonging to this device.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Acquires an external `dma-buf` buffer from `VK_QUEUE_FAMILY_FOREIGN_EXT`
+    /// onto the Vulkan compute queue after waiting on an external semaphore so
+    /// GPU shaders/transfers observe writes from a separate device/driver and
+    /// reclaim ownership of buffers previously released to it.
+    pub fn external_buffer_acquire(&self, buf: &GpuBuffer) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&buf.dev, &self.ctx.dev),
+            "external buffer belongs to a different Vulkan device"
+        );
+        ensure!(
+            self.ctx.dev.queue_family_foreign,
+            "the Vulkan device lacks VK_EXT_queue_family_foreign"
+        );
+        let qf = self.ctx.dev.queue_family;
+        self.with_cmd(|device, seg, _| {
+            let barriers = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(qf)
+                .buffer(buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: valid recording command buffer and buffer belonging to this device.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+            Ok(())
+        })
+    }
+
     /// Orders all prior dispatches' buffer writes before both subsequent
     /// compute reads and indirect dispatch command reads (`vkCmdDispatchIndirect`).
     pub fn memory_barrier_indirect(&self) -> Result<()> {
@@ -3180,8 +4264,8 @@ impl PendingPass<'_> {
 impl Drop for PendingPass<'_> {
     fn drop(&mut self) {
         if self.slot.is_some() {
-            let completed = self.ctx.wait_fence(self.fence_value).is_ok();
-            self.release(completed);
+            let _ = self.ctx.wait_fence(self.fence_value);
+            self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         }
     }
 }
@@ -3234,6 +4318,20 @@ impl<'a> PendingPass<'a> {
         }
     }
 
+    /// Blocks until the submitter thread has issued `vkQueueSubmit` for every
+    /// command buffer and semaphore operation in this pass, without waiting for
+    /// the GPU to finish executing them.
+    ///
+    /// Call this before [`ExternalSemaphore::export_sync_file`] on any semaphore
+    /// signaled by this pass so the exported `sync_file` captures the live
+    /// in-kernel `dma_fence` while the GPU is still running asynchronously.
+    pub fn wait_submitted(&self) -> Result<()> {
+        if self.fence_value == 0 {
+            return Ok(());
+        }
+        self.feedback.wait_submitted(&self.ctx.fault)
+    }
+
     /// Blocks until the GPU finishes this pass.
     pub fn wait(self) -> Result<()> {
         if self.fence_value == 0 {
@@ -3248,7 +4346,7 @@ impl<'a> PendingPass<'a> {
             return self.finished();
         }
         let waited = self.ctx.wait_fence(self.fence_value);
-        self.release(waited.is_ok());
+        self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         waited?;
         self.finished()
     }
@@ -3268,29 +4366,29 @@ impl<'a> PendingPass<'a> {
             Some((event, value)) => (event.clone(), *value),
             None => (self.ctx.fence.clone(), self.fence_value),
         };
-        let polled = (|| {
-            if let Some((milestone, reached)) = &self.milestone {
-                while !milestone.wait_until(*reached, MILESTONE_POLL_MS) {
-                    if event.signaled_value() >= value {
-                        break;
-                    }
-                    self.ctx.fault.check()?;
+        if let Some((milestone, reached)) = &self.milestone {
+            while !milestone.wait_until(*reached, MILESTONE_POLL_MS) {
+                if event.signaled_value() >= value || self.ctx.fault.is_set() {
+                    break;
                 }
             }
-            // Blocked on the event, not polled as on Metal. The watcher's
-            // signal has this thread running again in about 10 us, where a
-            // 20 us sleep lasts 70 here (the default timer slack) and a
-            // thread that wakes that often for nothing keeps its CPU's
-            // clock low: see `clock_thread_high` (2026-11-11).
-            while !event.wait_until(value, FAULT_POLL_MS) {
-                self.ctx.fault.check()?;
+        }
+        // Blocked on the event, not polled as on Metal. The watcher's
+        // signal has this thread running again in about 10 us, where a
+        // 20 us sleep lasts 70 here (the default timer slack) and a
+        // thread that wakes that often for nothing keeps its CPU's
+        // clock low: see `clock_thread_high` (2026-11-11).
+        while !event.wait_until(value, FAULT_POLL_MS) {
+            if self.ctx.fault.is_set() {
+                break;
             }
-            trace::event("polled", "", self.trace, self.fence_value, 0);
-            // The done event may lead the fence; the command memory is only
-            // safe to reuse after the fence.
-            self.ctx.wait_fence(self.fence_value)
-        })();
-        self.release(polled.is_ok());
+        }
+        trace::event("polled", "", self.trace, self.fence_value, 0);
+        // Always wait for the watcher fence before releasing the slot or
+        // returning a fault so every accepted submission for this pass has
+        // finished (or been marked unconfirmed).
+        let polled = self.ctx.wait_fence(self.fence_value);
+        self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         polled?;
         self.finished()
     }

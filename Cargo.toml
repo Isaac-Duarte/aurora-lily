@@ -47,6 +47,10 @@ path = "src/bin/lily-gemma4.rs"
 name = "lily-vision-probe"
 path = "src/bin/lily-vision-probe.rs"
 
+[[bin]]
+name = "lily-ane-probe"
+path = "src/bin/lily-ane-probe.rs"
+
 [dependencies]
 anyhow = { version = "1.0.102", features = ["backtrace"] }
 bytemuck = { version = "1.25.0", features = ["extern_crate_alloc"] }

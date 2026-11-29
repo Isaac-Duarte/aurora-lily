@@ -457,8 +457,6 @@ struct Dev {
     /// Number of submitted Vulkan batches currently waiting on an external
     /// semaphore (`WaitExternal`), decremented once the batch's fence completes.
     ext_wait_in_flight: AtomicUsize,
-    /// Last queue timeline serial successfully accepted by `vkQueueSubmit`.
-    submitted_serial: AtomicU64,
     /// Set once any accepted queue wait fails without confirmed completion
     /// (e.g. a timed-out external semaphore wait); prevents Drop paths from
     /// destroying buffers, semaphores, query pools, or command pools that the
@@ -936,7 +934,6 @@ impl Dev {
                 queue_family_foreign,
                 ext_sem_fd,
                 ext_wait_in_flight: AtomicUsize::new(0),
-                submitted_serial: AtomicU64::new(0),
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
@@ -2313,7 +2310,6 @@ impl Submitter {
         let submitted = self.queue_submit(&cmds, next_serial, ext_waits, ext_signals);
         if submitted.is_ok() {
             self.serial = next_serial;
-            self.dev.submitted_serial.store(next_serial, Ordering::Release);
         }
         trace::event("submitted", "", pass, slot, self.serial);
         submitted
@@ -2331,7 +2327,6 @@ impl Submitter {
         let submitted = self.queue_submit(&[], next_serial, ext_waits, ext_signals);
         if submitted.is_ok() {
             self.serial = next_serial;
-            self.dev.submitted_serial.store(next_serial, Ordering::Release);
         }
         trace::event("submitted", "", pass, u64::from(NO_SLOT), self.serial);
         submitted
@@ -3224,17 +3219,12 @@ impl MetalContext {
         Ok(fence_value)
     }
 
-    /// Blocks until the fence reaches `value`, draining any already-accepted
-    /// queue submissions before returning an error on a fault so callers can
-    /// safely drop buffers when completion is confirmed.
+    /// Blocks until the watcher reaches `value` (so the submitter has finished
+    /// issuing work for this pass and the watcher has confirmed completion of
+    /// every accepted submission up through it, or marked `queue_unconfirmed`),
+    /// then reports any context fault.
     fn wait_fence(&self, value: u64) -> Result<()> {
-        while !self.fence.wait_until(value, 1000) {
-            if self.fault.is_set() {
-                let serial = self.dev.submitted_serial.load(Ordering::Acquire);
-                wait_completed(&self.dev, &self.fault, serial);
-                return self.fault.check();
-            }
-        }
+        while !self.fence.wait_until(value, 1000) {}
         trace::event("woke", "", 0, value, 0);
         self.fault.check()
     }
@@ -4274,8 +4264,8 @@ impl PendingPass<'_> {
 impl Drop for PendingPass<'_> {
     fn drop(&mut self) {
         if self.slot.is_some() {
-            let completed = self.ctx.wait_fence(self.fence_value).is_ok();
-            self.release(completed);
+            let _ = self.ctx.wait_fence(self.fence_value);
+            self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         }
     }
 }
@@ -4356,7 +4346,7 @@ impl<'a> PendingPass<'a> {
             return self.finished();
         }
         let waited = self.ctx.wait_fence(self.fence_value);
-        self.release(waited.is_ok());
+        self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         waited?;
         self.finished()
     }
@@ -4376,37 +4366,29 @@ impl<'a> PendingPass<'a> {
             Some((event, value)) => (event.clone(), *value),
             None => (self.ctx.fence.clone(), self.fence_value),
         };
-        let polled = (|| {
-            if let Some((milestone, reached)) = &self.milestone {
-                while !milestone.wait_until(*reached, MILESTONE_POLL_MS) {
-                    if event.signaled_value() >= value {
-                        break;
-                    }
-                    if self.ctx.fault.is_set() {
-                        let serial = self.ctx.dev.submitted_serial.load(Ordering::Acquire);
-                        wait_completed(&self.ctx.dev, &self.ctx.fault, serial);
-                        self.ctx.fault.check()?;
-                    }
+        if let Some((milestone, reached)) = &self.milestone {
+            while !milestone.wait_until(*reached, MILESTONE_POLL_MS) {
+                if event.signaled_value() >= value || self.ctx.fault.is_set() {
+                    break;
                 }
             }
-            // Blocked on the event, not polled as on Metal. The watcher's
-            // signal has this thread running again in about 10 us, where a
-            // 20 us sleep lasts 70 here (the default timer slack) and a
-            // thread that wakes that often for nothing keeps its CPU's
-            // clock low: see `clock_thread_high` (2026-11-11).
-            while !event.wait_until(value, FAULT_POLL_MS) {
-                if self.ctx.fault.is_set() {
-                    let serial = self.ctx.dev.submitted_serial.load(Ordering::Acquire);
-                    wait_completed(&self.ctx.dev, &self.ctx.fault, serial);
-                    self.ctx.fault.check()?;
-                }
+        }
+        // Blocked on the event, not polled as on Metal. The watcher's
+        // signal has this thread running again in about 10 us, where a
+        // 20 us sleep lasts 70 here (the default timer slack) and a
+        // thread that wakes that often for nothing keeps its CPU's
+        // clock low: see `clock_thread_high` (2026-11-11).
+        while !event.wait_until(value, FAULT_POLL_MS) {
+            if self.ctx.fault.is_set() {
+                break;
             }
-            trace::event("polled", "", self.trace, self.fence_value, 0);
-            // The done event may lead the fence; the command memory is only
-            // safe to reuse after the fence.
-            self.ctx.wait_fence(self.fence_value)
-        })();
-        self.release(polled.is_ok());
+        }
+        trace::event("polled", "", self.trace, self.fence_value, 0);
+        // Always wait for the watcher fence before releasing the slot or
+        // returning a fault so every accepted submission for this pass has
+        // finished (or been marked unconfirmed).
+        let polled = self.ctx.wait_fence(self.fence_value);
+        self.release(!self.ctx.dev.queue_unconfirmed.load(Ordering::Acquire));
         polled?;
         self.finished()
     }

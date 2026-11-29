@@ -174,8 +174,10 @@ impl AneVisionAccel {
             .ok()
             .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
         let caps = ctx.external_interop_caps();
-        let vk_dmabuf_sync =
-            caps.dma_buf && caps.sync_file_import && caps.sync_file_export;
+        let vk_dmabuf_sync = caps.dma_buf
+            && caps.queue_family_foreign
+            && caps.sync_file_import
+            && caps.sync_file_export;
 
         let devs = match probe_devices() {
             Ok(d) => d,

@@ -1510,6 +1510,25 @@ pub fn sync_file_wait_and_check(fd: &OwnedFd, timeout_ms: i32) -> Result<()> {
     Ok(())
 }
 
+/// Non-blocking check for whether a Linux `sync_file` fd has signaled (with
+/// success or error). Used on timeout/error cleanup paths to distinguish an
+/// errored-but-finished fence from a still-pending job whose surfaces must be
+/// quarantined.
+pub fn sync_file_is_signaled(fd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: valid `pollfd` pointing to open sync_file fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return rc > 0 && (pfd.revents & libc::POLLIN) != 0;
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/ane.rs"]
 mod tests;

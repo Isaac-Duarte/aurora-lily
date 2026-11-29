@@ -448,6 +448,9 @@ struct Dev {
     /// usage flags: zero-copy DMA-BUF buffer import/export with other DRM or
     /// accel devices (such as `accel/ane`).
     dma_buf: Option<DmaBufExt>,
+    /// VK_EXT_queue_family_foreign, required for queue-family ownership
+    /// transfers between Vulkan and a separate device/driver (`accel/ane`).
+    queue_family_foreign: bool,
     /// VK_KHR_external_semaphore_fd, when the device has it: cross-device
     /// `SYNC_FILE` / `OPAQUE_FD` semaphore import/export for in-kernel fencing.
     ext_sem_fd: Option<ExtSemaphoreFd>,
@@ -509,6 +512,7 @@ pub struct ExternalInteropCaps {
     pub host_memory: bool,
     pub host_alignment: usize,
     pub dma_buf: bool,
+    pub queue_family_foreign: bool,
     pub external_semaphore_fd: bool,
     pub sync_file_import: bool,
     pub sync_file_export: bool,
@@ -726,6 +730,7 @@ impl Dev {
             let import = has(ash::ext::external_memory_host::NAME);
             let has_dma_buf = has(ash::khr::external_memory_fd::NAME)
                 && has(ash::ext::external_memory_dma_buf::NAME);
+            let queue_family_foreign = has(ash::ext::queue_family_foreign::NAME);
             let has_ext_sem_fd = has(ash::khr::external_semaphore_fd::NAME);
 
             let queues = [vk::DeviceQueueCreateInfo::default()
@@ -746,6 +751,9 @@ impl Dev {
             if has_dma_buf {
                 names.push(ash::khr::external_memory_fd::NAME.as_ptr());
                 names.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+            }
+            if queue_family_foreign {
+                names.push(ash::ext::queue_family_foreign::NAME.as_ptr());
             }
             if has_ext_sem_fd {
                 names.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
@@ -915,6 +923,7 @@ impl Dev {
                 allocations: AtomicUsize::new(0),
                 host_import,
                 dma_buf,
+                queue_family_foreign,
                 ext_sem_fd,
                 priority,
                 matrix_units,
@@ -1723,21 +1732,33 @@ pub struct ExternalSemaphore {
     inner: Arc<ExternalSemaphoreInner>,
 }
 
+#[derive(Default)]
+struct ExternalSemaphoreState {
+    /// Number of in-flight queue submissions referencing this semaphore
+    /// (decremented by the watcher only after the submission's fence signals).
+    in_flight: usize,
+    /// Whether a wait payload has been imported and not yet consumed by a
+    /// submitted wait or export.
+    wait_ready: bool,
+    /// Whether a `vkQueueSubmit` has queued a signal whose `SYNC_FD` payload
+    /// has not yet been exported.
+    exportable_signal: bool,
+}
+
 struct ExternalSemaphoreInner {
     dev: Arc<Dev>,
     semaphore: vk::Semaphore,
-    /// Host synchronization lock per Vulkan external-sync rules on
-    /// `vkImportSemaphoreFdKHR` / `vkGetSemaphoreFdKHR` / submission.
-    host_lock: Mutex<()>,
-    /// Number of in-flight queue submissions still referencing this semaphore
-    /// (decremented by the watcher after queue completion).
-    in_flight: AtomicUsize,
+    /// Host synchronization lock per Vulkan external-sync rules, serializing
+    /// `vkImportSemaphoreFdKHR`, `vkGetSemaphoreFdKHR`, and `vkQueueSubmit`
+    /// state transitions on this semaphore.
+    state: Mutex<ExternalSemaphoreState>,
 }
 
 impl Drop for ExternalSemaphoreInner {
     fn drop(&mut self) {
-        // SAFETY: the watcher holds an Arc clone until queue completion, so
-        // `drop` runs only after every wait/signal submission has completed.
+        // SAFETY: the watcher holds an Arc clone until the submission's
+        // `vk::Fence` signals, so `drop` runs only after every wait/signal
+        // operation on this semaphore has completed.
         unsafe { self.dev.device.destroy_semaphore(self.semaphore, None) };
     }
 }
@@ -1765,8 +1786,7 @@ impl ExternalSemaphore {
             inner: Arc::new(ExternalSemaphoreInner {
                 dev: dev.clone(),
                 semaphore,
-                host_lock: Mutex::new(()),
-                in_flight: AtomicUsize::new(0),
+                state: Mutex::new(ExternalSemaphoreState::default()),
             }),
         })
     }
@@ -1780,9 +1800,9 @@ impl ExternalSemaphore {
     /// Returns an error if a previous GPU submission using this semaphore has
     /// not yet completed.
     pub fn import_sync_file(&self, fd: Option<OwnedFd>) -> Result<()> {
-        let _guard = self.inner.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            self.inner.in_flight.load(Ordering::Acquire) == 0,
+            state.in_flight == 0,
             "cannot import into ExternalSemaphore while a prior GPU submission is still in flight"
         );
         let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
@@ -1794,12 +1814,15 @@ impl ExternalSemaphore {
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
             .fd(raw_fd);
-        // SAFETY: valid semaphore and open sync_file fd (or -1); ownership transfers on Ok(()).
+        // SAFETY: valid semaphore and open sync_file fd (or -1), serialized
+        // against submission under `state`; ownership transfers on Ok(()).
         match unsafe { ext.fns.import_semaphore_fd(&info) } {
             Ok(()) => {
                 if let Some(owned) = fd {
                     std::mem::forget(owned);
                 }
+                state.wait_ready = true;
+                state.exportable_signal = false;
                 Ok(())
             }
             Err(e) => bail!("vkImportSemaphoreFdKHR (SYNC_FILE) failed: {e}"),
@@ -1808,18 +1831,27 @@ impl ExternalSemaphore {
 
     /// Exports the `sync_file` fd representing the fence of the most recently
     /// submitted signal operation on this semaphore. Returns `Ok(None)` when
-    /// Vulkan returns `-1` (signal already completed).
+    /// Vulkan returns `-1` (signal already completed). Returns an error if no
+    /// unexported signal operation has been submitted on this semaphore.
     pub fn export_sync_file(&self) -> Result<Option<OwnedFd>> {
-        let _guard = self.inner.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            state.exportable_signal,
+            "ExternalSemaphore has no submitted signal payload to export"
+        );
         let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
             anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
         })?;
         let info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(self.inner.semaphore)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        // SAFETY: valid semaphore handle; kernel returns a new owned fd (or -1 if signaled).
+        // SAFETY: valid semaphore handle with an unexported signal payload,
+        // serialized against submission under `state`.
         let raw = unsafe { ext.fns.get_semaphore_fd(&info) }
             .map_err(|e| anyhow!("vkGetSemaphoreFdKHR (SYNC_FILE) failed: {e}"))?;
+        // SYNC_FD export has transference semantics: payload is consumed.
+        state.exportable_signal = false;
+        state.wait_ready = false;
         if raw < 0 {
             return Ok(None);
         }
@@ -1925,8 +1957,10 @@ enum Then {
     Signal(SharedEvent, u64),
     /// A pass's end: its feedback, the host time of its first submission
     /// (none for a pass without command buffers), its fence value, and any
-    /// external semaphores retained until the queue completes `serial`.
-    Fence(Arc<Feedback>, Option<f64>, u64, Vec<ExternalSemaphore>),
+    /// submitted `(vk::Fence, external semaphores)` batches retained until each
+    /// batch's fence confirms every wait and signal semaphore operation has
+    /// completed.
+    Fence(Arc<Feedback>, Option<f64>, u64, Vec<(vk::Fence, Vec<ExternalSemaphore>)>),
     /// The trace: the command buffer of this slot completed.
     Seen(u32),
 }
@@ -2110,8 +2144,8 @@ impl Submitter {
             let began = host_secs();
             let pass = submission.pass;
             trace::event("taken", "", pass, 0, 0);
-            let mut pending_waits: Vec<vk::Semaphore> = Vec::new();
-            let mut retained_sems: Vec<ExternalSemaphore> = Vec::new();
+            let mut pending_waits: Vec<ExternalSemaphore> = Vec::new();
+            let mut ext_batches: Vec<(vk::Fence, Vec<ExternalSemaphore>)> = Vec::new();
             let mut idx = 0usize;
             while idx < submission.items.len() {
                 if self.fault.is_set() {
@@ -2124,11 +2158,9 @@ impl Submitter {
                         let slot = *slot;
                         // Attach any immediately following external signals to this submit
                         // so a `SYNC_FILE` export reflects this command buffer's fence directly.
-                        let mut ext_signals: Vec<vk::Semaphore> = Vec::new();
+                        let mut ext_signals: Vec<ExternalSemaphore> = Vec::new();
                         while let Some(Item::SignalExternal(sem)) = submission.items.get(idx + 1) {
-                            sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
-                            retained_sems.push(sem.clone());
-                            ext_signals.push(sem.inner.semaphore);
+                            ext_signals.push(sem.clone());
                             idx += 1;
                         }
                         let at = host_secs();
@@ -2142,25 +2174,36 @@ impl Submitter {
                                 then: Then::Seen(slot),
                             });
                         }
-                        if let Err(e) = submitted {
-                            self.fault.record(format!("{e:#}"));
-                        } else if self.profile {
-                            self.wait_completed(self.serial);
-                            let gpu_secs = match &self.stamps {
-                                Some(stamps) => match stamps.take(&self.dev.device) {
-                                    Ok(secs) => secs,
-                                    Err(e) => {
-                                        self.fault.record(format!("profile timestamps: {e:#}"));
-                                        0.0
-                                    }
-                                },
-                                None => {
-                                    let floor =
-                                        PROFILE_FLOOR_NS.load(Ordering::Relaxed) as f64 * 1e-9;
-                                    (host_secs() - at - floor).max(0.0)
+                        match submitted {
+                            Err(e) => {
+                                self.fault.record(format!("{e:#}"));
+                            }
+                            Ok(ext_batch) => {
+                                if let Some(batch) = ext_batch {
+                                    ext_batches.push(batch);
                                 }
-                            };
-                            kernels.push(profile::KernelSample { name, gpu_secs });
+                                if self.profile {
+                                    self.wait_completed(self.serial);
+                                    let gpu_secs = match &self.stamps {
+                                        Some(stamps) => match stamps.take(&self.dev.device) {
+                                            Ok(secs) => secs,
+                                            Err(e) => {
+                                                self.fault.record(format!(
+                                                    "profile timestamps: {e:#}"
+                                                ));
+                                                0.0
+                                            }
+                                        },
+                                        None => {
+                                            let floor = PROFILE_FLOOR_NS.load(Ordering::Relaxed)
+                                                as f64
+                                                * 1e-9;
+                                            (host_secs() - at - floor).max(0.0)
+                                        }
+                                    };
+                                    kernels.push(profile::KernelSample { name, gpu_secs });
+                                }
+                            }
                         }
                     }
                     Item::Wait(event, value) => {
@@ -2175,18 +2218,16 @@ impl Submitter {
                         });
                     }
                     Item::WaitExternal(sem) => {
-                        sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
-                        retained_sems.push(sem.clone());
-                        pending_waits.push(sem.inner.semaphore);
+                        pending_waits.push(sem.clone());
                     }
                     Item::SignalExternal(sem) => {
                         // Standalone signal with no preceding Cmd: submit an empty barrier
                         // batch carrying any pending waits and this signal semaphore.
-                        sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
-                        retained_sems.push(sem.clone());
-                        let ext_signals = [sem.inner.semaphore];
-                        if let Err(e) = self.submit_sync_only(pass, &pending_waits, &ext_signals) {
-                            self.fault.record(format!("{e:#}"));
+                        let ext_signals = [sem.clone()];
+                        match self.submit_sync_only(pass, &pending_waits, &ext_signals) {
+                            Ok(Some(batch)) => ext_batches.push(batch),
+                            Ok(None) => {}
+                            Err(e) => self.fault.record(format!("{e:#}")),
                         }
                         pending_waits.clear();
                     }
@@ -2194,8 +2235,10 @@ impl Submitter {
                 idx += 1;
             }
             if !pending_waits.is_empty() && !self.fault.is_set() {
-                if let Err(e) = self.submit_sync_only(pass, &pending_waits, &[]) {
-                    self.fault.record(format!("{e:#}"));
+                match self.submit_sync_only(pass, &pending_waits, &[]) {
+                    Ok(Some(batch)) => ext_batches.push(batch),
+                    Ok(None) => {}
+                    Err(e) => self.fault.record(format!("{e:#}")),
                 }
                 pending_waits.clear();
             }
@@ -2216,7 +2259,7 @@ impl Submitter {
                     submission.feedback,
                     first,
                     submission.fence_value,
-                    retained_sems,
+                    ext_batches,
                 ),
             });
         }
@@ -2229,9 +2272,9 @@ impl Submitter {
         cmd: vk::CommandBuffer,
         pass: u64,
         slot: u32,
-        ext_waits: &[vk::Semaphore],
-        ext_signals: &[vk::Semaphore],
-    ) -> Result<()> {
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
         let slot = u64::from(slot);
         if self.serial >= self.window {
             trace::event("window", "", pass, slot, self.serial + 1);
@@ -2249,9 +2292,9 @@ impl Submitter {
     fn submit_sync_only(
         &mut self,
         pass: u64,
-        ext_waits: &[vk::Semaphore],
-        ext_signals: &[vk::Semaphore],
-    ) -> Result<()> {
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
         self.fault.check()?;
         self.serial += 1;
         trace::event("submit", "", pass, u64::from(NO_SLOT), self.serial);
@@ -2263,9 +2306,9 @@ impl Submitter {
     fn queue_submit(
         &self,
         cmds: &[vk::CommandBuffer],
-        ext_waits: &[vk::Semaphore],
-        ext_signals: &[vk::Semaphore],
-    ) -> Result<()> {
+        ext_waits: &[ExternalSemaphore],
+        ext_signals: &[ExternalSemaphore],
+    ) -> Result<Option<(vk::Fence, Vec<ExternalSemaphore>)>> {
         if ext_waits.is_empty() && ext_signals.is_empty() {
             let values = [self.serial];
             let mut timeline =
@@ -2277,39 +2320,107 @@ impl Submitter {
                 .push_next(&mut timeline)];
             // SAFETY: this thread alone uses the queue; the command buffers stay alive until
             // their pass completes.
-            return unsafe {
+            unsafe {
                 self.dev.device.queue_submit(self.dev.queue, &info, vk::Fence::null())
             }
-            .map_err(|e| anyhow!("queue submission failed: {e}"));
+            .map_err(|e| anyhow!("queue submission failed: {e}"))?;
+            return Ok(None);
         }
 
-        // Mixed timeline (`self.dev.completed`) + external binary semaphores: Vulkan 1.2
-        // requires `TimelineSemaphoreSubmitInfo` value counts to match semaphore counts,
-        // with 0 for binary semaphore slots.
+        // Lock every external semaphore referenced by this batch in canonical
+        // pointer order so `vkQueueSubmit` is serialized against host-side
+        // `import_sync_file` / `export_sync_file` calls and can never deadlock.
+        let mut locked_order: Vec<(usize, bool, &ExternalSemaphore)> =
+            Vec::with_capacity(ext_waits.len() + ext_signals.len());
+        for sem in ext_waits {
+            locked_order.push((Arc::as_ptr(&sem.inner) as usize, false, sem));
+        }
+        for sem in ext_signals {
+            locked_order.push((Arc::as_ptr(&sem.inner) as usize, true, sem));
+        }
+        locked_order.sort_by_key(|&(addr, _, _)| addr);
+        for pair in locked_order.windows(2) {
+            ensure!(
+                pair[0].0 != pair[1].0,
+                "ExternalSemaphore referenced more than once in the same Vulkan submit batch"
+            );
+        }
+        let mut guards: Vec<(bool, std::sync::MutexGuard<'_, ExternalSemaphoreState>)> =
+            Vec::with_capacity(locked_order.len());
+        for &(_, is_signal, sem) in &locked_order {
+            let guard = sem.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if is_signal {
+                ensure!(
+                    guard.in_flight == 0 && !guard.exportable_signal,
+                    "cannot signal ExternalSemaphore while still in flight or holding an unexported signal"
+                );
+            } else {
+                ensure!(
+                    guard.wait_ready,
+                    "cannot wait on ExternalSemaphore without an imported SYNC_FILE payload"
+                );
+            }
+            guards.push((is_signal, guard));
+        }
+
+        // Attach a `vk::Fence` to this external-semaphore submit so the watcher
+        // confirms every wait and binary signal semaphore operation completed
+        // (Vulkan does not order two semaphore signals within the same batch).
+        // SAFETY: valid device handle.
+        let fence = unsafe {
+            self.dev
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| anyhow!("creating external-semaphore submission fence failed: {e}"))?;
+
+        let raw_waits: Vec<vk::Semaphore> =
+            ext_waits.iter().map(|s| s.inner.semaphore).collect();
         let wait_stages: Vec<vk::PipelineStageFlags> =
-            vec![vk::PipelineStageFlags::ALL_COMMANDS; ext_waits.len()];
-        let wait_values = vec![0u64; ext_waits.len()];
+            vec![vk::PipelineStageFlags::ALL_COMMANDS; raw_waits.len()];
+        let wait_values = vec![0u64; raw_waits.len()];
         let mut sig_sems = Vec::with_capacity(1 + ext_signals.len());
         let mut sig_values = Vec::with_capacity(1 + ext_signals.len());
         sig_sems.push(self.dev.completed);
         sig_values.push(self.serial);
-        for &s in ext_signals {
-            sig_sems.push(s);
+        for s in ext_signals {
+            sig_sems.push(s.inner.semaphore);
             sig_values.push(0);
         }
         let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&wait_values)
             .signal_semaphore_values(&sig_values);
         let info = [vk::SubmitInfo::default()
-            .wait_semaphores(ext_waits)
+            .wait_semaphores(&raw_waits)
             .wait_dst_stage_mask(&wait_stages)
             .command_buffers(cmds)
             .signal_semaphores(&sig_sems)
             .push_next(&mut timeline)];
-        // SAFETY: this thread alone uses the queue; every wait/signal semaphore is kept alive
-        // by `Submission::items` until after `queue_submit` and pass completion.
-        unsafe { self.dev.device.queue_submit(self.dev.queue, &info, vk::Fence::null()) }
-            .map_err(|e| anyhow!("queue submission failed: {e}"))
+        // SAFETY: this thread alone uses the queue; every external semaphore is
+        // locked in `guards` and kept alive by the returned batch until `fence`
+        // signals in the watcher.
+        let submit_res = unsafe { self.dev.device.queue_submit(self.dev.queue, &info, fence) };
+        match submit_res {
+            Ok(()) => {
+                for (is_signal, guard) in &mut guards {
+                    guard.in_flight += 1;
+                    if *is_signal {
+                        guard.exportable_signal = true;
+                        guard.wait_ready = false;
+                    } else {
+                        guard.wait_ready = false;
+                    }
+                }
+                let batch_sems: Vec<ExternalSemaphore> =
+                    locked_order.into_iter().map(|(_, _, s)| s.clone()).collect();
+                Ok(Some((fence, batch_sems)))
+            }
+            Err(e) => {
+                // SAFETY: `fence` was never submitted to any queue.
+                unsafe { self.dev.device.destroy_fence(fence, None) };
+                Err(anyhow!("queue submission failed: {e}"))
+            }
+        }
     }
 
     /// Blocks until the queue has completed `serial` command buffers, or a
@@ -2403,11 +2514,50 @@ fn watch(
                     }
                 }
             }
-            Then::Fence(feedback, first, value, retained_sems) => {
-                for sem in &retained_sems {
-                    sem.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+            Then::Fence(feedback, first, value, ext_batches) => {
+                // Retire every submitted external-semaphore batch only after its
+                // own `vk::Fence` confirms all wait and binary signal semaphore
+                // operations have finished, even if a later submit set `fault`.
+                for (vk_fence, batch_sems) in ext_batches {
+                    let wait_res = loop {
+                        // SAFETY: `vk_fence` was submitted by `Submitter::queue_submit`.
+                        match unsafe {
+                            dev.device.wait_for_fences(&[vk_fence], true, 1_000_000_000)
+                        } {
+                            Ok(()) => break Ok(()),
+                            Err(vk::Result::TIMEOUT) => {}
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    match wait_res {
+                        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            if let Err(e) = wait_res {
+                                fault.record(format!(
+                                    "waiting for external-semaphore fence failed: {e}"
+                                ));
+                            }
+                            // SAFETY: fence signaled (or device lost so queue execution stopped).
+                            unsafe { dev.device.destroy_fence(vk_fence, None) };
+                            for sem in &batch_sems {
+                                let mut state = sem
+                                    .inner
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                state.in_flight = state.in_flight.saturating_sub(1);
+                            }
+                            drop(batch_sems);
+                        }
+                        Err(e) => {
+                            fault.record(format!(
+                                "waiting for external-semaphore fence failed: {e}"
+                            ));
+                            // Queue completion is unconfirmed: keep handles alive
+                            // rather than destroying an in-use Vulkan semaphore/fence.
+                            std::mem::forget(batch_sems);
+                        }
+                    }
                 }
-                drop(retained_sems);
                 trace::event_at(now, "fence", "", 0, value, serial);
                 let (start, end) = match first {
                     Some(first) => (first.max(last_end), now),
@@ -2743,6 +2893,7 @@ impl MetalContext {
                 .dma_buf
                 .as_ref()
                 .is_some_and(|d| d.importable && d.exportable),
+            queue_family_foreign: self.dev.queue_family_foreign,
             external_semaphore_fd: ext_sem,
             sync_file_import: sf_in,
             sync_file_export: sf_out,
@@ -3751,13 +3902,17 @@ impl<'a> ComputePass<'a> {
     }
 
     /// Releases an external `dma-buf` buffer from the Vulkan compute queue to
-    /// `VK_QUEUE_FAMILY_EXTERNAL` so an external accelerator (e.g. `accel/ane`)
-    /// observes prior GPU writes / completed reads once the accompanying
-    /// semaphore signals.
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT` so a separate device/driver (e.g.
+    /// `accel/ane`) observes prior GPU writes / completed reads once the
+    /// accompanying semaphore signals.
     pub fn external_buffer_release(&self, buf: &GpuBuffer) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&buf.dev, &self.ctx.dev),
             "external buffer belongs to a different Vulkan device"
+        );
+        ensure!(
+            self.ctx.dev.queue_family_foreign,
+            "the Vulkan device lacks VK_EXT_queue_family_foreign"
         );
         let qf = self.ctx.dev.queue_family;
         self.with_cmd(|device, seg, _| {
@@ -3770,7 +3925,7 @@ impl<'a> ComputePass<'a> {
                 )
                 .dst_access_mask(vk::AccessFlags::empty())
                 .src_queue_family_index(qf)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .buffer(buf.buffer)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)];
@@ -3791,13 +3946,18 @@ impl<'a> ComputePass<'a> {
         })
     }
 
-    /// Acquires an external `dma-buf` buffer from `VK_QUEUE_FAMILY_EXTERNAL`
+    /// Acquires an external `dma-buf` buffer from `VK_QUEUE_FAMILY_FOREIGN_EXT`
     /// onto the Vulkan compute queue after waiting on an external semaphore so
-    /// GPU shaders/transfers observe writes from an external accelerator.
+    /// GPU shaders/transfers observe writes from a separate device/driver and
+    /// reclaim ownership of buffers previously released to it.
     pub fn external_buffer_acquire(&self, buf: &GpuBuffer) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&buf.dev, &self.ctx.dev),
             "external buffer belongs to a different Vulkan device"
+        );
+        ensure!(
+            self.ctx.dev.queue_family_foreign,
+            "the Vulkan device lacks VK_EXT_queue_family_foreign"
         );
         let qf = self.ctx.dev.queue_family;
         self.with_cmd(|device, seg, _| {
@@ -3809,7 +3969,7 @@ impl<'a> ComputePass<'a> {
                         | vk::AccessFlags::TRANSFER_READ
                         | vk::AccessFlags::TRANSFER_WRITE,
                 )
-                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .dst_queue_family_index(qf)
                 .buffer(buf.buffer)
                 .offset(0)

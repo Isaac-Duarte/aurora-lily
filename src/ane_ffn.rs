@@ -24,6 +24,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -32,7 +34,7 @@ use rayon::prelude::*;
 
 use crate::ane::{
     AneH16Program, AneSurfaceMapping, DRM_ANE_ABI_V3, dup_fd_cloexec, probe_devices,
-    sync_file_wait_and_check,
+    sync_file_is_signaled, sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
     AneTarget, compile_linear_fp16, compile_linear_int4, compile_linear_int8,
@@ -110,6 +112,26 @@ pub fn parse_prefill_env(
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
 const ANE_SYNC_WAIT_MS: i32 = 30_000;
 
+struct TrackedAneFence {
+    fd: OwnedFd,
+    quarantine: Arc<AtomicBool>,
+}
+
+fn drain_ane_fence(entry: TrackedAneFence) -> Result<()> {
+    match sync_file_wait_and_check(&entry.fd, ANE_SYNC_WAIT_MS) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // If the kernel fence has not actually signaled (e.g. poll timeout
+            // or wait error), the ANE job may still be accessing this program's
+            // surfaces; quarantine them so they are never reused.
+            if !sync_file_is_signaled(&entry.fd) {
+                entry.quarantine.store(true, Ordering::Release);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Bounded ring of asynchronous [`PendingPass`] handles and duplicated ANE
 /// `sync_file` completion handles kept alive while GPU <-> ANE passes chain
 /// in-kernel via `SYNC_FD`.
@@ -120,7 +142,7 @@ const ANE_SYNC_WAIT_MS: i32 = 30_000;
 /// so async ANE errors never silently yield stale activations.
 pub struct PendingRing<'a> {
     in_flight: VecDeque<PendingPass<'a>>,
-    ane_fences: VecDeque<OwnedFd>,
+    ane_fences: VecDeque<TrackedAneFence>,
     max_in_flight: usize,
 }
 
@@ -133,10 +155,25 @@ impl<'a> PendingRing<'a> {
         }
     }
 
-    /// Retains a duplicated completion handle on an accepted ANE `sync_file` so
-    /// its status is checked when the ring drains or completes.
-    pub fn track_ane_fence(&mut self, fd: OwnedFd) {
-        self.ane_fences.push_back(fd);
+    /// Duplicates `out_fd` to track completion in this ring and returns the
+    /// original handle for `import_sync_file`. If duplication fails, retains
+    /// the original `out_fd` in the ring so cleanup still drains or quarantines
+    /// the accepted ANE job before returning.
+    fn track_and_split_ane_fence(
+        &mut self,
+        out_fd: OwnedFd,
+        quarantine: Arc<AtomicBool>,
+    ) -> Result<OwnedFd> {
+        match dup_fd_cloexec(&out_fd) {
+            Ok(dup) => {
+                self.ane_fences.push_back(TrackedAneFence { fd: dup, quarantine });
+                Ok(out_fd)
+            }
+            Err(e) => {
+                self.ane_fences.push_back(TrackedAneFence { fd: out_fd, quarantine });
+                Err(e)
+            }
+        }
     }
 
     /// Records a submitted pass and waits on the oldest only when the ring
@@ -148,9 +185,9 @@ impl<'a> PendingRing<'a> {
                 oldest.wait()?;
             }
             if self.ane_fences.len() > self.max_in_flight
-                && let Some(fd) = self.ane_fences.pop_front()
+                && let Some(entry) = self.ane_fences.pop_front()
             {
-                sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS)?;
+                drain_ane_fence(entry)?;
             }
         }
         Ok(())
@@ -165,8 +202,8 @@ impl<'a> PendingRing<'a> {
                 first_err.get_or_insert(e);
             }
         }
-        while let Some(fd) = self.ane_fences.pop_front() {
-            if let Err(e) = sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS) {
+        while let Some(entry) = self.ane_fences.pop_front() {
+            if let Err(e) = drain_ane_fence(entry) {
                 first_err.get_or_insert(e);
             }
         }
@@ -179,10 +216,10 @@ impl<'a> PendingRing<'a> {
 
 impl Drop for PendingRing<'_> {
     fn drop(&mut self) {
-        // Ensure any remaining accepted ANE jobs finish before returning on an
-        // error path so surfaces are not reused while ANE is still running.
-        while let Some(fd) = self.ane_fences.pop_front() {
-            let _ = sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS);
+        // Ensure any remaining accepted ANE jobs finish (or quarantine their
+        // surfaces if unconfirmed) before returning on an error path.
+        while let Some(entry) = self.ane_fences.pop_front() {
+            let _ = drain_ane_fence(entry);
         }
     }
 }
@@ -207,6 +244,7 @@ pub struct AneLinear {
     // Dropped before `prog` so imported GPU buffers / mmaps release before closing the fd.
     backend: AneLinearBackend,
     prog: AneH16Program,
+    quarantined: Arc<AtomicBool>,
     in_stride: usize,
     out_stride: usize,
     in_channels: usize,
@@ -267,11 +305,20 @@ impl AneLinear {
         Ok(Self {
             backend,
             prog,
+            quarantined: Arc::new(AtomicBool::new(false)),
             in_stride: stride,
             out_stride: stride,
             in_channels,
             out_channels,
         })
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        ensure!(
+            !self.quarantined.load(Ordering::Acquire),
+            "ANE program surfaces are quarantined after an unconfirmed completion timeout"
+        );
+        Ok(())
     }
 
     pub fn is_dmabuf_sync(&self) -> bool {
@@ -308,6 +355,8 @@ impl AneLinear {
         );
         let mid_c = first.out_channels;
 
+        first.ensure_healthy()?;
+        second.ensure_healthy()?;
         match (&mut first.backend, &mut second.backend) {
             (
                 AneLinearBackend::DmaBufSync {
@@ -341,13 +390,15 @@ impl AneLinear {
                     .prog
                     .exec_sync(in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp first) returned no out_fence"))?;
-                ring.track_ane_fence(dup_fd_cloexec(&first_out_fd)?);
+                let first_out_fd =
+                    ring.track_and_split_ane_fence(first_out_fd, first.quarantined.clone())?;
                 first_sem_out.import_sync_file(Some(first_out_fd))?;
                 ring.push(pending1)?;
 
                 let mid = ctx.begin()?;
                 mid.set_short();
                 mid.wait_external_semaphore(first_sem_out)?;
+                mid.external_buffer_acquire(first_in)?;
                 mid.external_buffer_acquire(first_out)?;
                 ane_k::gelu_erf_f16(
                     ctx,
@@ -369,12 +420,14 @@ impl AneLinear {
                     .prog
                     .exec_sync(second_in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp second) returned no out_fence"))?;
-                ring.track_ane_fence(dup_fd_cloexec(&second_out_fd)?);
+                let second_out_fd =
+                    ring.track_and_split_ane_fence(second_out_fd, second.quarantined.clone())?;
                 second_sem_out.import_sync_file(Some(second_out_fd))?;
                 ring.push(pending2)?;
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
+                next.external_buffer_acquire(second_in)?;
                 next.external_buffer_acquire(second_out)?;
                 ane_k::unpack_f16_to_f32(
                     ctx,
@@ -465,6 +518,7 @@ impl AneLinear {
             );
         }
 
+        self.ensure_healthy()?;
         match &mut self.backend {
             AneLinearBackend::DmaBufSync {
                 in_gpu,
@@ -490,13 +544,15 @@ impl AneLinear {
                     .prog
                     .exec_sync(in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                ring.track_ane_fence(dup_fd_cloexec(&out_fd)?);
+                let out_fd =
+                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
                 sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
                 ring.push(pending)?;
 
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
+                next.external_buffer_acquire(in_gpu)?;
                 next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_f32(
@@ -712,6 +768,7 @@ impl AneDenseFfn {
         let dmabuf_sync = !no_dmabuf
             && dev.supports_h16_dmabuf_sync()
             && vk_caps.dma_buf
+            && vk_caps.queue_family_foreign
             && vk_caps.sync_file_import
             && vk_caps.sync_file_export;
 
@@ -1262,6 +1319,14 @@ impl AneDenseFfn {
         let AneFfnLayer { gate_up, down } = &mut *layer;
 
         if down.is_dmabuf_sync() {
+            down.ensure_healthy()?;
+            match gate_up {
+                GateUpProj::Fused(gu) => gu.ensure_healthy()?,
+                GateUpProj::Split { gate, up } => {
+                    gate.ensure_healthy()?;
+                    up.ensure_healthy()?;
+                }
+            }
             let AneLinearBackend::DmaBufSync {
                 in_gpu: down_in_gpu,
                 out_gpu: down_out_gpu,
@@ -1303,13 +1368,15 @@ impl AneDenseFfn {
                         gu.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(|| {
                             anyhow!("H16_EXEC_SYNC (gate_up) returned no out_fence")
                         })?;
-                    ring.track_ane_fence(dup_fd_cloexec(&out_fd)?);
+                    let out_fd =
+                        ring.track_and_split_ane_fence(out_fd, gu.quarantined.clone())?;
                     gu_sem_out.import_sync_file(Some(out_fd))?;
                     ring.push(pending1)?;
 
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
+                    mid.external_buffer_acquire(gu_in_gpu)?;
                     mid.external_buffer_acquire(gu_out_gpu)?;
                     ane_k::swiglu_f16(
                         ctx,
@@ -1377,14 +1444,16 @@ impl AneDenseFfn {
                         gate.prog.exec_sync(gate_in_fd.as_ref(), true)?.ok_or_else(
                             || anyhow!("H16_EXEC_SYNC (gate) returned no out_fence"),
                         )?;
-                    // Track gate fence immediately so PendingRing::drop drains ANE
-                    // if `up` submission fails below.
-                    ring.track_ane_fence(dup_fd_cloexec(&gate_out_fd)?);
+                    // Track gate fence immediately (retaining original on dup failure) so
+                    // PendingRing::drop drains or quarantines ANE if `up` submission fails.
+                    let gate_out_fd = ring
+                        .track_and_split_ane_fence(gate_out_fd, gate.quarantined.clone())?;
                     let up_out_fd =
                         up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(|| {
                             anyhow!("H16_EXEC_SYNC (up) returned no out_fence")
                         })?;
-                    ring.track_ane_fence(dup_fd_cloexec(&up_out_fd)?);
+                    let up_out_fd =
+                        ring.track_and_split_ane_fence(up_out_fd, up.quarantined.clone())?;
                     gate_sem_out.import_sync_file(Some(gate_out_fd))?;
                     up_sem_out.import_sync_file(Some(up_out_fd))?;
                     ring.push(pending1)?;
@@ -1393,6 +1462,8 @@ impl AneDenseFfn {
                     mid.set_short();
                     mid.wait_external_semaphore(gate_sem_out)?;
                     mid.wait_external_semaphore(up_sem_out)?;
+                    mid.external_buffer_acquire(gate_in_gpu)?;
+                    mid.external_buffer_acquire(up_in_gpu)?;
                     mid.external_buffer_acquire(gate_out_gpu)?;
                     mid.external_buffer_acquire(up_out_gpu)?;
                     ane_k::swiglu_f16(
@@ -1424,12 +1495,14 @@ impl AneDenseFfn {
                 .prog
                 .exec_sync(down_in_fd.as_ref(), true)?
                 .ok_or_else(|| anyhow!("H16_EXEC_SYNC (down) returned no out_fence"))?;
-            ring.track_ane_fence(dup_fd_cloexec(&down_out_fd)?);
+            let down_out_fd =
+                ring.track_and_split_ane_fence(down_out_fd, down.quarantined.clone())?;
             down_sem_out.import_sync_file(Some(down_out_fd))?;
             ring.push(pending2)?;
 
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;
+            next.external_buffer_acquire(down_in_gpu)?;
             next.external_buffer_acquire(down_out_gpu)?;
             ane_k::unpack_f16_to_f32(
                 ctx,

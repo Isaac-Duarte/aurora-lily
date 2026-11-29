@@ -158,6 +158,7 @@ mod linux {
                     caps.host_memory, caps.host_alignment
                 );
                 println!("dma_buf import/export:  {}", caps.dma_buf);
+                println!("queue_family_foreign:   {}", caps.queue_family_foreign);
                 println!(
                     "external_semaphore_fd:  {} (sync_file in={} out={}, opaque_fd in={} out={})",
                     caps.external_semaphore_fd,
@@ -789,6 +790,7 @@ mod linux {
                 let caps = ctx.external_interop_caps();
                 if prog.info().supports_h16_dmabuf_sync()
                     && caps.dma_buf
+                    && caps.queue_family_foreign
                     && caps.sync_file_import
                     && caps.sync_file_export
                 {
@@ -836,11 +838,12 @@ mod linux {
                             })?;
                         let fd_check = lily::ane::dup_fd_cloexec(&fd_out)?;
 
-                        // 3. GPU waits in-kernel on `fd_out`, acquires output dma-buf, reads zero-copy, and releases.
+                        // 3. GPU waits in-kernel on `fd_out`, reacquires input+output dma-bufs, reads zero-copy, and releases output.
                         sem_ane_to_gpu.import_sync_file(Some(fd_out))?;
                         let p2 = ctx.begin()?;
                         p2.set_short();
                         p2.wait_external_semaphore(&sem_ane_to_gpu)?;
+                        p2.external_buffer_acquire(&gpu_ane_in)?;
                         p2.external_buffer_acquire(&gpu_ane_out)?;
                         p2.copy_buffer(
                             &gpu_ane_out,

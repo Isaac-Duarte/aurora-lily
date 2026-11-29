@@ -456,7 +456,8 @@ impl AneVisionAccel {
         let mut start = 0usize;
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
-            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let tx_view = tx.view(0, &[m, h])?;
+            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -469,7 +470,7 @@ impl AneVisionAccel {
                     p.set_short();
                     Ok(p)
                 },
-                &tx,
+                &tx_view,
                 m,
                 &[(&tq, 0, h), (&tk, h, h), (&tv, 2 * h, h)],
                 |_| Ok(()),
@@ -508,7 +509,8 @@ impl AneVisionAccel {
         let mut start = 0usize;
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
-            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let tx_view = tx.view(0, &[m, h])?;
+            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -521,7 +523,7 @@ impl AneVisionAccel {
                     p.set_short();
                     Ok(p)
                 },
-                &tx,
+                &tx_view,
                 m,
                 &[(&ty, 0, h)],
                 |_| Ok(()),
@@ -556,7 +558,8 @@ impl AneVisionAccel {
         let mut start = 0usize;
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
-            tx.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            let tx_view = tx.view(0, &[m, h])?;
+            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -571,7 +574,7 @@ impl AneVisionAccel {
                     p.set_short();
                     Ok(p)
                 },
-                &tx,
+                &tx_view,
                 &ty,
                 m,
             )?;
@@ -629,7 +632,8 @@ impl AneVisionAccel {
         let mut start = 0usize;
         while start < n_merged {
             let m = (n_merged - start).min(self.chunk_m);
-            tx.write_bytes(bytemuck::cast_slice(
+            let tx_view = tx.view(0, &[m, merged_dim])?;
+            tx_view.write_bytes(bytemuck::cast_slice(
                 &merged[start * merged_dim..(start + m) * merged_dim],
             ))?;
             let pass = ctx.begin()?;
@@ -646,7 +650,7 @@ impl AneVisionAccel {
                     p.set_short();
                     Ok(p)
                 },
-                &tx,
+                &tx_view,
                 &ty,
                 m,
             )?;

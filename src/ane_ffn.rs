@@ -22,6 +22,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +30,10 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use half::f16;
 use rayon::prelude::*;
 
-use crate::ane::{AneH16Program, AneSurfaceMapping, DRM_ANE_ABI_V3, probe_devices};
+use crate::ane::{
+    AneH16Program, AneSurfaceMapping, DRM_ANE_ABI_V3, dup_fd_cloexec, probe_devices,
+    sync_file_wait_and_check,
+};
 use crate::ane_hwx::{
     AneTarget, compile_linear_fp16, compile_linear_int4, compile_linear_int8,
     quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
@@ -103,14 +107,20 @@ pub fn parse_prefill_env(
     Some(AnePrefillConfig { quant, enable_mixer })
 }
 
-/// Bounded ring of asynchronous [`PendingPass`] handles kept alive while
-/// GPU <-> ANE passes chain in-kernel via `SYNC_FD`.
+/// Timeout when draining an accepted ANE `sync_file` completion handle.
+const ANE_SYNC_WAIT_MS: i32 = 30_000;
+
+/// Bounded ring of asynchronous [`PendingPass`] handles and duplicated ANE
+/// `sync_file` completion handles kept alive while GPU <-> ANE passes chain
+/// in-kernel via `SYNC_FD`.
 ///
 /// Keeping submitted passes alive avoids blocking in [`PendingPass::drop`] on
 /// every handoff; draining once the ring exceeds `max_in_flight` bounds command
-/// pool / arena memory without starving the GPU or ANE pipelines.
+/// pool / arena memory and checks every accepted ANE job's kernel fence status
+/// so async ANE errors never silently yield stale activations.
 pub struct PendingRing<'a> {
     in_flight: VecDeque<PendingPass<'a>>,
+    ane_fences: VecDeque<OwnedFd>,
     max_in_flight: usize,
 }
 
@@ -118,8 +128,15 @@ impl<'a> PendingRing<'a> {
     pub fn new(max_in_flight: usize) -> Self {
         Self {
             in_flight: VecDeque::with_capacity(max_in_flight.saturating_add(1)),
+            ane_fences: VecDeque::with_capacity(max_in_flight.saturating_add(2)),
             max_in_flight: max_in_flight.max(1),
         }
+    }
+
+    /// Retains a duplicated completion handle on an accepted ANE `sync_file` so
+    /// its status is checked when the ring drains or completes.
+    pub fn track_ane_fence(&mut self, fd: OwnedFd) {
+        self.ane_fences.push_back(fd);
     }
 
     /// Records a submitted pass and waits on the oldest only when the ring
@@ -130,16 +147,43 @@ impl<'a> PendingRing<'a> {
             if let Some(oldest) = self.in_flight.pop_front() {
                 oldest.wait()?;
             }
+            if self.ane_fences.len() > self.max_in_flight
+                && let Some(fd) = self.ane_fences.pop_front()
+            {
+                sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS)?;
+            }
         }
         Ok(())
     }
 
-    /// Waits for every remaining in-flight pass and recycles its command pool.
+    /// Waits for every remaining in-flight GPU pass and checks every accepted
+    /// ANE `sync_file` fence status.
     pub fn wait_all(mut self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
         while let Some(p) = self.in_flight.pop_front() {
-            p.wait()?;
+            if let Err(e) = p.wait() {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        while let Some(fd) = self.ane_fences.pop_front() {
+            if let Err(e) = sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS) {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PendingRing<'_> {
+    fn drop(&mut self) {
+        // Ensure any remaining accepted ANE jobs finish before returning on an
+        // error path so surfaces are not reused while ANE is still running.
+        while let Some(fd) = self.ane_fences.pop_front() {
+            let _ = sync_file_wait_and_check(&fd, ANE_SYNC_WAIT_MS);
+        }
     }
 }
 
@@ -288,20 +332,23 @@ impl AneLinear {
                     first.in_channels,
                     first.in_stride,
                 )?;
+                pass.external_buffer_release(first_in)?;
                 pass.signal_external_semaphore(first_sem_in)?;
                 let pending1 = pass.commit()?;
                 pending1.wait_submitted()?;
                 let in_fd = first_sem_in.export_sync_file()?;
                 let first_out_fd = first
                     .prog
-                    .exec_sync(Some(&in_fd), true)?
+                    .exec_sync(in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp first) returned no out_fence"))?;
-                first_sem_out.import_sync_file(first_out_fd)?;
+                ring.track_ane_fence(dup_fd_cloexec(&first_out_fd)?);
+                first_sem_out.import_sync_file(Some(first_out_fd))?;
                 ring.push(pending1)?;
 
                 let mid = ctx.begin()?;
                 mid.set_short();
                 mid.wait_external_semaphore(first_sem_out)?;
+                mid.external_buffer_acquire(first_out)?;
                 ane_k::gelu_erf_f16(
                     ctx,
                     &mid,
@@ -312,19 +359,23 @@ impl AneLinear {
                     m,
                     mid_c,
                 )?;
+                mid.external_buffer_release(first_out)?;
+                mid.external_buffer_release(second_in)?;
                 mid.signal_external_semaphore(second_sem_in)?;
                 let pending2 = mid.commit()?;
                 pending2.wait_submitted()?;
                 let second_in_fd = second_sem_in.export_sync_file()?;
                 let second_out_fd = second
                     .prog
-                    .exec_sync(Some(&second_in_fd), true)?
+                    .exec_sync(second_in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp second) returned no out_fence"))?;
-                second_sem_out.import_sync_file(second_out_fd)?;
+                ring.track_ane_fence(dup_fd_cloexec(&second_out_fd)?);
+                second_sem_out.import_sync_file(Some(second_out_fd))?;
                 ring.push(pending2)?;
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
+                next.external_buffer_acquire(second_out)?;
                 ane_k::unpack_f16_to_f32(
                     ctx,
                     &next,
@@ -335,6 +386,7 @@ impl AneLinear {
                     m,
                     second.out_channels,
                 )?;
+                next.external_buffer_release(second_out)?;
                 next.memory_barrier()?;
                 Ok(next)
             }
@@ -343,32 +395,36 @@ impl AneLinear {
                 AneLinearBackend::MmapInPlace { in_map: second_in, out_map: second_out },
             ) => {
                 pass.commit_wait()?;
-                let in_f32 = tensor_f32_slice(input, m * first.in_channels)?;
+                let in_f32 = read_tensor_f32_prefix(input, m * first.in_channels)?;
+                // SAFETY: GPU pass finished and ANE is idle on `first`.
                 pack_f32_to_fp16_surface(
-                    in_f32,
+                    &in_f32,
                     m,
                     first.in_channels,
                     first.in_stride,
-                    first_in.as_mut_slice()?,
+                    unsafe { first_in.as_mut_slice()? },
                 )?;
                 first.prog.exec_in_place()?;
+                // SAFETY: `first` finished and `second` is idle.
                 gelu_erf_fp16_surfaces(
-                    first_out.as_slice(),
+                    unsafe { first_out.as_slice() },
                     first.out_stride,
                     m,
                     mid_c,
                     second.in_stride,
-                    second_in.as_mut_slice()?,
+                    unsafe { second_in.as_mut_slice()? },
                 )?;
                 second.prog.exec_in_place()?;
-                let out_f32 = tensor_f32_slice_mut(output, m * second.out_channels)?;
+                let mut out_f32 = vec![0.0f32; m * second.out_channels];
+                // SAFETY: `second` finished before reading output surface.
                 unpack_fp16_surface_to_f32(
-                    second_out.as_slice(),
+                    unsafe { second_out.as_slice() },
                     second.out_stride,
                     m,
                     second.out_channels,
-                    out_f32,
+                    &mut out_f32,
                 )?;
+                write_tensor_f32_prefix(output, &out_f32)?;
                 begin_pass(ctx)
             }
             _ => bail!("mismatched ANE backends in run_gelu_erf_pair"),
@@ -425,20 +481,23 @@ impl AneLinear {
                     self.in_channels,
                     self.in_stride,
                 )?;
+                pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 pending.wait_submitted()?;
                 let in_fd = sem_gpu_to_ane.export_sync_file()?;
                 let out_fd = self
                     .prog
-                    .exec_sync(Some(&in_fd), true)?
+                    .exec_sync(in_fd.as_ref(), true)?
                     .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                sem_ane_to_gpu.import_sync_file(out_fd)?;
+                ring.track_ane_fence(dup_fd_cloexec(&out_fd)?);
+                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
                 ring.push(pending)?;
 
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
+                next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_f32(
                         ctx,
@@ -451,31 +510,35 @@ impl AneLinear {
                         out_c,
                     )?;
                 }
+                next.external_buffer_release(out_gpu)?;
                 next.memory_barrier()?;
                 Ok(next)
             }
             AneLinearBackend::MmapInPlace { in_map, out_map } => {
                 while_ane_runs(&pass)?;
                 pass.commit_wait()?;
-                let in_f32 = tensor_f32_slice(input, m * self.in_channels)?;
+                let in_f32 = read_tensor_f32_prefix(input, m * self.in_channels)?;
+                // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
                 pack_f32_to_fp16_surface(
-                    in_f32,
+                    &in_f32,
                     m,
                     self.in_channels,
                     self.in_stride,
-                    in_map.as_mut_slice()?,
+                    unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
                 for &(dst, ch_off, out_c) in outputs {
-                    let dst_f32 = tensor_f32_slice_mut(dst, m * out_c)?;
+                    let mut dst_f32 = vec![0.0f32; m * out_c];
+                    // SAFETY: `exec_in_place` completed before reading output surface.
                     unpack_fp16_surface_slice_to_f32(
-                        out_map.as_slice(),
+                        unsafe { out_map.as_slice() },
                         self.out_stride,
                         ch_off,
                         m,
                         out_c,
-                        dst_f32,
+                        &mut dst_f32,
                     )?;
+                    write_tensor_f32_prefix(dst, &dst_f32)?;
                 }
                 begin_pass(ctx)
             }
@@ -483,38 +546,25 @@ impl AneLinear {
     }
 }
 
-fn tensor_f32_slice(t: &Tensor, len: usize) -> Result<&[f32]> {
-    let (buf, off) = t.binding();
+fn read_tensor_f32_prefix(t: &Tensor, len: usize) -> Result<Vec<f32>> {
+    ensure!(t.dtype() == DType::F32, "expected F32 tensor");
     ensure!(
-        off.is_multiple_of(4) && off + len * 4 <= buf.length(),
-        "ANE F32 tensor read binding out of bounds (off {off}, len {len}, buf {})",
-        buf.length()
+        t.numel() >= len,
+        "ANE F32 tensor read out of bounds (len {len} > numel {})",
+        t.numel()
     );
-    // SAFETY: GPU pass producing `t` has completed; `buf` is host-visible unified
-    // memory with verified bounds and 4-byte alignment.
-    Ok(unsafe {
-        core::slice::from_raw_parts(
-            buf.contents().as_ptr().cast::<u8>().add(off).cast::<f32>(),
-            len,
-        )
-    })
+    t.view(0, &[len])?.to_f32()
 }
 
-fn tensor_f32_slice_mut(t: &Tensor, len: usize) -> Result<&mut [f32]> {
-    let (buf, off) = t.binding();
+fn write_tensor_f32_prefix(t: &Tensor, src: &[f32]) -> Result<()> {
+    ensure!(t.dtype() == DType::F32, "expected F32 tensor");
     ensure!(
-        off.is_multiple_of(4) && off + len * 4 <= buf.length(),
-        "ANE F32 tensor write binding out of bounds (off {off}, len {len}, buf {})",
-        buf.length()
+        t.numel() >= src.len(),
+        "ANE F32 tensor write out of bounds (len {} > numel {})",
+        src.len(),
+        t.numel()
     );
-    // SAFETY: GPU is idle on `t`; `buf` is host-visible unified memory with
-    // verified bounds and 4-byte alignment.
-    Ok(unsafe {
-        core::slice::from_raw_parts_mut(
-            buf.contents().as_ptr().cast::<u8>().add(off).cast::<f32>(),
-            len,
-        )
-    })
+    t.view(0, &[src.len()])?.write_bytes(bytemuck::cast_slice(src))
 }
 
 enum GateUpProj {
@@ -803,10 +853,11 @@ impl AneDenseFfn {
         }
 
         if ffn_layers.is_empty() {
-            bail!(
-                "ane_ffn: failed to load any dense FFN layer on {}",
+            eprintln!(
+                "ane_ffn: no dense FFN layers loaded on {}; falling back to GPU prefill",
                 dev.path.display()
             );
+            return Ok(None);
         }
 
         // Load optional mixer dense projections after FFN so the higher-FLOP FFN
@@ -1243,20 +1294,23 @@ impl AneDenseFfn {
                         hidden,
                         gu.in_stride,
                     )?;
+                    pass.external_buffer_release(gu_in_gpu)?;
                     pass.signal_external_semaphore(gu_sem_in)?;
                     let pending1 = pass.commit()?;
                     pending1.wait_submitted()?;
                     let in_fd = gu_sem_in.export_sync_file()?;
                     let out_fd =
-                        gu.prog.exec_sync(Some(&in_fd), true)?.ok_or_else(|| {
+                        gu.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(|| {
                             anyhow!("H16_EXEC_SYNC (gate_up) returned no out_fence")
                         })?;
-                    gu_sem_out.import_sync_file(out_fd)?;
+                    ring.track_ane_fence(dup_fd_cloexec(&out_fd)?);
+                    gu_sem_out.import_sync_file(Some(out_fd))?;
                     ring.push(pending1)?;
 
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
+                    mid.external_buffer_acquire(gu_out_gpu)?;
                     ane_k::swiglu_f16(
                         ctx,
                         &mid,
@@ -1270,6 +1324,8 @@ impl AneDenseFfn {
                         m,
                         ff,
                     )?;
+                    mid.external_buffer_release(gu_out_gpu)?;
+                    mid.external_buffer_release(down_in_gpu)?;
                     mid.signal_external_semaphore(down_sem_in)?;
                     mid
                 }
@@ -1309,6 +1365,8 @@ impl AneDenseFfn {
                         hidden,
                         up.in_stride,
                     )?;
+                    pass.external_buffer_release(gate_in_gpu)?;
+                    pass.external_buffer_release(up_in_gpu)?;
                     pass.signal_external_semaphore(gate_sem_in)?;
                     pass.signal_external_semaphore(up_sem_in)?;
                     let pending1 = pass.commit()?;
@@ -1316,21 +1374,27 @@ impl AneDenseFfn {
                     let gate_in_fd = gate_sem_in.export_sync_file()?;
                     let up_in_fd = up_sem_in.export_sync_file()?;
                     let gate_out_fd =
-                        gate.prog.exec_sync(Some(&gate_in_fd), true)?.ok_or_else(
+                        gate.prog.exec_sync(gate_in_fd.as_ref(), true)?.ok_or_else(
                             || anyhow!("H16_EXEC_SYNC (gate) returned no out_fence"),
                         )?;
+                    // Track gate fence immediately so PendingRing::drop drains ANE
+                    // if `up` submission fails below.
+                    ring.track_ane_fence(dup_fd_cloexec(&gate_out_fd)?);
                     let up_out_fd =
-                        up.prog.exec_sync(Some(&up_in_fd), true)?.ok_or_else(|| {
+                        up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(|| {
                             anyhow!("H16_EXEC_SYNC (up) returned no out_fence")
                         })?;
-                    gate_sem_out.import_sync_file(gate_out_fd)?;
-                    up_sem_out.import_sync_file(up_out_fd)?;
+                    ring.track_ane_fence(dup_fd_cloexec(&up_out_fd)?);
+                    gate_sem_out.import_sync_file(Some(gate_out_fd))?;
+                    up_sem_out.import_sync_file(Some(up_out_fd))?;
                     ring.push(pending1)?;
 
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gate_sem_out)?;
                     mid.wait_external_semaphore(up_sem_out)?;
+                    mid.external_buffer_acquire(gate_out_gpu)?;
+                    mid.external_buffer_acquire(up_out_gpu)?;
                     ane_k::swiglu_f16(
                         ctx,
                         &mid,
@@ -1344,6 +1408,9 @@ impl AneDenseFfn {
                         m,
                         ff,
                     )?;
+                    mid.external_buffer_release(gate_out_gpu)?;
+                    mid.external_buffer_release(up_out_gpu)?;
+                    mid.external_buffer_release(down_in_gpu)?;
                     mid.signal_external_semaphore(down_sem_in)?;
                     mid
                 }
@@ -1355,13 +1422,15 @@ impl AneDenseFfn {
             let down_in_fd = down_sem_in.export_sync_file()?;
             let down_out_fd = down
                 .prog
-                .exec_sync(Some(&down_in_fd), true)?
+                .exec_sync(down_in_fd.as_ref(), true)?
                 .ok_or_else(|| anyhow!("H16_EXEC_SYNC (down) returned no out_fence"))?;
-            down_sem_out.import_sync_file(down_out_fd)?;
+            ring.track_ane_fence(dup_fd_cloexec(&down_out_fd)?);
+            down_sem_out.import_sync_file(Some(down_out_fd))?;
             ring.push(pending2)?;
 
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;
+            next.external_buffer_acquire(down_out_gpu)?;
             ane_k::unpack_f16_to_f32(
                 ctx,
                 &next,
@@ -1372,14 +1441,14 @@ impl AneDenseFfn {
                 m,
                 hidden,
             )?;
+            next.external_buffer_release(down_out_gpu)?;
             next.memory_barrier()?;
             return Ok(next);
         }
 
         // Fallback: `drm_minor == 1` or `LILY_ANE_NO_DMABUF=1` CPU-mapped in-place path.
         pass.commit_wait()?;
-        let xn_f32 = tensor_f32_slice(xn, m * hidden)?;
-        let sout_f32 = tensor_f32_slice_mut(sout, m * hidden)?;
+        let xn_f32 = read_tensor_f32_prefix(xn, m * hidden)?;
 
         let AneLinearBackend::MmapInPlace {
             in_map: down_in_map,
@@ -1398,24 +1467,27 @@ impl AneDenseFfn {
                 else {
                     bail!("unexpected ANE backend mismatch on fused gate_up");
                 };
+                // SAFETY: GPU pass finished and ANE is idle on `gu`.
                 pack_f32_to_fp16_surface(
-                    xn_f32,
+                    &xn_f32,
                     m,
                     hidden,
                     gu.in_stride,
-                    gu_in_map.as_mut_slice()?,
+                    unsafe { gu_in_map.as_mut_slice()? },
                 )?;
                 gu.prog.exec_in_place()?;
+                // SAFETY: `gu` finished and `down` is idle.
+                let gu_out = unsafe { gu_out_map.as_slice() };
                 fused_swiglu_fp16_surfaces(
-                    gu_out_map.as_slice(),
+                    gu_out,
                     gu.out_stride,
-                    gu_out_map.as_slice(),
+                    gu_out,
                     gu.out_stride,
                     ff,
                     m,
                     ff,
                     down_stride,
-                    down_in_map.as_mut_slice()?,
+                    unsafe { down_in_map.as_mut_slice()? },
                 )?;
             }
             GateUpProj::Split { gate, up } => {
@@ -1432,44 +1504,49 @@ impl AneDenseFfn {
                 else {
                     bail!("unexpected ANE backend mismatch on split gate/up");
                 };
+                // SAFETY: GPU pass finished and ANE is idle on `gate` and `up`.
                 pack_f32_to_fp16_surface(
-                    xn_f32,
+                    &xn_f32,
                     m,
                     hidden,
                     gate.in_stride,
-                    gate_in_map.as_mut_slice()?,
+                    unsafe { gate_in_map.as_mut_slice()? },
                 )?;
                 pack_f32_to_fp16_surface(
-                    xn_f32,
+                    &xn_f32,
                     m,
                     hidden,
                     up.in_stride,
-                    up_in_map.as_mut_slice()?,
+                    unsafe { up_in_map.as_mut_slice()? },
                 )?;
                 gate.prog.exec_in_place()?;
                 up.prog.exec_in_place()?;
+                // SAFETY: `gate` and `up` finished and `down` is idle.
                 fused_swiglu_fp16_surfaces(
-                    gate_out_map.as_slice(),
+                    unsafe { gate_out_map.as_slice() },
                     gate.out_stride,
-                    up_out_map.as_slice(),
+                    unsafe { up_out_map.as_slice() },
                     up.out_stride,
                     0,
                     m,
                     ff,
                     down_stride,
-                    down_in_map.as_mut_slice()?,
+                    unsafe { down_in_map.as_mut_slice()? },
                 )?;
             }
         }
 
         down.prog.exec_in_place()?;
+        let mut sout_f32 = vec![0.0f32; m * hidden];
+        // SAFETY: `down` finished before reading output surface.
         unpack_fp16_surface_to_f32(
-            down_out_map.as_slice(),
+            unsafe { down_out_map.as_slice() },
             down.out_stride,
             m,
             hidden,
-            sout_f32,
+            &mut sout_f32,
         )?;
+        write_tensor_f32_prefix(sout, &sout_f32)?;
         begin_pass(ctx)
     }
 }

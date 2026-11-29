@@ -1,7 +1,7 @@
 //! Zero-copy Borealis <-> ANE surface layout conversion and activation kernels
 //! (`vulkan/ane_interop.comp`).
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, GpuBuffer, Grid, MetalContext, MslVersion};
@@ -9,6 +9,22 @@ use crate::tensor::{DType, Tensor};
 
 /// GLSL only (`src/kernels/vulkan/ane_interop.comp`).
 const SOURCE: &str = "";
+
+fn checked_u32(val: usize, name: &str) -> Result<usize> {
+    u32::try_from(val)
+        .with_context(|| format!("ANE interop {name}={val} exceeds u32::MAX"))?;
+    Ok(val)
+}
+
+fn checked_mul(a: usize, b: usize, ctx: &str) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} * {b})"))
+}
+
+fn checked_add(a: usize, b: usize, ctx: &str) -> Result<usize> {
+    a.checked_add(b)
+        .ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} + {b})"))
+}
 
 /// Packs row-major F32 `src` (`[m, channels]`) into an imported ANE FP16 surface
 /// `dst` (`[1, channels, 1, chunk_m]` with `row_stride_bytes`-aligned channel rows).
@@ -22,27 +38,29 @@ pub fn pack_f32_to_f16(
     row_stride_bytes: usize,
 ) -> Result<()> {
     ensure!(m > 0 && channels > 0, "ane_pack_f32_to_f16 empty shape [{m}, {channels}]");
+    checked_u32(m, "m")?;
+    checked_u32(channels, "channels")?;
     ensure!(
         src.dtype() == DType::F32,
         "ane_pack_f32_to_f16 expects F32 src, got {:?}",
         src.dtype()
     );
+    let src_elems = checked_mul(m, channels, "pack src elems")?;
     ensure!(
-        src.numel() >= m * channels,
-        "ane_pack_f32_to_f16 src too small: {} < {}",
-        src.numel(),
-        m * channels
+        src.numel() >= src_elems,
+        "ane_pack_f32_to_f16 src too small: {} < {src_elems}",
+        src.numel()
     );
+    let min_row_bytes = checked_mul(2, m, "pack min row bytes")?;
+    let dst_bytes = checked_mul(channels, row_stride_bytes, "pack dst bytes")?;
     ensure!(
         row_stride_bytes.is_multiple_of(2)
-            && row_stride_bytes >= 2 * m
-            && dst.length() >= channels * row_stride_bytes,
-        "ane_pack_f32_to_f16 dst surface too small (len {}, need {} x {})",
-        dst.length(),
-        channels,
-        row_stride_bytes
+            && row_stride_bytes >= min_row_bytes
+            && dst.length() >= dst_bytes,
+        "ane_pack_f32_to_f16 dst surface too small (len {}, need {dst_bytes})",
+        dst.length()
     );
-    let row_stride_u16 = row_stride_bytes / 2;
+    let row_stride_u16 = checked_u32(row_stride_bytes / 2, "row_stride_u16")?;
     let pipeline = ctx.pipeline("ane_pack_f32_to_f16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -72,30 +90,41 @@ pub fn swiglu_f16(
     ff: usize,
 ) -> Result<()> {
     ensure!(m > 0 && ff > 0, "ane_swiglu_f16 empty shape [{m}, {ff}]");
+    checked_u32(m, "m")?;
+    checked_u32(ff, "ff")?;
+    checked_u32(up_ch_offset, "up_ch_offset")?;
+    let min_row_bytes = checked_mul(2, m, "swiglu min row bytes")?;
     ensure!(
         gate_stride_bytes.is_multiple_of(2)
             && up_stride_bytes.is_multiple_of(2)
             && dst_stride_bytes.is_multiple_of(2)
-            && gate_stride_bytes >= 2 * m
-            && up_stride_bytes >= 2 * m
-            && dst_stride_bytes >= 2 * m,
+            && gate_stride_bytes >= min_row_bytes
+            && up_stride_bytes >= min_row_bytes
+            && dst_stride_bytes >= min_row_bytes,
         "ane_swiglu_f16 invalid row strides"
     );
+    let gate_bytes = checked_mul(ff, gate_stride_bytes, "swiglu gate bytes")?;
+    let up_ch_end = checked_add(up_ch_offset, ff, "swiglu up channel end")?;
+    let up_bytes = checked_mul(up_ch_end, up_stride_bytes, "swiglu up bytes")?;
+    let dst_bytes = checked_mul(ff, dst_stride_bytes, "swiglu dst bytes")?;
     ensure!(
-        gate.length() >= ff * gate_stride_bytes
-            && up.length() >= (up_ch_offset + ff) * up_stride_bytes
-            && dst.length() >= ff * dst_stride_bytes,
+        gate.length() >= gate_bytes
+            && up.length() >= up_bytes
+            && dst.length() >= dst_bytes,
         "ane_swiglu_f16 surface buffer too small"
     );
+    let gate_u16 = checked_u32(gate_stride_bytes / 2, "gate_stride_u16")?;
+    let up_u16 = checked_u32(up_stride_bytes / 2, "up_stride_u16")?;
+    let dst_u16 = checked_u32(dst_stride_bytes / 2, "dst_stride_u16")?;
     let pipeline = ctx.pipeline("ane_swiglu_f16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[(gate, 0), (up, 0), (dst, 0)],
         &[
-            &u32_bytes(gate_stride_bytes / 2),
-            &u32_bytes(up_stride_bytes / 2),
+            &u32_bytes(gate_u16),
+            &u32_bytes(up_u16),
             &u32_bytes(up_ch_offset),
-            &u32_bytes(dst_stride_bytes / 2),
+            &u32_bytes(dst_u16),
         ],
         Grid::Threads { grid: (m, ff, 1), threadgroup: (32, 8, 1) },
     )
@@ -115,23 +144,29 @@ pub fn gelu_erf_f16(
     channels: usize,
 ) -> Result<()> {
     ensure!(m > 0 && channels > 0, "ane_gelu_erf_f16 empty shape [{m}, {channels}]");
+    checked_u32(m, "m")?;
+    checked_u32(channels, "channels")?;
+    let min_row_bytes = checked_mul(2, m, "gelu min row bytes")?;
     ensure!(
         src_stride_bytes.is_multiple_of(2)
             && dst_stride_bytes.is_multiple_of(2)
-            && src_stride_bytes >= 2 * m
-            && dst_stride_bytes >= 2 * m,
+            && src_stride_bytes >= min_row_bytes
+            && dst_stride_bytes >= min_row_bytes,
         "ane_gelu_erf_f16 invalid row strides"
     );
+    let src_bytes = checked_mul(channels, src_stride_bytes, "gelu src bytes")?;
+    let dst_bytes = checked_mul(channels, dst_stride_bytes, "gelu dst bytes")?;
     ensure!(
-        src.length() >= channels * src_stride_bytes
-            && dst.length() >= channels * dst_stride_bytes,
+        src.length() >= src_bytes && dst.length() >= dst_bytes,
         "ane_gelu_erf_f16 surface buffer too small"
     );
+    let src_u16 = checked_u32(src_stride_bytes / 2, "src_stride_u16")?;
+    let dst_u16 = checked_u32(dst_stride_bytes / 2, "dst_stride_u16")?;
     let pipeline = ctx.pipeline("ane_gelu_erf_f16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[(src, 0), (dst, 0)],
-        &[&u32_bytes(src_stride_bytes / 2), &u32_bytes(dst_stride_bytes / 2)],
+        &[&u32_bytes(src_u16), &u32_bytes(dst_u16)],
         Grid::Threads { grid: (m, channels, 1), threadgroup: (32, 8, 1) },
     )
 }
@@ -154,27 +189,31 @@ pub fn unpack_f16_to_f32(
         m > 0 && out_channels > 0,
         "ane_unpack_f16_to_f32 empty shape [{m}, {out_channels}]"
     );
+    checked_u32(m, "m")?;
+    checked_u32(out_channels, "out_channels")?;
+    checked_u32(ch_offset, "ch_offset")?;
     ensure!(
         dst.dtype() == DType::F32,
         "ane_unpack_f16_to_f32 expects F32 dst, got {:?}",
         dst.dtype()
     );
+    let dst_elems = checked_mul(m, out_channels, "unpack dst elems")?;
     ensure!(
-        dst.numel() >= m * out_channels,
-        "ane_unpack_f16_to_f32 dst too small: {} < {}",
-        dst.numel(),
-        m * out_channels
+        dst.numel() >= dst_elems,
+        "ane_unpack_f16_to_f32 dst too small: {} < {dst_elems}",
+        dst.numel()
     );
+    let min_row_bytes = checked_mul(2, m, "unpack min row bytes")?;
+    let ch_end = checked_add(ch_offset, out_channels, "unpack channel end")?;
+    let src_bytes = checked_mul(ch_end, src_stride_bytes, "unpack src bytes")?;
     ensure!(
         src_stride_bytes.is_multiple_of(2)
-            && src_stride_bytes >= 2 * m
-            && src.length() >= (ch_offset + out_channels) * src_stride_bytes,
-        "ane_unpack_f16_to_f32 src surface too small (len {}, need {} x {})",
-        src.length(),
-        ch_offset + out_channels,
-        src_stride_bytes
+            && src_stride_bytes >= min_row_bytes
+            && src.length() >= src_bytes,
+        "ane_unpack_f16_to_f32 src surface too small (len {}, need {src_bytes})",
+        src.length()
     );
-    let src_stride_u16 = src_stride_bytes / 2;
+    let src_stride_u16 = checked_u32(src_stride_bytes / 2, "src_stride_u16")?;
     let pipeline = ctx.pipeline("ane_unpack_f16_to_f32", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

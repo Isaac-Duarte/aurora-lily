@@ -444,9 +444,10 @@ struct Dev {
     /// memory, without a copy.
     host_import: Option<HostImport>,
     /// VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf, when the
-    /// device has both: zero-copy DMA-BUF buffer import/export with other DRM
-    /// or accel devices (such as `accel/ane`).
-    dma_buf: Option<ash::khr::external_memory_fd::Device>,
+    /// device has both and reports DMA-BUF import/export support for our buffer
+    /// usage flags: zero-copy DMA-BUF buffer import/export with other DRM or
+    /// accel devices (such as `accel/ane`).
+    dma_buf: Option<DmaBufExt>,
     /// VK_KHR_external_semaphore_fd, when the device has it: cross-device
     /// `SYNC_FILE` / `OPAQUE_FD` semaphore import/export for in-kernel fencing.
     ext_sem_fd: Option<ExtSemaphoreFd>,
@@ -482,6 +483,14 @@ struct HostImport {
     /// `minImportedHostPointerAlignment`: the address and size of host memory
     /// a buffer is made over are multiples of it.
     alignment: usize,
+}
+
+/// How the device imports and exports DMA-BUF file descriptors.
+struct DmaBufExt {
+    fns: ash::khr::external_memory_fd::Device,
+    importable: bool,
+    exportable: bool,
+    dedicated_only: bool,
 }
 
 /// How the device imports and exports external semaphore file descriptors.
@@ -794,8 +803,30 @@ impl Dev {
             } else {
                 None
             };
-            let dma_buf = has_dma_buf
-                .then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+            let dma_buf = has_dma_buf.then(|| {
+                let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+                let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(usage)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let mut props = vk::ExternalBufferProperties::default();
+                instance.get_physical_device_external_buffer_properties(
+                    physical,
+                    &info,
+                    &mut props,
+                );
+                let feats = props.external_memory_properties.external_memory_features;
+                DmaBufExt {
+                    fns: ash::khr::external_memory_fd::Device::new(&instance, &device),
+                    importable: feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE),
+                    exportable: feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
+                    dedicated_only: feats
+                        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+                }
+            });
             let ext_sem_fd = has_ext_sem_fd.then(|| {
                 let query = |handle_type: vk::ExternalSemaphoreHandleTypeFlags| {
                     let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
@@ -1188,12 +1219,17 @@ impl Dev {
         len: usize,
         zero: bool,
     ) -> Result<(Buffer, OwnedFd)> {
-        let fns = self.dma_buf.as_ref().ok_or_else(|| {
+        let ext = self.dma_buf.as_ref().ok_or_else(|| {
             anyhow!(
                 "the Vulkan device lacks VK_KHR_external_memory_fd / \
                  VK_EXT_external_memory_dma_buf"
             )
         })?;
+        ensure!(
+            ext.exportable,
+            "the Vulkan device does not support exporting DMA-BUF storage buffers"
+        );
+        let fns = &ext.fns;
         ensure!(len > 0, "exportable dma-buf buffer of zero bytes");
         // SAFETY: sysconf has no preconditions.
         let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
@@ -1222,14 +1258,16 @@ impl Dev {
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut export =
                 vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
-            let memory = match self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirements.size)
-                    .memory_type_index(self.memory_type)
-                    .push_next(&mut flags)
-                    .push_next(&mut export),
-                None,
-            ) {
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(self.memory_type)
+                .push_next(&mut flags)
+                .push_next(&mut export);
+            if ext.dedicated_only {
+                alloc = alloc.push_next(&mut dedicated);
+            }
+            let memory = match self.device.allocate_memory(&alloc, None) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
@@ -1306,12 +1344,17 @@ impl Dev {
         len: usize,
         map_cpu: bool,
     ) -> Result<Buffer> {
-        let fns = self.dma_buf.as_ref().ok_or_else(|| {
+        let ext = self.dma_buf.as_ref().ok_or_else(|| {
             anyhow!(
                 "the Vulkan device lacks VK_KHR_external_memory_fd / \
                  VK_EXT_external_memory_dma_buf"
             )
         })?;
+        ensure!(
+            ext.importable,
+            "the Vulkan device does not support importing DMA-BUF storage buffers"
+        );
+        let fns = &ext.fns;
         ensure!(len > 0, "importing a zero-byte dma-buf");
         // SAFETY: `lseek(..., 0, SEEK_END)` on a Linux dma-buf returns its exact byte size.
         let dmabuf_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
@@ -1375,14 +1418,16 @@ impl Dev {
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(handle_type)
                 .fd(fd.as_raw_fd());
-            let memory = match self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(alloc_size)
-                    .memory_type_index(memory_type_index)
-                    .push_next(&mut flags)
-                    .push_next(&mut import),
-                None,
-            ) {
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(alloc_size)
+                .memory_type_index(memory_type_index)
+                .push_next(&mut flags)
+                .push_next(&mut import);
+            if ext.dedicated_only {
+                alloc = alloc.push_next(&mut dedicated);
+            }
+            let memory = match self.device.allocate_memory(&alloc, None) {
                 Ok(m) => {
                     // Per VK_KHR_external_memory_fd, a successful import takes ownership of `fd`.
                     std::mem::forget(fd);
@@ -1681,11 +1726,18 @@ pub struct ExternalSemaphore {
 struct ExternalSemaphoreInner {
     dev: Arc<Dev>,
     semaphore: vk::Semaphore,
+    /// Host synchronization lock per Vulkan external-sync rules on
+    /// `vkImportSemaphoreFdKHR` / `vkGetSemaphoreFdKHR` / submission.
+    host_lock: Mutex<()>,
+    /// Number of in-flight queue submissions still referencing this semaphore
+    /// (decremented by the watcher after queue completion).
+    in_flight: AtomicUsize,
 }
 
 impl Drop for ExternalSemaphoreInner {
     fn drop(&mut self) {
-        // SAFETY: the last handle was dropped after every queued wait/signal completed.
+        // SAFETY: the watcher holds an Arc clone until queue completion, so
+        // `drop` runs only after every wait/signal submission has completed.
         unsafe { self.dev.device.destroy_semaphore(self.semaphore, None) };
     }
 }
@@ -1709,26 +1761,45 @@ impl ExternalSemaphore {
             )
         }
         .context("creating SYNC_FILE external semaphore")?;
-        Ok(Self { inner: Arc::new(ExternalSemaphoreInner { dev: dev.clone(), semaphore }) })
+        Ok(Self {
+            inner: Arc::new(ExternalSemaphoreInner {
+                dev: dev.clone(),
+                semaphore,
+                host_lock: Mutex::new(()),
+                in_flight: AtomicUsize::new(0),
+            }),
+        })
     }
 
     /// Temporarily imports a Linux `sync_file` fd into this semaphore
     /// (`VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`) so the next `vkQueueSubmit` wait
-    /// stalls in-kernel on that fence. Ownership of `fd` transfers to Vulkan
-    /// on success.
-    pub fn import_sync_file(&self, fd: OwnedFd) -> Result<()> {
+    /// stalls in-kernel on that fence. `None` imports `-1` (already signaled
+    /// per Vulkan `SYNC_FD` rules). Ownership of `fd` transfers to Vulkan on
+    /// success.
+    ///
+    /// Returns an error if a previous GPU submission using this semaphore has
+    /// not yet completed.
+    pub fn import_sync_file(&self, fd: Option<OwnedFd>) -> Result<()> {
+        let _guard = self.inner.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            self.inner.in_flight.load(Ordering::Acquire) == 0,
+            "cannot import into ExternalSemaphore while a prior GPU submission is still in flight"
+        );
         let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
             anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
         })?;
+        let raw_fd = fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let info = vk::ImportSemaphoreFdInfoKHR::default()
             .semaphore(self.inner.semaphore)
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-            .fd(fd.as_raw_fd());
-        // SAFETY: valid semaphore and open sync_file fd; ownership transfers on Ok(()).
+            .fd(raw_fd);
+        // SAFETY: valid semaphore and open sync_file fd (or -1); ownership transfers on Ok(()).
         match unsafe { ext.fns.import_semaphore_fd(&info) } {
             Ok(()) => {
-                std::mem::forget(fd);
+                if let Some(owned) = fd {
+                    std::mem::forget(owned);
+                }
                 Ok(())
             }
             Err(e) => bail!("vkImportSemaphoreFdKHR (SYNC_FILE) failed: {e}"),
@@ -1736,19 +1807,24 @@ impl ExternalSemaphore {
     }
 
     /// Exports the `sync_file` fd representing the fence of the most recently
-    /// submitted signal operation on this semaphore.
-    pub fn export_sync_file(&self) -> Result<OwnedFd> {
+    /// submitted signal operation on this semaphore. Returns `Ok(None)` when
+    /// Vulkan returns `-1` (signal already completed).
+    pub fn export_sync_file(&self) -> Result<Option<OwnedFd>> {
+        let _guard = self.inner.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ext = self.inner.dev.ext_sem_fd.as_ref().ok_or_else(|| {
             anyhow!("the Vulkan device lacks VK_KHR_external_semaphore_fd")
         })?;
         let info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(self.inner.semaphore)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        // SAFETY: valid semaphore handle; kernel returns a new owned fd on Ok.
+        // SAFETY: valid semaphore handle; kernel returns a new owned fd (or -1 if signaled).
         let raw = unsafe { ext.fns.get_semaphore_fd(&info) }
             .map_err(|e| anyhow!("vkGetSemaphoreFdKHR (SYNC_FILE) failed: {e}"))?;
-        // SAFETY: `raw` is a newly created fd returned by Vulkan.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        if raw < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `raw >= 0` is a newly created fd returned by Vulkan.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
     }
 }
 
@@ -1848,8 +1924,9 @@ struct Completion {
 enum Then {
     Signal(SharedEvent, u64),
     /// A pass's end: its feedback, the host time of its first submission
-    /// (none for a pass without command buffers) and its fence value.
-    Fence(Arc<Feedback>, Option<f64>, u64),
+    /// (none for a pass without command buffers), its fence value, and any
+    /// external semaphores retained until the queue completes `serial`.
+    Fence(Arc<Feedback>, Option<f64>, u64, Vec<ExternalSemaphore>),
     /// The trace: the command buffer of this slot completed.
     Seen(u32),
 }
@@ -2034,6 +2111,7 @@ impl Submitter {
             let pass = submission.pass;
             trace::event("taken", "", pass, 0, 0);
             let mut pending_waits: Vec<vk::Semaphore> = Vec::new();
+            let mut retained_sems: Vec<ExternalSemaphore> = Vec::new();
             let mut idx = 0usize;
             while idx < submission.items.len() {
                 if self.fault.is_set() {
@@ -2048,6 +2126,8 @@ impl Submitter {
                         // so a `SYNC_FILE` export reflects this command buffer's fence directly.
                         let mut ext_signals: Vec<vk::Semaphore> = Vec::new();
                         while let Some(Item::SignalExternal(sem)) = submission.items.get(idx + 1) {
+                            sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
+                            retained_sems.push(sem.clone());
                             ext_signals.push(sem.inner.semaphore);
                             idx += 1;
                         }
@@ -2095,11 +2175,15 @@ impl Submitter {
                         });
                     }
                     Item::WaitExternal(sem) => {
+                        sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
+                        retained_sems.push(sem.clone());
                         pending_waits.push(sem.inner.semaphore);
                     }
                     Item::SignalExternal(sem) => {
                         // Standalone signal with no preceding Cmd: submit an empty barrier
                         // batch carrying any pending waits and this signal semaphore.
+                        sem.inner.in_flight.fetch_add(1, Ordering::AcqRel);
+                        retained_sems.push(sem.clone());
                         let ext_signals = [sem.inner.semaphore];
                         if let Err(e) = self.submit_sync_only(pass, &pending_waits, &ext_signals) {
                             self.fault.record(format!("{e:#}"));
@@ -2128,7 +2212,12 @@ impl Submitter {
             }
             let _ = self.completions.send(Completion {
                 serial: self.serial,
-                then: Then::Fence(submission.feedback, first, submission.fence_value),
+                then: Then::Fence(
+                    submission.feedback,
+                    first,
+                    submission.fence_value,
+                    retained_sems,
+                ),
             });
         }
     }
@@ -2197,10 +2286,8 @@ impl Submitter {
         // Mixed timeline (`self.dev.completed`) + external binary semaphores: Vulkan 1.2
         // requires `TimelineSemaphoreSubmitInfo` value counts to match semaphore counts,
         // with 0 for binary semaphore slots.
-        let wait_stages: Vec<vk::PipelineStageFlags> = vec![
-            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-            ext_waits.len()
-        ];
+        let wait_stages: Vec<vk::PipelineStageFlags> =
+            vec![vk::PipelineStageFlags::ALL_COMMANDS; ext_waits.len()];
         let wait_values = vec![0u64; ext_waits.len()];
         let mut sig_sems = Vec::with_capacity(1 + ext_signals.len());
         let mut sig_values = Vec::with_capacity(1 + ext_signals.len());
@@ -2316,7 +2403,11 @@ fn watch(
                     }
                 }
             }
-            Then::Fence(feedback, first, value) => {
+            Then::Fence(feedback, first, value, retained_sems) => {
+                for sem in &retained_sems {
+                    sem.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+                drop(retained_sems);
                 trace::event_at(now, "fence", "", 0, value, serial);
                 let (start, end) = match first {
                     Some(first) => (first.max(last_end), now),
@@ -2647,7 +2738,11 @@ impl MetalContext {
         ExternalInteropCaps {
             host_memory,
             host_alignment,
-            dma_buf: self.dev.dma_buf.is_some(),
+            dma_buf: self
+                .dev
+                .dma_buf
+                .as_ref()
+                .is_some_and(|d| d.importable && d.exportable),
             external_semaphore_fd: ext_sem,
             sync_file_import: sf_in,
             sync_file_export: sf_out,
@@ -3634,6 +3729,10 @@ impl<'a> ComputePass<'a> {
     /// directly in the next `vkQueueSubmit` (in-kernel `drm_sched` wait, no
     /// userspace stall).
     pub fn wait_external_semaphore(&self, sem: &ExternalSemaphore) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&sem.inner.dev, &self.ctx.dev),
+            "ExternalSemaphore belongs to a different Vulkan device"
+        );
         self.close_segment(true)?;
         self.program.borrow_mut().push(Item::WaitExternal(sem.clone()));
         Ok(())
@@ -3642,9 +3741,94 @@ impl<'a> ComputePass<'a> {
     /// Signals an external Vulkan binary semaphore directly on completion of
     /// the preceding command buffer inside `vkQueueSubmit`.
     pub fn signal_external_semaphore(&self, sem: &ExternalSemaphore) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&sem.inner.dev, &self.ctx.dev),
+            "ExternalSemaphore belongs to a different Vulkan device"
+        );
         self.close_segment(true)?;
         self.program.borrow_mut().push(Item::SignalExternal(sem.clone()));
         Ok(())
+    }
+
+    /// Releases an external `dma-buf` buffer from the Vulkan compute queue to
+    /// `VK_QUEUE_FAMILY_EXTERNAL` so an external accelerator (e.g. `accel/ane`)
+    /// observes prior GPU writes / completed reads once the accompanying
+    /// semaphore signals.
+    pub fn external_buffer_release(&self, buf: &GpuBuffer) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&buf.dev, &self.ctx.dev),
+            "external buffer belongs to a different Vulkan device"
+        );
+        let qf = self.ctx.dev.queue_family;
+        self.with_cmd(|device, seg, _| {
+            let barriers = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )
+                .dst_access_mask(vk::AccessFlags::empty())
+                .src_queue_family_index(qf)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .buffer(buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: valid recording command buffer and buffer belonging to this device.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Acquires an external `dma-buf` buffer from `VK_QUEUE_FAMILY_EXTERNAL`
+    /// onto the Vulkan compute queue after waiting on an external semaphore so
+    /// GPU shaders/transfers observe writes from an external accelerator.
+    pub fn external_buffer_acquire(&self, buf: &GpuBuffer) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&buf.dev, &self.ctx.dev),
+            "external buffer belongs to a different Vulkan device"
+        );
+        let qf = self.ctx.dev.queue_family;
+        self.with_cmd(|device, seg, _| {
+            let barriers = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )
+                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(qf)
+                .buffer(buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: valid recording command buffer and buffer belonging to this device.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+            Ok(())
+        })
     }
 
     /// Orders all prior dispatches' buffer writes before both subsequent

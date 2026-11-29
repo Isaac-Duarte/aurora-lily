@@ -867,6 +867,8 @@ pub struct AneSurfaceMapping {
     byte_len: usize,
     mapped_len: usize,
     direction: u32,
+    index: usize,
+    mapped_mask: std::sync::Weak<std::sync::atomic::AtomicU64>,
 }
 
 impl AneSurfaceMapping {
@@ -894,8 +896,15 @@ impl AneSurfaceMapping {
     }
 
     /// Read-only byte view of the surface payload.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is mapped readable for at least `self.byte_len` bytes.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure no concurrent ANE execution (`exec_in_place` /
+    /// `exec_sync`) or other writable mapping is mutating this surface while
+    /// the returned slice is alive.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is mapped readable for at least `self.byte_len`
+        // bytes, and caller guarantees no concurrent device/CPU writes.
         unsafe {
             core::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), self.byte_len)
         }
@@ -903,9 +912,15 @@ impl AneSurfaceMapping {
 
     /// Writable byte view of an input surface payload. Returns an error for
     /// output surfaces (which `ane_h16_mmap` maps read-only).
-    pub fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure exclusive access (no concurrent ANE execution or
+    /// other mapping referencing this surface) while the slice is alive.
+    pub unsafe fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
         ensure!(self.is_input(), "ANE output surface is mapped read-only");
-        // SAFETY: input surfaces are mapped `PROT_READ | PROT_WRITE` for `self.mapped_len` >= `self.byte_len`.
+        // SAFETY: input surfaces are mapped `PROT_READ | PROT_WRITE` for
+        // `self.mapped_len` >= `self.byte_len` and caller guarantees exclusivity.
         Ok(unsafe {
             core::slice::from_raw_parts_mut(
                 self.ptr.as_ptr().cast::<u8>(),
@@ -921,6 +936,9 @@ impl Drop for AneSurfaceMapping {
         unsafe {
             libc::munmap(self.ptr.as_ptr(), self.mapped_len);
         }
+        if let Some(mask) = self.mapped_mask.upgrade() {
+            mask.fetch_and(!(1u64 << self.index), std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -931,6 +949,7 @@ pub struct AneH16Program {
     file: File,
     info: AneDeviceInfo,
     surfaces: Vec<AneSurfaceDesc>,
+    mapped_mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AneH16Program {
@@ -1021,7 +1040,12 @@ impl AneH16Program {
             });
         }
 
-        Ok(Self { file, info, surfaces })
+        Ok(Self {
+            file,
+            info,
+            surfaces,
+            mapped_mask: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
     }
 
     pub fn info(&self) -> &AneDeviceInfo {
@@ -1044,15 +1068,37 @@ impl AneH16Program {
         let desc = *self.surfaces.get(index).ok_or_else(|| {
             anyhow!("surface index {index} out of range ({})", self.surfaces.len())
         })?;
-        ensure!(desc.size > 0, "surface {index} has zero size");
-        let ps = page_size()?;
+        ensure!(index < 64, "surface index {index} exceeds bitmask width");
+        let bit = 1u64 << index;
+        ensure!(
+            self.mapped_mask.fetch_or(bit, std::sync::atomic::Ordering::AcqRel) & bit
+                == 0,
+            "ANE surface {index} is already mapped"
+        );
+        if desc.size == 0 {
+            self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+            bail!("surface {index} has zero size");
+        }
+        let ps = match page_size() {
+            Ok(p) => p,
+            Err(e) => {
+                self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+                return Err(e);
+            }
+        };
         let mapped_len = desc.size.next_multiple_of(ps);
         let prot = if desc.is_input() {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
             libc::PROT_READ
         };
-        let offset = libc::off_t::try_from(h16_mmap_offset(index))?;
+        let offset = match libc::off_t::try_from(h16_mmap_offset(index)) {
+            Ok(o) => o,
+            Err(e) => {
+                self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+                return Err(e.into());
+            }
+        };
         // SAFETY: `self.file` is an open ABI v3 accel fd with a loaded program; offset matches
         // `DRM_ANE_H16_MMAP_OFFSET(index)` and length is a whole-page multiple covering the surface.
         let ptr = unsafe {
@@ -1066,18 +1112,24 @@ impl AneH16Program {
             )
         };
         if ptr == libc::MAP_FAILED {
+            self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
             bail!(
                 "mmap of ANE surface {index} ({mapped_len} bytes, offset {offset:#x}): {}",
                 std::io::Error::last_os_error()
             );
         }
-        let ptr = NonNull::new(ptr)
-            .ok_or_else(|| anyhow!("ANE surface mmap returned null"))?;
+        let Some(ptr) = NonNull::new(ptr) else {
+            // SAFETY: null ptr check; no unmap needed.
+            self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+            bail!("ANE surface mmap returned null");
+        };
         Ok(AneSurfaceMapping {
             ptr,
             byte_len: desc.size,
             mapped_len,
             direction: desc.direction,
+            index,
+            mapped_mask: std::sync::Arc::downgrade(&self.mapped_mask),
         })
     }
 
@@ -1097,8 +1149,15 @@ impl AneH16Program {
             .context("DRM_IOCTL_ANE_H16_EXEC (in-place)")
     }
 
-    /// Executes the loaded program in copy mode using caller-provided input/output buffers.
-    pub fn exec_copy(&self, buffers: &[DrmAneH16Buffer]) -> Result<()> {
+    /// Executes the loaded program in copy mode using caller-provided raw
+    /// input/output buffer descriptors.
+    ///
+    /// # Safety
+    ///
+    /// Each `DrmAneH16Buffer` must carry a valid pointer (`addr`) readable (for
+    /// inputs) or writable (for outputs) for `size` bytes, with no aliasing
+    /// Rust references for the duration of the ioctl.
+    pub unsafe fn exec_copy(&self, buffers: &[DrmAneH16Buffer]) -> Result<()> {
         ensure!(
             buffers.len() == self.surfaces.len(),
             "expected {} buffers for H16_EXEC, got {}",
@@ -1385,6 +1444,70 @@ impl Drop for AneV1Bo<'_> {
         let mut free = DrmAneBoFree { handle: self.handle, pad: 0 };
         let _ = ioctl_ptr(self.dev.file.as_raw_fd(), IOCTL_ANE_BO_FREE, &mut free);
     }
+}
+
+const SYNC_IOC_MAGIC: u64 = b'>' as u64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SyncFileInfo {
+    name: [u8; 32],
+    status: i32,
+    flags: u32,
+    num_fences: u32,
+    pad: u32,
+    sync_fence_info: u64,
+}
+
+const IOCTL_SYNC_FILE_INFO: u64 =
+    ioc(IOC_RW, SYNC_IOC_MAGIC, 4, std::mem::size_of::<SyncFileInfo>());
+
+/// Duplicates an `OwnedFd` with `O_CLOEXEC` (used to retain a completion
+/// monitoring handle on an ANE `sync_file` whose primary fd is transferred to
+/// Vulkan).
+pub fn dup_fd_cloexec(fd: &OwnedFd) -> Result<OwnedFd> {
+    // SAFETY: `fd` is a valid open file descriptor; `F_DUPFD_CLOEXEC` returns a new owned fd.
+    let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        bail!("fcntl(F_DUPFD_CLOEXEC) failed: {}", std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw >= 0` is a newly created fd owned by this process.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Waits for a Linux `sync_file` fence to signal and checks its completion
+/// status via `SYNC_IOC_FILE_INFO`, returning an error if the underlying
+/// kernel `dma_fence` signaled a negative error code.
+pub fn sync_file_wait_and_check(fd: &OwnedFd, timeout_ms: i32) -> Result<()> {
+    let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: valid `pollfd` pointing to open sync_file fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("poll(sync_file) failed: {err}");
+        }
+        ensure!(rc > 0, "timed out waiting for ANE sync_file completion");
+        break;
+    }
+    let mut info = SyncFileInfo::default();
+    ioctl_ptr(fd.as_raw_fd(), IOCTL_SYNC_FILE_INFO, &mut info)
+        .context("SYNC_IOC_FILE_INFO")?;
+    if info.status < 0 {
+        bail!(
+            "ANE sync_file signaled error: {}",
+            std::io::Error::from_raw_os_error(-info.status)
+        );
+    }
+    ensure!(
+        info.status > 0,
+        "ANE sync_file still active after POLLIN (status={})",
+        info.status
+    );
+    Ok(())
 }
 
 #[cfg(test)]

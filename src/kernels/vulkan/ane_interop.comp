@@ -64,7 +64,7 @@ void main() {
     uint dst_stride_u16 = arg_u32(6);
 
     float g = float(F16(arg(0) + 2u * (uint64_t(c) * gate_stride_u16)).v[r]);
-    float u = float(F16(arg(1) + 2u * (uint64_t(up_ch_offset + c) * up_stride_u16)).v[r]);
+    float u = float(F16(arg(1) + 2u * ((uint64_t(up_ch_offset) + uint64_t(c)) * uint64_t(up_stride_u16))).v[r]);
     float y = (g / (1.0 + exp(-g))) * u;
     F16(arg(2) + 2u * (uint64_t(c) * dst_stride_u16)).v[r] = float16_t(y);
 }
@@ -129,7 +129,7 @@ void main() {
     uint c = bc + ly;
     if (c < out_c && r < m) {
         tile[ly][lx] =
-            float(F16(arg(0) + 2u * (uint64_t(ch_offset + c) * src_stride_u16)).v[r]);
+            float(F16(arg(0) + 2u * ((uint64_t(ch_offset) + uint64_t(c)) * uint64_t(src_stride_u16))).v[r]);
     }
     barrier();
 

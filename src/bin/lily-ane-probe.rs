@@ -413,7 +413,8 @@ mod linux {
         let mut first_input = true;
         for m in &mut maps {
             if m.is_input() {
-                let dst = m.as_mut_slice()?;
+                // SAFETY: ANE is idle on `prog`.
+                let dst = unsafe { m.as_mut_slice()? };
                 if first_input && let Some(src) = &input_bytes {
                     ensure!(
                         src.len() == dst.len(),
@@ -442,7 +443,8 @@ mod linux {
             .iter()
             .map(|m| {
                 if m.is_input() {
-                    m.as_slice().to_vec()
+                    // SAFETY: ANE is idle on `prog`.
+                    unsafe { m.as_slice() }.to_vec()
                 } else {
                     vec![0u8; m.byte_len()]
                 }
@@ -455,13 +457,15 @@ mod linux {
                 size: v.len() as u64,
             })
             .collect();
-        prog.exec_copy(&copy_descs)?;
+        // SAFETY: `copy_descs` point to live `copy_bufs_owned` allocations; no concurrent access.
+        unsafe { prog.exec_copy(&copy_descs)? };
         let ref_out = copy_bufs_owned[out_idx].clone();
 
         // Run once in-place and verify byte-exact match against copy mode.
         prog.exec_in_place()?;
+        // SAFETY: `exec_in_place` completed before reading output surface.
         ensure!(
-            maps[out_idx].as_slice() == ref_out.as_slice(),
+            unsafe { maps[out_idx].as_slice() } == ref_out.as_slice(),
             "in-place ANE output differed from copy-mode output"
         );
         println!(
@@ -526,7 +530,8 @@ mod linux {
         let gpu_stage = ctx.new_buffer(out_map.byte_len())?;
         let t_cp = Instant::now();
         for _ in 0..iters {
-            prog.exec_copy(&copy_descs)?;
+            // SAFETY: `copy_descs` point to live `copy_bufs_owned` allocations.
+            unsafe { prog.exec_copy(&copy_descs)? };
             // SAFETY: `gpu_stage` has `out_map.byte_len()` bytes.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -699,13 +704,16 @@ mod linux {
 
         let mut in_map = prog.map_surface(in_idx)?;
         let out_map = prog.map_surface(out_idx)?;
-        pack_fp16_surface(&x_f16, m, k, in_map.as_mut_slice()?)?;
+        // SAFETY: ANE is idle on `prog`.
+        pack_fp16_surface(&x_f16, m, k, unsafe { in_map.as_mut_slice()? })?;
 
         // Run once in-place and verify output against CPU f32 matmul reference.
         prog.exec_in_place()?;
         let mut ane_out_f16 = vec![0u16; m * n];
-        unpack_fp16_surface(out_map.as_slice(), m, n, &mut ane_out_f16)?;
-        let ane_out_bytes = out_map.as_slice().to_vec();
+        // SAFETY: `exec_in_place` completed before reading output surface.
+        let out_slice = unsafe { out_map.as_slice() };
+        unpack_fp16_surface(out_slice, m, n, &mut ane_out_f16)?;
+        let ane_out_bytes = out_slice.to_vec();
 
         // Check every output channel across evenly spaced rows (all rows for smaller shapes).
         let max_verify_rows = (64_000_000usize / (k * n).max(1)).clamp(4, m);
@@ -792,7 +800,7 @@ mod linux {
                         .import_dma_buf_device_only(out_dmabuf, out_map.mapped_len())?;
 
                     let gpu_stage_in = ctx.new_buffer(in_map.byte_len())?;
-                    // SAFETY: `gpu_stage_in` holds `in_map.byte_len()` bytes.
+                    // SAFETY: `gpu_stage_in` holds `in_map.byte_len()` bytes and ANE is idle.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             in_map.as_slice().as_ptr(),
@@ -805,7 +813,7 @@ mod linux {
                     let sem_ane_to_gpu = ctx.new_external_semaphore_sync_file()?;
 
                     let run_chained = || -> Result<()> {
-                        // 1. GPU writes ANE input dma-buf and exports SYNC_FILE fence.
+                        // 1. GPU writes ANE input dma-buf, releases to external, and exports SYNC_FILE fence.
                         let p1 = ctx.begin()?;
                         p1.set_short();
                         p1.copy_buffer(
@@ -815,22 +823,25 @@ mod linux {
                             0,
                             in_map.byte_len(),
                         )?;
+                        p1.external_buffer_release(&gpu_ane_in)?;
                         p1.signal_external_semaphore(&sem_gpu_to_ane)?;
                         let pending1 = p1.commit()?;
                         pending1.wait_submitted()?;
                         let fd_in = sem_gpu_to_ane.export_sync_file()?;
 
-                        // 2. ANE waits in-kernel on `fd_in`, executes in-place, returns `fd_out`.
+                        // 2. ANE waits in-kernel on `fd_in` (if not already signaled), executes in-place, returns `fd_out`.
                         let fd_out =
-                            prog.exec_sync(Some(&fd_in), true)?.ok_or_else(|| {
+                            prog.exec_sync(fd_in.as_ref(), true)?.ok_or_else(|| {
                                 anyhow!("H16_EXEC_SYNC returned no out_fence")
                             })?;
+                        let fd_check = lily::ane::dup_fd_cloexec(&fd_out)?;
 
-                        // 3. GPU waits in-kernel on `fd_out` and reads ANE output dma-buf zero-copy.
-                        sem_ane_to_gpu.import_sync_file(fd_out)?;
+                        // 3. GPU waits in-kernel on `fd_out`, acquires output dma-buf, reads zero-copy, and releases.
+                        sem_ane_to_gpu.import_sync_file(Some(fd_out))?;
                         let p2 = ctx.begin()?;
                         p2.set_short();
                         p2.wait_external_semaphore(&sem_ane_to_gpu)?;
+                        p2.external_buffer_acquire(&gpu_ane_out)?;
                         p2.copy_buffer(
                             &gpu_ane_out,
                             0,
@@ -838,8 +849,10 @@ mod linux {
                             0,
                             out_map.byte_len(),
                         )?;
+                        p2.external_buffer_release(&gpu_ane_out)?;
                         p2.commit_wait()?;
                         pending1.wait()?;
+                        lily::ane::sync_file_wait_and_check(&fd_check, 10_000)?;
                         Ok(())
                     };
 
@@ -861,10 +874,12 @@ mod linux {
                         let fd_out = prog.exec_sync(None, true)?.ok_or_else(|| {
                             anyhow!("H16_EXEC_SYNC returned no out_fence")
                         })?;
-                        sem_ane_to_gpu.import_sync_file(fd_out)?;
+                        let fd_check = lily::ane::dup_fd_cloexec(&fd_out)?;
+                        sem_ane_to_gpu.import_sync_file(Some(fd_out))?;
                         let p = ctx.begin()?;
                         p.set_short();
                         p.wait_external_semaphore(&sem_ane_to_gpu)?;
+                        p.external_buffer_acquire(&gpu_ane_out)?;
                         p.copy_buffer(
                             &gpu_ane_out,
                             0,
@@ -872,7 +887,9 @@ mod linux {
                             0,
                             out_map.byte_len(),
                         )?;
+                        p.external_buffer_release(&gpu_ane_out)?;
                         p.commit_wait()?;
+                        lily::ane::sync_file_wait_and_check(&fd_check, 10_000)?;
                         Ok(())
                     };
                     run_ane_to_gpu()?;

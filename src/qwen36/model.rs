@@ -882,6 +882,9 @@ impl Qwen36Model {
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let n = self.cfg.n_layer;
+        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!(logits != Logits::All || m <= MAX_ROWS, "logits of {m} rows");
+        ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         #[cfg(target_os = "linux")]
         if let Some(ane) = &self.ane_ffn
             && m >= ane.min_rows

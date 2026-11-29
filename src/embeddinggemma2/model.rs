@@ -114,11 +114,11 @@ impl PackedBatch {
     }
 }
 
-/// The longest sequence without matrix units: a global layer's scalar
-/// attention is one dispatch, quadratic in the length, and the driver gives a
-/// job about 2 s.
-// shortcut: not measured on such a GPU; split the dispatch by rows, or raise
-// this once a run on one shows the room.
+/// The longest sequence without matrix units. A global layer's scalar
+/// attention is quadratic in the length and goes as jobs of bounded rows
+/// (`k::attention_jobs`), and past `SHORT_PASS_MAX_TOKENS` each layer is its
+/// own job; at 4,096 tokens an M1 runs the rest of a layer in about 0.2 s
+/// (2026-11-29).
 pub const MAX_SEQ_WITHOUT_MATRIX_UNITS: usize = 4096;
 
 /// Reusable GPU scratch workspace that grows lazily to fit larger batches.
@@ -572,7 +572,7 @@ impl EmbeddingGemma2Model {
             0
         };
 
-        let pass = ctx.begin_concurrent()?;
+        let mut pass = ctx.begin_concurrent()?;
         if m <= SHORT_PASS_MAX_TOKENS {
             pass.set_short();
         }
@@ -692,9 +692,9 @@ impl EmbeddingGemma2Model {
             pass.memory_barrier()?;
 
             let attn_out_needs_f32 = k::needs_f32(&l.attn_out, m, mu);
-            k::attention(
+            pass = k::attention_jobs(
                 ctx,
-                &pass,
+                pass,
                 &q_f16,
                 &k_f16,
                 &v_f16,
@@ -706,7 +706,6 @@ impl EmbeddingGemma2Model {
                 head_dim,
                 half_window,
                 m,
-                false,
             )?;
             pass.memory_barrier()?;
 
@@ -836,6 +835,16 @@ impl EmbeddingGemma2Model {
                 is_final,
             )?;
             pass.memory_barrier()?;
+            // Without matrix units a layer is its own job: the kernel driver
+            // gives a job about 2 s, and a command buffer of the concurrent
+            // pass's 128 dispatches spans several layers, over 2 s past some
+            // 3,000 tokens on an M1 (2026-11-29). A short pass stays one job:
+            // all 24 layers take 0.49 s there even at 263 tokens, a little
+            // past the short-pass limit.
+            if !mu && m > SHORT_PASS_MAX_TOKENS {
+                pass.commit_wait()?;
+                pass = ctx.begin_concurrent()?;
+            }
         }
 
         // 5. Mean pool over sequence tokens ([B, hidden]) -> output projection ([B, embd_out]).

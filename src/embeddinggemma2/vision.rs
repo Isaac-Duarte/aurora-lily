@@ -20,7 +20,9 @@ pub const MAX_VISION_PATCHES: usize = 16_384;
 /// a job about 2 s; there the tower also takes one image per pass and submits
 /// each layer as its own job.
 // shortcut: sized from an M5 Pro with matrix units switched off (about 0.12 s
-// a layer at 560); measure on an M1 to M4 before raising it.
+// a layer at 560). An M1 takes 1.32 s for one layer's attention at 560
+// (2026-11-29), so that attention goes as jobs of bounded rows
+// (`k::attention_jobs`); measure the rest of a layer before raising it.
 pub const MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS: usize = 560;
 /// Short-pass Vulkan command-buffer threshold for single small images.
 pub const VISION_SHORT_PASS_MAX_PATCHES: usize = 512;
@@ -521,9 +523,9 @@ impl VisionTower {
                 pass.memory_barrier()?;
 
                 let ao_f32 = k::needs_f32(&l.attn_out, m, mu);
-                k::attention(
+                pass = k::attention_jobs(
                     ctx,
-                    &pass,
+                    pass,
                     &q_f16,
                     &k_f16,
                     &v_f16,
@@ -535,7 +537,6 @@ impl VisionTower {
                     cfg.head_dim,
                     0,
                     m,
-                    false,
                 )?;
                 pass.memory_barrier()?;
 

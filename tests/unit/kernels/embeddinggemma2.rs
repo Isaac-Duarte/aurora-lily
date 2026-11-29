@@ -897,3 +897,272 @@ fn rmsnorm_to_bf16_matches_cpu() {
     pass.commit_wait().unwrap();
     assert_eq!(out_bf16_only.to_f32().unwrap(), out_bf16.to_f32().unwrap());
 }
+
+/// Scalar attention split into row ranges, as `attention_jobs` sends it to a
+/// GPU without matrix units, writes the same bits as one dispatch over all
+/// rows: a row reads only its own keys. Covers ranges that end inside a
+/// sequence and a last range shorter than the rest, for SWA, global and
+/// vision head widths.
+#[test]
+fn scalar_attention_split_by_rows_is_bit_identical_to_one_dispatch() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(29);
+    let spans: &[(u32, u32)] = &[(0, 13), (13, 70), (70, 101)];
+    let m = 101usize;
+    let mut bounds = Vec::with_capacity(2 * m);
+    for row in 0..m {
+        let &(s, e) = spans
+            .iter()
+            .find(|&&(s, e)| row >= s as usize && row < e as usize)
+            .unwrap();
+        bounds.push(s);
+        bounds.push(e);
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+    for (n_head, kvh, d, hw) in
+        [(4usize, 2usize, 256usize, 8usize), (4, 1, 512, 0), (12, 12, 64, 0)]
+    {
+        let q = f32s(&mut rng, m * n_head * d, -0.4, 0.4);
+        let k = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+        let v = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+        let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+        let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+        let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+        let whole = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let split = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let split_b = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let whole_b = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        attention_rows(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &whole_b,
+            Some(&whole),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            0..m,
+        )
+        .unwrap();
+        attention_rows(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &whole_b,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            0..m,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        for (lo, hi) in [(0, 24), (24, 64), (64, 96), (96, m)] {
+            let job = ctx.begin().unwrap();
+            attention_rows(
+                &ctx,
+                &job,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &split_b,
+                Some(&split),
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                lo..hi,
+            )
+            .unwrap();
+            attention_rows(
+                &ctx,
+                &job,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &split_b,
+                None,
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                lo..hi,
+            )
+            .unwrap();
+            job.commit_wait().unwrap();
+        }
+        let (a, b) = (whole.to_f32().unwrap(), split.to_f32().unwrap());
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "f32 heads differ (d {d})"
+        );
+        let (a, b) = (whole_b.to_f32().unwrap(), split_b.to_f32().unwrap());
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "bf16 heads differ (d {d})"
+        );
+    }
+    // Ranges that would make a workgroup write past its end are refused.
+    let out = Tensor::zeros(&ctx, &[m, 4, 512], DType::BF16).unwrap();
+    let q = f16_tensor(&ctx, &vec![0.0; m * 4 * 512], &[m, 4, 512]);
+    let kv = f16_tensor(&ctx, &vec![0.0; m * 512], &[m, 1, 512]);
+    let pass = ctx.begin().unwrap();
+    assert!(
+        attention_rows(
+            &ctx,
+            &pass,
+            &q,
+            &kv,
+            &kv,
+            &bounds_t,
+            &out,
+            None,
+            4,
+            1,
+            512,
+            0,
+            m,
+            0..20
+        )
+        .is_err()
+    );
+    assert!(
+        attention_rows(
+            &ctx,
+            &pass,
+            &q,
+            &kv,
+            &kv,
+            &bounds_t,
+            &out,
+            None,
+            4,
+            1,
+            512,
+            0,
+            m,
+            8..m + 1
+        )
+        .is_err()
+    );
+    pass.commit_wait().unwrap();
+}
+
+/// The rows a job takes shrink with the keys a row reads and stay a
+/// multiple of 8, at least 8; `attention_jobs` splits a global text layer at
+/// 4,096 tokens and a 560-token image into several jobs.
+#[test]
+fn scalar_attention_job_rows_follow_the_budget() {
+    let b = SCALAR_ATTN_JOB_UNITS;
+    let text = scalar_attention_job_rows(4096, 4, 512, b);
+    assert!(text.is_multiple_of(8) && (8..4096).contains(&text), "{text}");
+    let image = scalar_attention_job_rows(5040, 12, 64, b);
+    assert!(image.is_multiple_of(8) && image < 5040, "{image}");
+    // A short sequence fits one job.
+    assert!(scalar_attention_job_rows(256, 4, 512, b) >= 256);
+    assert_eq!(scalar_attention_job_rows(usize::MAX / 2, 64, 512, b), 8);
+    assert_eq!(scalar_attention_job_rows(0, 0, 0, 0), 8);
+}
+
+/// `attention_jobs` with a budget small enough to split 101 rows into jobs
+/// of 16 runs every chunk as its own job and returns a pass the next
+/// dispatch can use; the heads, F32 and BF16, match one scalar dispatch bit
+/// for bit.
+#[test]
+fn attention_jobs_split_matches_one_scalar_dispatch() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(31);
+    let m = 101usize;
+    let (n_head, kvh, d) = (4usize, 1usize, 512usize);
+    let mut bounds = Vec::with_capacity(2 * m);
+    for row in 0..m {
+        let (s, e) = if row < 40 { (0, 40) } else { (40, m as u32) };
+        bounds.push(s);
+        bounds.push(e);
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+    let q = f32s(&mut rng, m * n_head * d, -0.4, 0.4);
+    let k = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+    let v = f32s(&mut rng, m * kvh * d, -0.4, 0.4);
+    let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+    let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+    let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+    let whole = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+    let wb = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+    let pass = ctx.begin_concurrent().unwrap();
+    attention(
+        &ctx,
+        &pass,
+        &qt,
+        &kt,
+        &vt,
+        &bounds_t,
+        &wb,
+        Some(&whole),
+        n_head,
+        kvh,
+        d,
+        0,
+        m,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let split = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+    let sb = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+    // 16 rows a job: 16 * 101 keys * 4 heads * 512.
+    let budget = 16 * 101 * 4 * 512;
+    assert_eq!(scalar_attention_job_rows(m, n_head, d, budget), 16);
+    let pass = ctx.begin_concurrent().unwrap();
+    let pass = attention_jobs_within(
+        &ctx,
+        pass,
+        &qt,
+        &kt,
+        &vt,
+        &bounds_t,
+        &sb,
+        Some(&split),
+        n_head,
+        kvh,
+        d,
+        0,
+        m,
+        budget,
+        true,
+    )
+    .unwrap();
+    // The returned pass takes the next dispatch: the BF16 heads, split too.
+    let pass = attention_jobs_within(
+        &ctx, pass, &qt, &kt, &vt, &bounds_t, &sb, None, n_head, kvh, d, 0, m, budget,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let pass = ctx.begin_concurrent().unwrap();
+    attention(
+        &ctx, &pass, &qt, &kt, &vt, &bounds_t, &wb, None, n_head, kvh, d, 0, m, true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let (a, b) = (whole.to_f32().unwrap(), split.to_f32().unwrap());
+    assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    let (a, b) = (wb.to_f32().unwrap(), sb.to_f32().unwrap());
+    assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+}

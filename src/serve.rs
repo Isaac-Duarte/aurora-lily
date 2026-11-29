@@ -60,11 +60,11 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
 };
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -2185,6 +2185,11 @@ struct EmbedFront {
     api_key: Option<ApiKey>,
     max_body: usize,
     bodies: BodyBudget,
+    /// Held by a media request from decoding until the engine answers, so
+    /// one request's decoded media is in memory at a time.
+    // shortcut: media requests run one at a time, with only CPU time bounding
+    // a decode; budget decoded bytes instead if they need to overlap.
+    media: Mutex<()>,
 }
 
 fn refuse_embed_queued(
@@ -2605,6 +2610,7 @@ fn run_embeddings(
         api_key: options.api_key.clone(),
         max_body,
         bodies: BodyBudget::new(max_body.saturating_mul(BODIES_IN_FLIGHT)),
+        media: Mutex::new(()),
     });
     for stream in listener.incoming() {
         if shutdown.requested() {
@@ -2746,9 +2752,13 @@ fn handle_embed(front: &EmbedFront, stream: TcpStream) {
                     return;
                 }
             };
+            let mut media = None;
             let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
                 .context("parsing the embedding request")
                 .and_then(|r| {
+                    media = r.may_decode_media().then(|| {
+                        front.media.lock().unwrap_or_else(|poison| poison.into_inner())
+                    });
                     api::prepare_embedding(r, &front.tokenizer, &front.cfg, &front.mm)
                 });
             release_body(&mut request, held);

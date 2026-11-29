@@ -10,10 +10,10 @@
 //!   `EmbeddingGemma2VideoProcessor` (`fps=1`, `max_frames=32`, uniform/truncate
 //!   overflow, `max_soft_tokens=140`, optional `mm:ss` timestamps).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,7 @@ const WAV_RATES: std::ops::RangeInclusive<u32> = 8_000..=384_000;
 const FFMPEG_CPU_SECONDS: &str = "120";
 /// Demuxers that read only the file they are given. Manifests (DASH, HLS,
 /// concat) name other files, which a client's bytes must not reach.
-const FFMPEG_FORMATS: &str = "mov,matroska,ogg,mp3,flac,wav,aac,avi,mpeg,mpegts,gif,\
+const FFMPEG_FORMATS: &str = "mov,matroska,ogg,mp3,flac,wav,aac,avi,mpeg,mpegts,mpegvideo,gif,\
                               webp_pipe,bmp_pipe,tiff_pipe";
 
 /// `ffmpeg`/`ffprobe` restricted to [`FFMPEG_FORMATS`] and local files.
@@ -313,6 +313,62 @@ pub fn decode_audio_pcm16k(bytes: &[u8]) -> Result<Vec<f32>> {
         return decode_wav_mono_16k(bytes);
     }
     decode_audio_with_ffmpeg(bytes)
+}
+
+/// Runs `cmd` keeping at most `limit` bytes of its stdout, and kills it past
+/// that: frame counts, sizes and durations a container declares do not bound
+/// what `ffmpeg` writes.
+fn run_bounded(mut cmd: Command, limit: usize, what: &str) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running ffmpeg for {what}"))?;
+    let mut stderr = child.stderr.take().context("ffmpeg stderr")?;
+    // Drained beside stdout, so a noisy child cannot block on a full pipe.
+    let errors = std::thread::spawn(move || {
+        let mut head = Vec::new();
+        let _ = (&mut stderr).take(4096).read_to_end(&mut head);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        head
+    });
+    let mut out = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .context("ffmpeg stdout")?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out);
+    if read.is_err() || out.len() > limit {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("waiting for ffmpeg")?;
+    let errors = errors.join().unwrap_or_default();
+    read.context("reading ffmpeg output")?;
+    ensure!(out.len() <= limit, "{what} produced more than {limit} bytes");
+    ensure!(
+        status.success(),
+        "ffmpeg {what} failed: {}",
+        String::from_utf8_lossy(&errors).trim()
+    );
+    Ok(out)
+}
+
+/// `select` expression keeping `indices`. Summed as a balanced tree, because
+/// `ffmpeg` refuses an expression nested more than 100 deep.
+pub fn select_frames_expr(indices: &[usize]) -> String {
+    fn sum(indices: &[usize]) -> String {
+        match indices {
+            [] => "0".to_owned(),
+            [i] => format!("eq(n,{i})"),
+            _ => {
+                let (a, b) = indices.split_at(indices.len() / 2);
+                format!("({}+{})", sum(a), sum(b))
+            }
+        }
+    }
+    format!("select='{}'", sum(indices))
 }
 
 fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -832,11 +888,6 @@ pub fn decode_video(
 
     let frame_bytes = (width as usize) * (height as usize) * 3;
     // When metadata lacks exact frame count or fps, extract directly at target fps up to cap.
-    ensure!(
-        frame_bytes.saturating_mul(opts.max_frames) <= MAX_VIDEO_RAW_BYTES,
-        "video_max_frames {} at {width}x{height} exceeds {MAX_VIDEO_RAW_BYTES} decoded bytes",
-        opts.max_frames
-    );
     let (timestamps_s, raw_rgb) = if nb_frames > 0 && src_fps > 0.0 {
         let dur =
             if duration_s > 0.0 { duration_s } else { nb_frames as f64 / src_fps };
@@ -850,14 +901,10 @@ pub fn decode_video(
         )?;
         // `select` emits a source frame once, so repeats would shift timestamps.
         target_indices.dedup();
-        let select_expr = format!(
-            "select='{}'",
-            target_indices
-                .iter()
-                .map(|i| format!("eq(n,{i})"))
-                .collect::<Vec<_>>()
-                .join("+")
-        );
+        // `scale` holds every frame to the probed size: a stream may change
+        // resolution partway.
+        let select_expr =
+            format!("{},scale={width}:{height}", select_frames_expr(&target_indices));
         let raw = run_ffmpeg_raw_frames(
             &tmp.path,
             &[
@@ -878,7 +925,7 @@ pub fn decode_video(
             .collect();
         (ts, raw)
     } else {
-        let vf = format!("fps={}", opts.fps.max(0.1));
+        let vf = format!("fps={},scale={width}:{height}", opts.fps.max(0.1));
         let max_s = opts.max_frames.to_string();
         let raw = run_ffmpeg_raw_frames(
             &tmp.path,
@@ -947,21 +994,20 @@ fn run_ffmpeg_raw_frames(
     expected_frames: usize,
     frame_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let limit = expected_frames
+        .checked_mul(frame_bytes)
+        .filter(|&n| n <= MAX_VIDEO_RAW_BYTES)
+        .with_context(|| {
+            format!(
+                "{expected_frames} video frames of {frame_bytes} bytes exceed \
+                 {MAX_VIDEO_RAW_BYTES} decoded bytes"
+            )
+        })?;
     let mut cmd = ff("ffmpeg");
     cmd.arg("-i").arg(path);
     cmd.args(extra_args);
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
-    let out = cmd.output().context("running ffmpeg to decode video frames")?;
-    ensure!(
-        out.status.success(),
-        "ffmpeg video decode failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let max_bytes = expected_frames * frame_bytes;
-    let mut buf = out.stdout;
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-    }
+    let mut buf = run_bounded(cmd, limit, "video decode")?;
     let aligned = (buf.len() / frame_bytes) * frame_bytes;
     buf.truncate(aligned);
     Ok(buf)
@@ -1004,18 +1050,18 @@ fn decode_image_with_ffmpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbIma
         limits.max_source_pixels
     );
     // `-noautorotate` keeps the probed size, as the PNG/JPEG decoders do.
-    let out = ff("ffmpeg")
-        .args(["-noautorotate", "-i"])
-        .arg(&tmp.path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()
-        .context("decoding image with ffmpeg")?;
-    ensure!(
-        out.status.success(),
-        "ffmpeg image decode failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    RgbImage::new(w as usize, h as usize, out.stdout)
+    let mut cmd = ff("ffmpeg");
+    cmd.args(["-noautorotate", "-i"]).arg(&tmp.path).args([
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    let rgb = run_bounded(cmd, w as usize * h as usize * 3, "image decode")?;
+    RgbImage::new(w as usize, h as usize, rgb)
 }
 
 fn decode_audio_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -1026,25 +1072,18 @@ fn decode_audio_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>> {
 }
 
 fn run_ffmpeg_audio_path(path: &std::path::Path) -> Result<Vec<f32>> {
-    // One second past the limit, so a longer clip is refused rather than cut.
-    let out = ff("ffmpeg")
-        .arg("-i")
-        .arg(path)
-        .args(["-t", &(MAX_AUDIO_SECONDS + 1).to_string()])
-        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
-        .output()
-        .context("running ffmpeg for audio decode")?;
-    ensure!(
-        out.status.success(),
-        "ffmpeg audio decode failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    ensure!(out.stdout.len().is_multiple_of(4), "odd f32le byte count");
-    ensure_audio_length(out.stdout.len() / 4, 16_000)?;
-    Ok(out
-        .stdout
+    let mut cmd = ff("ffmpeg");
+    cmd.arg("-i").arg(path).args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
+    // Not `-t`: it goes by timestamps, which the file's author writes.
+    let pcm = run_bounded(
+        cmd,
+        MAX_AUDIO_SECONDS * 16_000 * 4,
+        &format!("audio decode (at most {MAX_AUDIO_SECONDS} s)"),
+    )?;
+    ensure!(pcm.len().is_multiple_of(4), "odd f32le byte count");
+    Ok(pcm
         .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect())
 }
 

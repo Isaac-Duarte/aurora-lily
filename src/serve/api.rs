@@ -1370,6 +1370,19 @@ pub enum EmbeddingFormat {
     Base64,
 }
 
+impl EmbeddingRequest {
+    /// Whether preparing this request may decode media, whose host memory the
+    /// server admits one request at a time.
+    pub fn may_decode_media(&self) -> bool {
+        matches!(
+            self.input,
+            EmbeddingInput::ContentObj(_)
+                | EmbeddingInput::Parts(_)
+                | EmbeddingInput::MixedBatch(_)
+        )
+    }
+}
+
 /// Validated payload kind carried by [`PreparedEmbedding`].
 #[derive(Debug, Clone)]
 pub enum PreparedEmbeddingKind {
@@ -1478,10 +1491,6 @@ fn resolve_mm_options(
         (1..=MAX_SOFT_TOKENS).contains(&max_soft_tokens_per_frame),
         "video_max_soft_tokens must be in 1..={MAX_SOFT_TOKENS}"
     );
-    ensure!(
-        max_frames * max_soft_tokens_per_frame <= MAX_REQUEST_MEDIA_TOKENS,
-        "video_max_frames * video_max_soft_tokens exceeds {MAX_REQUEST_MEDIA_TOKENS}"
-    );
 
     let video_opts = VideoOptions {
         fps,
@@ -1503,6 +1512,11 @@ fn resolve_mm_options(
 const MAX_REQUEST_MEDIA_TOKENS: usize = 32_768;
 /// Items in one `input` array (OpenAI's limit).
 const MAX_REQUEST_ITEMS: usize = 2048;
+
+fn ensure_item_count(n: usize) -> Result<()> {
+    ensure!(n <= MAX_REQUEST_ITEMS, "input has more than {MAX_REQUEST_ITEMS} items");
+    Ok(())
+}
 
 /// Soft tokens a decoded media part puts into its sequence.
 fn media_tokens(part: &MultimodalPart) -> usize {
@@ -1573,6 +1587,12 @@ fn prepare_mm_item(
                 let url = part
                     .video_url
                     .context("content part type \"video_url\" has no video_url")?;
+                ensure!(
+                    video_opts.max_frames * video_opts.max_soft_tokens_per_frame
+                        <= MAX_REQUEST_MEDIA_TOKENS,
+                    "video_max_frames * video_max_soft_tokens exceeds \
+                     {MAX_REQUEST_MEDIA_TOKENS}"
+                );
                 let media = parse_video_data_uri(url.url())?;
                 let acfg = mm.audio.as_ref().ok();
                 let decoded = decode_video(
@@ -1626,6 +1646,7 @@ pub fn prepare_embedding(
         }
         EmbeddingInput::Many(texts) => {
             ensure!(!texts.is_empty(), "input must not be empty");
+            ensure_item_count(texts.len())?;
             let mut seqs = Vec::with_capacity(texts.len());
             for text in texts {
                 seqs.push(tokenizer.encode(&text)?);
@@ -1640,6 +1661,7 @@ pub fn prepare_embedding(
         }
         EmbeddingInput::TokenBatch(batches) => {
             ensure!(!batches.is_empty(), "input must not be empty");
+            ensure_item_count(batches.len())?;
             let pt = validate_token_sequences(&batches, cfg)?;
             (PreparedEmbeddingKind::Tokens(batches), pt)
         }
@@ -1677,10 +1699,7 @@ pub fn prepare_embedding(
         }
         EmbeddingInput::MixedBatch(items) => {
             ensure!(!items.is_empty(), "input must not be empty");
-            ensure!(
-                items.len() <= MAX_REQUEST_ITEMS,
-                "input has more than {MAX_REQUEST_ITEMS} items"
-            );
+            ensure_item_count(items.len())?;
             let mut mm_inputs = Vec::with_capacity(items.len());
             let mut prompt_tokens = 0usize;
             for (idx, item) in items.into_iter().enumerate() {

@@ -504,7 +504,10 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
         serde_json::json!({"input": "hi", "image_max_soft_tokens": 0}),
         serde_json::json!({"input": "hi", "image_max_soft_tokens": 10_000_000}),
         serde_json::json!({"input": "hi", "video_fps": 1e9}),
-        serde_json::json!({"input": "hi", "video_max_frames": 128, "video_max_soft_tokens": 1120}),
+        serde_json::json!({"input": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}],
+            "video_max_frames": 128, "video_max_soft_tokens": 1120}),
+        serde_json::json!({"input": vec!["a"; 2049]}),
+        serde_json::json!({"input": vec![[2u32]; 2049]}),
         // Media past the per-request token budget stops at the part that crosses it.
         serde_json::json!({"image_max_soft_tokens": 1120, "input":
             vec![serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}); 40]}),
@@ -512,6 +515,14 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
         let req: EmbeddingRequest = serde_json::from_value(bad).unwrap();
         assert!(prepare_embedding(req, &tok, &cfg, &mm).is_err());
     }
+
+    // Video options a request has no video for do not refuse it.
+    let unused: EmbeddingRequest = serde_json::from_value(
+        serde_json::json!({"input": "hi", "video_max_soft_tokens": 1120}),
+    )
+    .unwrap();
+    assert!(!unused.may_decode_media());
+    prepare_embedding(unused, &tok, &cfg, &mm).unwrap();
 
     let text_only = EmbeddingMmPolicy::text_only("no mmproj loaded");
     let img_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({

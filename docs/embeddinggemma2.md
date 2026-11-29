@@ -6,7 +6,7 @@
 
 - **Text backbone**: 24 transformer + PLE layers (`hidden = 512`, `ff = 2048`, `ple_dim = 512`, `embd_out = 768`), 20 SWA layers (`n_head = 4, n_kv = 2, head_dim = 256, window = 1024`), 4 global layers (`5, 11, 17, 23`, `n_head = 4, n_kv = 1, head_dim = 512`), bidirectional non-causal attention (`scale = 1.0`), unshifted RMSNorm weights, NeoX RoPE, mean pooling prior to `output.weight`, and Matryoshka `768 -> d` truncation + L2 normalization.
 - **Vision tower (`gemma4v`)**: 16-layer 2D-RoPE ViT with `3x3` spatial pooling and linear projector into the text embedding space, backed by pure-Rust PNG/JPEG decoding (WebP/GIF/BMP/TIFF go through `ffmpeg`) and bicubic aspect-preserving resizing.
-- **Audio tower (`gemma4a`)**: 12-layer SSCP Conv2D (subgroup-parallel `eg2_a_sscp_conv2d_g32`) + Conformer encoder with precomputed per-layer relative positional encoding (`rpe_k`) and tiled `exp2` GPU FlashAttention (`head_dim = 128`), fed by 16 kHz mono decoding (WAV natively, other formats through `ffmpeg`) and 128-bin log-mel extraction.
+- **Audio tower (`gemma4a`)**: 12-layer SSCP Conv2D (subgroup-parallel `eg2_a_sscp_conv2d_g32`) + Conformer encoder with precomputed per-layer relative positional encoding (`rpe_k`) and per-head GPU attention (`head_dim = 128`), fed by 16 kHz mono decoding (WAV natively, other formats through `ffmpeg`) and 128-bin log-mel extraction.
 - **Video & interleaved inputs**: native `.mp4`/container decoding via `ffmpeg`/`ffprobe` (configurable FPS, frame budget, soft-token limit, optional frame timestamps and audio track) and arbitrary interleaved sequences of text, images, audio, and video.
 - **Zero-padding packed multi-sequence batching**: variable-length text and compatible multimodal requests pack contiguously up to `MAX_PACK_TOKENS = 4096` with per-token `[seq_start, seq_end)` bounds and SWA clamping.
 - **Checkpoints & `mmproj` discovery**: `BF16`, `Q8_0`, and `UD-Q4_K_XL` text GGUFs; companion `mmproj*.gguf` files beside `--model` are auto-discovered unless disabled with `--vision off` (`lily`) or `--no-mmproj` (`lily-embed`).
@@ -58,7 +58,7 @@ Note: `64 x 69` (4,416 tokens) exceeds `MAX_PACK_TOKENS = 4096` and splits clean
 | `video_4f` (4 frames + 3s WAV) | 461 | **89.24** `[86.49..92.44]` | 257.45 `[240.13..265.21]` | **2.89x** |
 | `mixed` (text + PNG + WAV) | 344 | **95.17** `[94.43..100.74]` | 281.54 `[256.95..288.80]` | **2.96x** |
 
-Note: `video_4f` compares four pre-extracted PNG frames (`80` soft tokens each) plus a 3s WAV audio clip because `llama-server` does not decode `.mp4` containers directly. `lily` also supports native end-to-end `video_url` `.mp4` decoding via `ffmpeg`/`ffprobe` (`4,397` prompt tokens with default frame sizing + audio on the 4s fixture: median **2659.87 ms** on `Q8_0`, **2557.41 ms** on `BF16`).
+Note: `video_4f` compares four pre-extracted PNG frames (`80` soft tokens each) plus a 3s WAV audio clip because `llama-server` does not decode `.mp4` containers directly. `lily` also decodes `video_url` `.mp4` natively via `ffmpeg`/`ffprobe`.
 
 ## Multimodal Numerical Parity (`lily` vs `llama-server`)
 
@@ -122,6 +122,6 @@ Text-only `lily-embed compare` likewise achieves cosine `>= 0.99993` against `ll
   - Content parts: `{"type": "text", "text": "..."}`, `{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}`, `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`, and `{"type": "video_url", "video_url": {"url": "data:video/...;base64,..."}}`.
   - Optional request parameters: `dimensions` (`1..=768`), `normalize`, `encoding_format` (`"float"` or `"base64"`), `image_max_soft_tokens` and `video_max_soft_tokens` (`1..=1120`), `video_fps` (up to 60), `video_max_frames` (up to 128), `video_timestamps`, and `video_include_audio`.
   - Requests containing remote URLs (`http:`, `https:`, `file:`) return HTTP `400`; `POST /v1/chat/completions` returns HTTP `400` on embedding models.
-- Limits: a sequence takes `--max-seq` tokens, at most 32,768; a request's media at most 32,768 soft tokens (so `video_max_frames * video_max_soft_tokens` too); a mixed array at most 2,048 items; audio at most 20 minutes; WAV sample rates 8 to 384 kHz.
-- `ffmpeg` and `ffprobe` must be on `PATH` for video and for audio and images other than WAV, PNG and JPEG. Client bytes are written to an owner-only file in the temporary directory and decoded with a fixed list of demuxers, so a manifest (DASH, HLS, concat) cannot name other files.
+- Limits: a sequence takes `--max-seq` tokens, at most 32,768; a request's media at most 32,768 soft tokens (with a video, `video_max_frames * video_max_soft_tokens` too); an `input` array at most 2,048 items; decoded video frames at most 1 GiB; audio at most 20 minutes; WAV sample rates 8 to 384 kHz.
+- `ffmpeg` and `ffprobe` must be on `PATH` for video and for audio and images other than WAV, PNG and JPEG. Client bytes are written to an owner-only file in the temporary directory and decoded with a fixed list of demuxers, so a manifest (DASH, HLS, concat) cannot name other files. Requests in the content-part forms are decoded and embedded one at a time.
 - The embedding server ignores `--memory-limit-gb`, `--image-min-pixels` and `--image-max-pixels`; images are sized by their soft-token budget.

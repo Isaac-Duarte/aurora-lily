@@ -12,6 +12,7 @@ use lily::embeddinggemma2::config::Config;
 use lily::embeddinggemma2::media::{
     AudioMelChunk, DecodedVideo, ImageLimits, VideoOptions, VisionInput,
     compute_gemma4a_log_mel, decode_audio_pcm16k, decode_video, preprocess_image_bytes,
+    select_frames_expr,
 };
 use lily::embeddinggemma2::mmproj::{AudioConfig, VisionConfig, find_mmproj_beside};
 use lily::embeddinggemma2::model::{EmbeddingGemma2Model, MAX_PACK_TOKENS, Scratch};
@@ -554,10 +555,7 @@ fn extract_video_parts_for_llama_server(
         .iter()
         .map(|&t| (f64::from(t) * src_fps).round() as usize)
         .collect();
-    let sel = format!(
-        "select='{}'",
-        indices.iter().map(|i| format!("eq(n,{i})")).collect::<Vec<_>>().join("+")
-    );
+    let sel = select_frames_expr(&indices);
     let pat = dir.join("f_%03d.png");
     let st = Command::new("ffmpeg")
         .args(["-y", "-v", "error", "-i"])

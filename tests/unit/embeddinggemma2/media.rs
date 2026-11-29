@@ -253,3 +253,60 @@ fn rotated_video_keeps_its_displayed_shape() {
     let frame = &video.frames[0];
     assert!(frame.grid_h > frame.grid_w, "{} x {}", frame.grid_w, frame.grid_h);
 }
+
+fn run_ffmpeg(args: &[&str], dir: &std::path::Path) {
+    let status = std::process::Command::new("ffmpeg")
+        .current_dir(dir)
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+fn decode_default_video(bytes: &[u8], opts: &VideoOptions) -> Result<DecodedVideo> {
+    let vcfg = VisionConfig::embeddinggemma_2();
+    decode_video(bytes, opts, &ImageLimits::default(), &vcfg, None, None)
+}
+
+#[test]
+fn what_ffmpeg_writes_is_bounded_whatever_the_container_declares() {
+    let dir = std::env::temp_dir().join(format!("lily_eg2_lie_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // A stream that starts small and grows: frames stay at the probed size.
+    for (name, size) in
+        [("small.ts", "testsrc=size=96x96"), ("big.ts", "testsrc=size=960x960")]
+    {
+        let src = format!("{size}:rate=4:duration=1");
+        run_ffmpeg(&["-f", "lavfi", "-i", &src, "-pix_fmt", "yuv420p", name], &dir);
+    }
+    let mut joined = std::fs::read(dir.join("small.ts")).unwrap();
+    joined.extend(std::fs::read(dir.join("big.ts")).unwrap());
+    let opts = VideoOptions { fps: 4.0, ..VideoOptions::default() };
+    let video = decode_default_video(&joined, &opts).unwrap();
+    let first = &video.frames[0];
+    assert!(video.frames.iter().all(|f| f.grid_w == first.grid_w));
+    assert!(video.frames.len() <= 8);
+
+    // 128 frames: past the depth `ffmpeg` parses as a flat sum.
+    run_ffmpeg(
+        &["-f", "lavfi", "-i", "testsrc=size=96x96:rate=30:duration=5", "long.mp4"],
+        &dir,
+    );
+    let opts = VideoOptions { fps: 30.0, max_frames: 128, ..VideoOptions::default() };
+    let bytes = std::fs::read(dir.join("long.mp4")).unwrap();
+    assert_eq!(decode_default_video(&bytes, &opts).unwrap().frames.len(), 128);
+
+    // Audio longer than the limit whose timestamps all say zero.
+    let src = format!("anullsrc=r=16000:cl=mono:d={}", MAX_AUDIO_SECONDS + 60);
+    run_ffmpeg(&["-f", "lavfi", "-i", &src, "-c:a", "flac", "long.flac"], &dir);
+    run_ffmpeg(
+        &["-i", "long.flac", "-c", "copy", "-bsf:a", "setts=ts=0", "zero.mka"],
+        &dir,
+    );
+    let bytes = std::fs::read(dir.join("zero.mka")).unwrap();
+    let err = decode_audio_pcm16k(&bytes).unwrap_err().to_string();
+    assert!(err.contains("more than"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -19,6 +19,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -1323,6 +1324,9 @@ pub struct EmbeddingMmPolicy {
     pub image_limits: ImageLimits,
     pub default_image_max_soft_tokens: usize,
     pub default_video: VideoOptions,
+    /// The largest image or frame budget the loaded model takes; the engine
+    /// lowers it before it is ready.
+    pub max_soft_tokens: Arc<AtomicUsize>,
 }
 
 impl EmbeddingMmPolicy {
@@ -1333,6 +1337,7 @@ impl EmbeddingMmPolicy {
             image_limits: ImageLimits::default(),
             default_image_max_soft_tokens: DEFAULT_IMAGE_MAX_SOFT_TOKENS,
             default_video: VideoOptions::default(),
+            max_soft_tokens: Arc::new(AtomicUsize::new(MAX_SOFT_TOKENS)),
         }
     }
 }
@@ -1465,11 +1470,12 @@ fn resolve_mm_options(
     request: &EmbeddingRequest,
     mm: &EmbeddingMmPolicy,
 ) -> Result<(usize, VideoOptions)> {
+    let max_soft = mm.max_soft_tokens.load(Ordering::Acquire);
     let image_max_soft =
         request.image_max_soft_tokens.unwrap_or(mm.default_image_max_soft_tokens);
     ensure!(
-        (1..=MAX_SOFT_TOKENS).contains(&image_max_soft),
-        "image_max_soft_tokens must be in 1..={MAX_SOFT_TOKENS}"
+        (1..=max_soft).contains(&image_max_soft),
+        "image_max_soft_tokens must be in 1..={max_soft}"
     );
 
     let fps = request.video_fps.unwrap_or(mm.default_video.fps);
@@ -1488,8 +1494,8 @@ fn resolve_mm_options(
         .video_max_soft_tokens
         .unwrap_or(mm.default_video.max_soft_tokens_per_frame);
     ensure!(
-        (1..=MAX_SOFT_TOKENS).contains(&max_soft_tokens_per_frame),
-        "video_max_soft_tokens must be in 1..={MAX_SOFT_TOKENS}"
+        (1..=max_soft).contains(&max_soft_tokens_per_frame),
+        "video_max_soft_tokens must be in 1..={max_soft}"
     );
 
     let video_opts = VideoOptions {

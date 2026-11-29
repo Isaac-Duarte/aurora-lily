@@ -15,6 +15,13 @@ use crate::tensor::{DType, Tensor};
 
 /// Maximum vision patches packed into a single GPU forward pass.
 pub const MAX_VISION_PATCHES: usize = 16_384;
+/// The largest image or video frame budget without matrix units. Vision
+/// attention is all-to-all over 9 patches per soft token, and the driver gives
+/// a job about 2 s; there the tower also takes one image per pass and submits
+/// each layer as its own job.
+// shortcut: sized from an M5 Pro with matrix units switched off (about 0.12 s
+// a layer at 560); measure on an M1 to M4 before raising it.
+pub const MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS: usize = 560;
 /// Short-pass Vulkan command-buffer threshold for single small images.
 pub const VISION_SHORT_PASS_MAX_PATCHES: usize = 512;
 
@@ -344,6 +351,14 @@ impl VisionTower {
         }
         let cfg = &self.cfg;
         let h = cfg.hidden;
+        let mu = ctx.matrix_units();
+        ensure!(
+            mu || inputs
+                .iter()
+                .all(|i| i.soft_tokens <= MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS),
+            "without matrix units an image takes at most \
+             {MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS} soft tokens"
+        );
         let patch_dim = 3 * cfg.patch_size * cfg.patch_size;
         let total_soft_all: usize = inputs.iter().map(|i| i.soft_tokens).sum();
         let mut out_all = Vec::with_capacity(total_soft_all * cfg.proj_dim);
@@ -355,7 +370,7 @@ impl VisionTower {
             let mut end = idx;
             while end < inputs.len() {
                 let np = inputs[end].n_patches;
-                if end > idx && chunk_patches + np > MAX_VISION_PATCHES {
+                if end > idx && (!mu || chunk_patches + np > MAX_VISION_PATCHES) {
                     break;
                 }
                 chunk_patches += np;
@@ -410,7 +425,6 @@ impl VisionTower {
                 patch_base += vis.n_patches;
             }
 
-            let mu = ctx.matrix_units();
             let patch_need_f32 = k::needs_f32(&self.patch_proj, m, mu);
             stage_f32_and_bf16(
                 &sc.patches_f32,
@@ -423,7 +437,7 @@ impl VisionTower {
             stage_u32(&sc.seq_bounds, &seq_bounds)?;
             stage_u32(&sc.pool_meta, &pool_meta)?;
 
-            let pass = ctx.begin_concurrent()?;
+            let mut pass = ctx.begin_concurrent()?;
             if m <= VISION_SHORT_PASS_MAX_PATCHES {
                 pass.set_short();
             }
@@ -610,6 +624,11 @@ impl VisionTower {
                     )?;
                 }
                 pass.memory_barrier()?;
+                // A job per layer keeps each far inside the driver's time.
+                if !mu {
+                    pass.commit_wait()?;
+                    pass = ctx.begin_concurrent()?;
+                }
             }
 
             let mm_f32 = k::needs_f32(&self.mm_proj, chunk_soft, mu);

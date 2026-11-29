@@ -836,7 +836,8 @@ fn a_mixed_projection_group_reads_only_the_inputs_it_asked_for() {
 fn rows_a_gemv_refuses_take_the_gemm_on_both_sides_of_the_gemv_limit() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(13);
-    // 768 is 24 tasks of 32: the vision tower's width.
+    // 768 is 24 tasks of 32: the vision tower's width. With matrix units this
+    // covers the GEMV's refusal; the scalar GEMM runs only on a GPU without.
     let (k, n, ty) = (768usize, 256usize, GgmlType::Q4K);
     let raw = random_blocks(&mut rng, ty, n * k);
     let w = glm53::QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();

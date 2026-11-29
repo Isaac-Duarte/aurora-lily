@@ -333,11 +333,13 @@ fn run_bounded(mut cmd: Command, limit: usize, what: &str) -> Result<Vec<u8>> {
     let pid = child.id() as libc::pid_t;
     let (done, finished) = mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
-        if finished.recv_timeout(CHILD_WALL) == Err(RecvTimeoutError::Timeout) {
+        let late = finished.recv_timeout(CHILD_WALL) == Err(RecvTimeoutError::Timeout);
+        if late {
             // SAFETY: the child is not reaped until this thread is joined, so
             // `pid` still names it.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
+        late
     });
     let mut stderr = child.stderr.take().context("ffmpeg stderr")?;
     // Drained beside stdout, so a noisy child cannot block on a full pipe.
@@ -358,14 +360,15 @@ fn run_bounded(mut cmd: Command, limit: usize, what: &str) -> Result<Vec<u8>> {
         let _ = child.kill();
     }
     drop(done);
-    let _ = watchdog.join();
+    let late = watchdog.join().unwrap_or(false);
     let status = child.wait().context("waiting for ffmpeg")?;
     let errors = errors.join().unwrap_or_default();
+    ensure!(!late, "{what} was killed after {} s", CHILD_WALL.as_secs());
     read.context("reading ffmpeg output")?;
     ensure!(out.len() <= limit, "{what} produced more than {limit} bytes");
     ensure!(
         status.success(),
-        "ffmpeg {what} failed: {}",
+        "{what} failed: {}",
         String::from_utf8_lossy(&errors).trim()
     );
     Ok(out)

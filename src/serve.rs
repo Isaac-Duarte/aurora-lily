@@ -2288,6 +2288,9 @@ fn run_embeddings(
             default_image_max_soft_tokens:
                 crate::embeddinggemma2::media::DEFAULT_IMAGE_MAX_SOFT_TOKENS,
             default_video: crate::embeddinggemma2::media::VideoOptions::default(),
+            max_soft_tokens: Arc::new(AtomicUsize::new(
+                crate::embeddinggemma2::media::MAX_SOFT_TOKENS,
+            )),
         };
         (policy, mods)
     } else {
@@ -2315,6 +2318,7 @@ fn run_embeddings(
     let max_seq = Arc::new(AtomicUsize::new(cfg.context_length));
     let engine_thread = {
         let max_seq = max_seq.clone();
+        let max_soft_tokens = mm_policy.max_soft_tokens.clone();
         let model_path = model_path.to_path_buf();
         let mmproj_engine = mmproj_path.clone();
         let cfg_engine = cfg.clone();
@@ -2397,6 +2401,12 @@ fn run_embeddings(
                 );
                 let _ = crate::metal::profile::take();
                 max_seq.fetch_min(model.cfg.context_length, Ordering::AcqRel);
+                if !ctx.matrix_units() {
+                    max_soft_tokens.fetch_min(
+                        crate::embeddinggemma2::vision::MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS,
+                        Ordering::AcqRel,
+                    );
+                }
                 lifecycle.set(State::Ready);
                 if let Some(ref p) = mmproj_engine {
                     eprintln!(
@@ -2561,6 +2571,15 @@ fn run_embeddings(
                                     "server_error",
                                     msg.clone(),
                                 )));
+                            }
+                            // A faulted device fails every later job, so the
+                            // server ends rather than reporting itself ready.
+                            if let Some(fault) = ctx.fault() {
+                                eprintln!(
+                                    "GPU fault: {fault}; exiting so the server can be restarted"
+                                );
+                                crate::embeddinggemma2::media::remove_temp_media();
+                                std::process::exit(1);
                             }
                         }
                     }

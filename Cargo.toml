@@ -44,6 +44,10 @@ name = "lily-gemma4"
 path = "src/bin/lily-gemma4.rs"
 
 [[bin]]
+name = "lily-embed"
+path = "src/bin/lily-embed.rs"
+
+[[bin]]
 name = "lily-vision-probe"
 path = "src/bin/lily-vision-probe.rs"
 

@@ -307,6 +307,12 @@ llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0 \
   256 experts with 6 active and a shared one, four hyper-connection streams;
   drafts from DSpark, antirez's three-stage block drafter
   ([docs/deepseek4.md](docs/deepseek4.md)).
+- **EmbeddingGemma 2**: 24-layer dense encoder with Per-Layer Embeddings,
+  bidirectional sliding-window/full FlashAttention, Matryoshka projections,
+  full multimodal towers (vision, audio, video via `ffmpeg`/`ffprobe`, and
+  interleaved inputs via `--mmproj` auto-discovery), and packed zero-padding
+  multi-sequence batching via `lily-embed` and `POST /v1/embeddings`
+  ([docs/embeddinggemma2.md](docs/embeddinggemma2.md)).
 
 Every GGUF is checked against a schema of its tensors before anything is
 mapped, and every model has a CPU reference of its operations for

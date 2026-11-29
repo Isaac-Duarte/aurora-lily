@@ -1839,6 +1839,10 @@ impl<'a> ComputePass<'a> {
         }
     }
 
+    /// The Vulkan backend submits a short pass as one command buffer; Metal
+    /// needs no hint.
+    pub fn set_short(&self) {}
+
     /// Names the pass in the per-kernel profile ([`profile`]); no effect on
     /// what it executes.
     pub fn set_label(&self, label: &'static str) {

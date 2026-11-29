@@ -1,0 +1,794 @@
+#version 460
+// EmbeddingGemma 2 utility, norm, RoPE, fused-residual, pooling, and scalar
+// bidirectional sliding-window attention kernels (src/kernels/embeddinggemma2.rs).
+#define GLM53_EXT_TYPES
+#include "common.glsl"
+#include "glm53_quant.glsl"
+#include "gemma4_half.glsl"
+
+// BF16 is written as its 16 bits (common.glsl, `bf16_bits`), never through the
+// bfloat type: a GPU without matrix units does not enable that type, and one
+// module serves both.
+uvec2 eg2_bf16_words(vec4 f) {
+    uvec4 u = floatBitsToUint(f);
+    uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
+    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
+    return uvec2((r.x >> 16) | (r.y & 0xFFFF0000u), (r.z >> 16) | (r.w & 0xFFFF0000u));
+}
+
+u16vec4 eg2_bf16_x4(vec4 f) {
+    uvec2 w = eg2_bf16_words(f);
+    return u16vec4(unpackUint2x16(w.x), unpackUint2x16(w.y));
+}
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer EG2Bits4 { u16vec4 v[]; };
+
+#define EG2_STORE_BF16_X4(addr, aligned, idx, f) \
+    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { EG2Bits4(addr).v[idx] = eg2_bf16_x4(f); }
+
+float eg2_gelu_tanh(float x) {
+    float x3 = x * x * x;
+    float u = 0.7978845608028654 * (x + 0.044715 * x3);
+    float t = u > 10.0 ? 1.0 : (u < -10.0 ? -1.0 : tanh(u));
+    return 0.5 * x * (1.0 + t);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Token embedding lookup scaled by sqrt(H), writing F32 x and BF16 xb.
+// Grid (H / 32, M, 1), 32 threads (1 subgroup).
+// Buffers: 0 tokens (U32 [M]), 1 W, 2 out_f32 [M, H], 3 out_bf16 [M, H].
+// Params: 4 H, 5 row_bytes, 6 vocab, 7 scale (f32).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_embed_bf16)
+#define EMB_TYPE GLM53_BF16
+#elif defined(KERNEL_eg2_embed_f16)
+#define EMB_TYPE GLM53_F16
+#elif defined(KERNEL_eg2_embed_f32)
+#define EMB_TYPE GLM53_F32
+#elif defined(KERNEL_eg2_embed_q8_0)
+#define EMB_TYPE GLM53_Q8_0
+#elif defined(KERNEL_eg2_embed_q4_0)
+#define EMB_TYPE GLM53_Q4_0
+#elif defined(KERNEL_eg2_embed_q4_k)
+#define EMB_TYPE GLM53_Q4_K
+#elif defined(KERNEL_eg2_embed_q5_k)
+#define EMB_TYPE GLM53_Q5_K
+#elif defined(KERNEL_eg2_embed_q6_k)
+#define EMB_TYPE GLM53_Q6_K
+#endif
+
+#ifdef EMB_TYPE
+shared float eb_w[32];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(4);
+    const uint row_bytes = arg_u32(5);
+    const uint vocab = arg_u32(6);
+    const float scale = arg_f32(7);
+    const uint id = min(U32(arg(0)).v[r], vocab - 1u);
+    if (lane == 0u) {
+        float w[32];
+        glm53_decode(EMB_TYPE, arg(1) + uint64_t(id) * uint64_t(row_bytes), t, w);
+        [[unroll]] for (uint i = 0u; i < 32u; i++) eb_w[i] = w[i];
+    }
+    barrier();
+    const float val = eb_w[lane] * scale;
+    const uint64_t off = uint64_t(r) * uint64_t(H) + uint64_t(t) * 32u + uint64_t(lane);
+    F32(arg(2) + 4u * off).v[0] = val;
+    U16(arg(3) + 2u * off).v[0] = bf16_bits(val);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2. RMSNorm(x, w) -> BF16 (and optionally F32). Unshifted weight w.
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x (F32 [M, H]), 1 w (F32 [H]), 2 out_bf16, 3 out_f32.
+// Params: 4 H, 5 eps (f32), 6 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_rmsnorm_to_bf16
+shared float rms_partial[4];
+shared float rms_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint want_f32 = arg_u32(6);
+    const uint H4 = H >> 2u;
+
+    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 w = F32x4(arg(1));
+    const uint64_t outb_addr = arg(2) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 128u) {
+        const vec4 vx = x.v[tid];
+        float acc = subgroupAdd(dot(vx, vx));
+        if (lane == 0u) rms_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = rms_partial[0] + rms_partial[1] + rms_partial[2] + rms_partial[3];
+            rms_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 o = (vx * rms_inv) * w.v[tid];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o)
+        if (want_f32 != 0u) outf.v[tid] = o;
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = x.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) rms_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = rms_partial[0] + rms_partial[1] + rms_partial[2] + rms_partial[3];
+        rms_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = rms_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 o = (x.v[i] * inv) * w.v[i];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 3. PLE scaling (1 / sqrt(hidden)), RMSNorm(per_layer_proj_norm), transpose
+// from [M, n_layer, ple_dim] to [n_layer, M, ple_dim] F32.
+// Grid (M, n_layer, 1), 128 threads.
+// Buffers: 0 ple_raw, 1 norm_w [ple_dim], 2 ple_out.
+// Params: 3 n_layer, 4 ple_dim, 5 M, 6 inv_sqrt_h (f32), 7 eps (f32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_ple_norm_transpose
+shared float ple_partial[4];
+shared float ple_inv;
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint il = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_layer = arg_u32(3);
+    const uint ple_dim = arg_u32(4);
+    const uint M = arg_u32(5);
+    const float inv_sqrt_h = arg_f32(6);
+    const float eps = arg_f32(7);
+    const uint D4 = ple_dim >> 2u;
+
+    const uint64_t src_off = 4u * ((uint64_t(m) * uint64_t(n_layer) + uint64_t(il)) * uint64_t(ple_dim));
+    const uint64_t dst_off = 4u * ((uint64_t(il) * uint64_t(M) + uint64_t(m)) * uint64_t(ple_dim));
+    F32x4 src = F32x4(arg(0) + src_off);
+    F32x4 nw = F32x4(arg(1));
+    F32x4 dst = F32x4(arg(2) + dst_off);
+
+    if (D4 == 128u) {
+        const vec4 vs = src.v[tid] * inv_sqrt_h;
+        float acc = subgroupAdd(dot(vs, vs));
+        if (lane == 0u) ple_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = ple_partial[0] + ple_partial[1] + ple_partial[2] + ple_partial[3];
+            ple_inv = inversesqrt(tot / float(ple_dim) + eps);
+        }
+        barrier();
+        dst.v[tid] = (vs * ple_inv) * nw.v[tid];
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < D4; i += 128u) {
+        vec4 v = src.v[i] * inv_sqrt_h;
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) ple_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = ple_partial[0] + ple_partial[1] + ple_partial[2] + ple_partial[3];
+        ple_inv = inversesqrt(tot / float(ple_dim) + eps);
+    }
+    barrier();
+    const float inv = ple_inv;
+    for (uint i = tid; i < D4; i += 128u) {
+        dst.v[i] = ((src.v[i] * inv_sqrt_h) * inv) * nw.v[i];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4. Fused Q/K/V per-head RMSNorm + NeoX RoPE (Q/K) -> F16 [M, nh, D].
+// 1 subgroup (32 threads): zero shared mem, zero barriers, 16-byte loads, 8-byte stores.
+// Grid (n_head + 2 * kvh, M, 1), 32 threads.
+// Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 q_norm, 4 k_norm, 5 inv_freq [D/2],
+//          6 positions (U32 [M]), 7 q_f16, 8 k_f16, 9 v_f16.
+// Params: 10 n_head, 11 kvh, 12 eps (f32).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_qkv_rope_256) || defined(KERNEL_eg2_qkv_rope_512)
+#ifdef KERNEL_eg2_qkv_rope_256
+#define QD 256u
+#else
+#define QD 512u
+#endif
+#define Q_V4 (QD / 256u)
+
+void main() {
+    const uint seg = gl_WorkGroupID.x;
+    const uint m = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_head = arg_u32(10);
+    const uint kvh = arg_u32(11);
+    const float eps = arg_f32(12);
+    const uint half_d4 = QD >> 3u;
+
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t norm_addr = arg(3);
+    bool apply_rope = false;
+    bool use_norm = true;
+
+    if (seg < n_head) {
+        const uint h = seg;
+        const uint64_t row = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * uint64_t(QD);
+        src_addr = arg(0) + 4u * row;
+        dst_addr = arg(7) + 2u * row;
+        norm_addr = arg(3);
+        apply_rope = true;
+    } else if (seg < n_head + kvh) {
+        const uint kh = seg - n_head;
+        const uint64_t row = (uint64_t(m) * uint64_t(kvh) + uint64_t(kh)) * uint64_t(QD);
+        src_addr = arg(1) + 4u * row;
+        dst_addr = arg(8) + 2u * row;
+        norm_addr = arg(4);
+        apply_rope = true;
+    } else {
+        const uint vh = seg - n_head - kvh;
+        const uint64_t row = (uint64_t(m) * uint64_t(kvh) + uint64_t(vh)) * uint64_t(QD);
+        src_addr = arg(2) + 4u * row;
+        dst_addr = arg(9) + 2u * row;
+        use_norm = false;
+    }
+
+    F32x4 src = F32x4(src_addr);
+    vec4 x0[Q_V4], x1[Q_V4];
+    float sq = 0.0;
+    [[unroll]] for (uint k = 0u; k < Q_V4; k++) {
+        const uint idx = k * 32u + lane;
+        x0[k] = src.v[idx];
+        x1[k] = src.v[idx + half_d4];
+        sq += dot(x0[k], x0[k]) + dot(x1[k], x1[k]);
+    }
+    const float inv = inversesqrt(subgroupAdd(sq) / float(QD) + eps);
+
+    F32x4 nw = F32x4(norm_addr);
+    F32x4 invf = F32x4(arg(5));
+    const float pos = apply_rope ? float(U32(arg(6)).v[m]) : 0.0;
+    U32x2 dst = U32x2(dst_addr);
+
+    [[unroll]] for (uint k = 0u; k < Q_V4; k++) {
+        const uint idx = k * 32u + lane;
+        vec4 y0 = x0[k] * inv;
+        vec4 y1 = x1[k] * inv;
+        if (use_norm) {
+            y0 *= nw.v[idx];
+            y1 *= nw.v[idx + half_d4];
+        }
+        if (apply_rope) {
+            const vec4 theta = pos * invf.v[idx];
+            const vec4 c = cos(theta);
+            const vec4 s = sin(theta);
+            const vec4 r0 = y0 * c - y1 * s;
+            const vec4 r1 = y0 * s + y1 * c;
+            y0 = r0;
+            y1 = r1;
+        }
+        dst.v[idx] = uvec2(
+            g4_half(y0.x) | (g4_half(y0.y) << 16u),
+            g4_half(y0.z) | (g4_half(y0.w) << 16u)
+        );
+        dst.v[idx + half_d4] = uvec2(
+            g4_half(y1.x) | (g4_half(y1.y) << 16u),
+            g4_half(y1.z) | (g4_half(y1.w) << 16u)
+        );
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5. Post-attention residual + FFN input norm:
+// r = rmsnorm(attn_out, post_attn_norm) + x; x = r; ffn_in = rmsnorm(r, ffn_norm).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 attn_out, 1 post_attn_norm, 2 x (inout F32), 3 ffn_norm,
+//          4 ffn_in_bf16, 5 ffn_in_f32.
+// Params: 6 H, 7 eps (f32), 8 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_post_attn
+shared float pa_partial[4];
+shared float pa_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(6);
+    const float eps = arg_f32(7);
+    const uint want_f32 = arg_u32(8);
+    const uint H4 = H >> 2u;
+
+    F32x4 ao = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 pw = F32x4(arg(1));
+    F32x4 x = F32x4(arg(2) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 fw = F32x4(arg(3));
+    const uint64_t outb_addr = arg(4) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(5) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 128u) {
+        const vec4 va = ao.v[tid];
+        float acc = subgroupAdd(dot(va, va));
+        if (lane == 0u) pa_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = pa_partial[0] + pa_partial[1] + pa_partial[2] + pa_partial[3];
+            pa_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 res = (va * pa_inv) * pw.v[tid] + x.v[tid];
+        x.v[tid] = res;
+        float acc2 = subgroupAdd(dot(res, res));
+        if (lane == 0u) pa_partial[sg] = acc2;
+        barrier();
+        if (tid == 0u) {
+            float tot = pa_partial[0] + pa_partial[1] + pa_partial[2] + pa_partial[3];
+            pa_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 ffn_in = (res * pa_inv) * fw.v[tid];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, ffn_in)
+        if (want_f32 != 0u) outf.v[tid] = ffn_in;
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = ao.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) pa_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = pa_partial[0] + pa_partial[1] + pa_partial[2] + pa_partial[3];
+        pa_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv1 = pa_inv;
+
+    float acc2 = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 res = (ao.v[i] * inv1) * pw.v[i] + x.v[i];
+        x.v[i] = res;
+        acc2 += dot(res, res);
+    }
+    acc2 = subgroupAdd(acc2);
+    if (lane == 0u) pa_partial[sg] = acc2;
+    barrier();
+    if (tid == 0u) {
+        float tot = pa_partial[0] + pa_partial[1] + pa_partial[2] + pa_partial[3];
+        pa_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv2 = pa_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 ffn_in = (x.v[i] * inv2) * fw.v[i];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, ffn_in)
+        if (want_f32 != 0u) outf.v[i] = ffn_in;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 6. Post-FFN residual:
+// pe_in = rmsnorm(ffn_out, post_ffw_norm) + x; x = pe_in; pe_in_bf16 = bf16(pe_in).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 ffn_out, 1 post_ffw_norm, 2 x (inout F32), 3 pe_in_bf16.
+// Params: 4 H, 5 eps (f32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_post_ffn
+shared float pf_partial[4];
+shared float pf_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint H4 = H >> 2u;
+
+    F32x4 fo = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 pw = F32x4(arg(1));
+    F32x4 x = F32x4(arg(2) + 4u * uint64_t(r) * uint64_t(H));
+    const uint64_t outb_addr = arg(3) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+
+    if (H4 == 128u) {
+        const vec4 vf = fo.v[tid];
+        float acc = subgroupAdd(dot(vf, vf));
+        if (lane == 0u) pf_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = pf_partial[0] + pf_partial[1] + pf_partial[2] + pf_partial[3];
+            pf_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 res = (vf * pf_inv) * pw.v[tid] + x.v[tid];
+        x.v[tid] = res;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, res)
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = fo.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) pf_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = pf_partial[0] + pf_partial[1] + pf_partial[2] + pf_partial[3];
+        pf_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = pf_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 res = (fo.v[i] * inv) * pw.v[i] + x.v[i];
+        x.v[i] = res;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, res)
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 7. Layer output:
+// pe_out = (rmsnorm(p_out, post_norm) + x) * out_scale[0]
+// then next_norm(pe_out) -> out_bf16 (and/or out_f32 if final or want_f32).
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 p_out, 1 post_norm, 2 x (inout F32), 3 out_scale [1], 4 next_norm,
+//          5 out_bf16, 6 out_f32.
+// Params: 7 H, 8 eps (f32), 9 final_layer (u32), 10 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_layer_out
+shared float lo_partial[4];
+shared float lo_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32(7);
+    const float eps = arg_f32(8);
+    const uint final_layer = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+    const uint H4 = H >> 2u;
+
+    F32x4 po = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4 pw = F32x4(arg(1));
+    F32x4 x = F32x4(arg(2) + 4u * uint64_t(r) * uint64_t(H));
+    const float scale = F32(arg(3)).v[0];
+    F32x4 nw = F32x4(arg(4));
+    const uint64_t outb_addr = arg(5) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(6) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 128u) {
+        const vec4 vp = po.v[tid];
+        float acc = subgroupAdd(dot(vp, vp));
+        if (lane == 0u) lo_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = lo_partial[0] + lo_partial[1] + lo_partial[2] + lo_partial[3];
+            lo_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 res = ((vp * lo_inv) * pw.v[tid] + x.v[tid]) * scale;
+        x.v[tid] = res;
+        float acc2 = subgroupAdd(dot(res, res));
+        if (lane == 0u) lo_partial[sg] = acc2;
+        barrier();
+        if (tid == 0u) {
+            float tot = lo_partial[0] + lo_partial[1] + lo_partial[2] + lo_partial[3];
+            lo_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const vec4 nxt = (res * lo_inv) * nw.v[tid];
+        if (final_layer == 0u) {
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, nxt)
+            if (want_f32 != 0u) outf.v[tid] = nxt;
+        } else {
+            outf.v[tid] = nxt;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = po.v[i];
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) lo_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float tot = lo_partial[0] + lo_partial[1] + lo_partial[2] + lo_partial[3];
+        lo_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv1 = lo_inv;
+
+    float acc2 = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 res = ((po.v[i] * inv1) * pw.v[i] + x.v[i]) * scale;
+        x.v[i] = res;
+        acc2 += dot(res, res);
+    }
+    acc2 = subgroupAdd(acc2);
+    if (lane == 0u) lo_partial[sg] = acc2;
+    barrier();
+    if (tid == 0u) {
+        float tot = lo_partial[0] + lo_partial[1] + lo_partial[2] + lo_partial[3];
+        lo_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv2 = lo_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 nxt = (x.v[i] * inv2) * nw.v[i];
+        if (final_layer == 0u) {
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, i, nxt)
+            if (want_f32 != 0u) outf.v[i] = nxt;
+        } else {
+            outf.v[i] = nxt;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 8. Fallback GeGLU: gelu_tanh(gate) * up -> BF16 (and optionally F32).
+// Grid::Threads (ff, M, 1), 256 threads.
+// Buffers: 0 gate, 1 up, 2 out_bf16, 3 out_f32.
+// Params: 4 ff, 5 M, 6 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_geglu_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint ff = arg_u32(4);
+    const uint want_f32 = arg_u32(6);
+    const uint64_t idx = uint64_t(row) * uint64_t(ff) + uint64_t(col);
+    const float y = eg2_gelu_tanh(F32(arg(0) + 4u * idx).v[0]) * F32(arg(1) + 4u * idx).v[0];
+    U16(arg(2) + 2u * idx).v[0] = bf16_bits(y);
+    if (want_f32 != 0u) F32(arg(3) + 4u * idx).v[0] = y;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 9. Fallback PLE gate: gelu_tanh(gate) * inp_ple -> BF16 (and optionally F32).
+// Grid::Threads (ple, M, 1), 256 threads.
+// Buffers: 0 gate, 1 inp_ple, 2 out_bf16, 3 out_f32.
+// Params: 4 ple, 5 M, 6 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_ple_gate_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint ple = arg_u32(4);
+    const uint want_f32 = arg_u32(6);
+    const uint64_t idx = uint64_t(row) * uint64_t(ple) + uint64_t(col);
+    const float y = eg2_gelu_tanh(F32(arg(0) + 4u * idx).v[0]) * F32(arg(1) + 4u * idx).v[0];
+    U16(arg(2) + 2u * idx).v[0] = bf16_bits(y);
+    if (want_f32 != 0u) F32(arg(3) + 4u * idx).v[0] = y;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 10. Packed variable-length sequence mean pooling -> F32 and BF16 [B, H].
+// Grid (B, 1, 1), 128 threads.
+// Buffers: 0 h_final (F32 [M, H]), 1 seq_starts (U32 [B + 1]),
+//          2 out_f32 [B, H], 3 out_bf16 [B, H].
+// Params: 4 H.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_mean_pool
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint H = arg_u32(4);
+    const uint H4 = H >> 2u;
+    U32 starts = U32(arg(1));
+    const uint s0 = starts.v[b];
+    const uint s1 = starts.v[b + 1u];
+    const uint len = max(s1 - s0, 1u);
+    const float inv = 1.0 / float(len);
+
+    const uint64_t outb_addr = arg(3) + 2u * uint64_t(b) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(2) + 4u * uint64_t(b) * uint64_t(H));
+    F32x4 h = F32x4(arg(0));
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 acc = vec4(0.0);
+        for (uint r = s0; r < s1; r++) {
+            acc += h.v[r * H4 + i];
+        }
+        vec4 mean = acc * inv;
+        outf.v[i] = mean;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, mean)
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 11. Scalar bidirectional sliding-window attention fallback (no matrix units).
+// Grid (ceil(M / 8), n_head, 1), 256 threads (8 subgroups, 1 subgroup/row).
+// Buffers: 0 q_f16 [M, n_head, D], 1 k_f16 [M, kvh, D], 2 v_f16 [M, kvh, D],
+//          3 seq_bounds (U32 [2*M]), 4 out_bf16 [M, n_head, D], 5 out_f32 [M, n_head, D].
+// Params: 6 n_head, 7 kvh, 8 half_window, 9 M, 10 want_f32 (u32).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_attn_scalar_256) || defined(KERNEL_eg2_attn_scalar_512)
+#ifdef KERNEL_eg2_attn_scalar_256
+#define SD 256u
+#else
+#define SD 512u
+#endif
+#define SV4 (SD / 128u) // vec4 chunks per lane across 32 lanes (2 for 256, 4 for 512)
+
+void main() {
+    const uint n_head = arg_u32(6);
+    const uint kvh = arg_u32(7);
+    const uint half_window = arg_u32(8);
+    const uint M = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= M) return;
+    const uint h = gl_WorkGroupID.y;
+    const uint kv = h / (n_head / kvh);
+    const uint lane = gl_SubgroupInvocationID;
+
+    U32 bounds = U32(arg(3));
+    const int seq_start = int(bounds.v[2u * row]);
+    const int seq_end = int(bounds.v[2u * row + 1u]);
+    const uint lo = uint(half_window > 0u ? max(seq_start, int(row) - int(half_window)) : seq_start);
+    const uint hi = uint(half_window > 0u ? min(seq_end, int(row) + int(half_window) + 1) : seq_end);
+
+    U32x4 qbuf = U32x4(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * uint64_t(SD)));
+    vec4 q[SV4];
+    [[unroll]] for (uint j = 0u; j < SV4 / 2u; j++) {
+        uvec4 w = qbuf.v[lane * (SV4 / 2u) + j];
+        q[2u * j] = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        q[2u * j + 1u] = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+    }
+
+    vec4 acc[SV4];
+    [[unroll]] for (uint j = 0u; j < SV4; j++) acc[j] = vec4(0.0);
+    float mx = -1.0 / 0.0;
+    float sum = 0.0;
+
+    const uint kstride8 = (kvh * SD) / 8u;
+    const uint lane8 = lane * (SV4 / 2u);
+    U32x4 kbuf = U32x4(arg(1) + 2u * uint64_t(kv) * uint64_t(SD));
+    U32x4 vbuf = U32x4(arg(2) + 2u * uint64_t(kv) * uint64_t(SD));
+
+    for (uint k = lo; k < hi; k++) {
+        float dot_acc = 0.0;
+        [[unroll]] for (uint j = 0u; j < SV4 / 2u; j++) {
+            uvec4 w = kbuf.v[k * kstride8 + lane8 + j];
+            vec4 k0 = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+            vec4 k1 = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+            dot_acc += dot(q[2u * j], k0) + dot(q[2u * j + 1u], k1);
+        }
+        float score = subgroupAdd(dot_acc);
+        float new_mx = max(mx, score);
+        float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
+        float p = exp(score - new_mx);
+        sum = sum * alpha + p;
+        mx = new_mx;
+        [[unroll]] for (uint j = 0u; j < SV4 / 2u; j++) {
+            uvec4 w = vbuf.v[k * kstride8 + lane8 + j];
+            vec4 v0 = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+            vec4 v1 = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+            acc[2u * j] = acc[2u * j] * alpha + p * v0;
+            acc[2u * j + 1u] = acc[2u * j + 1u] * alpha + p * v1;
+        }
+    }
+
+    const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+    const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * uint64_t(SD);
+    if (want_f32 == 0u) {
+        EG2Bits4 outb = EG2Bits4(arg(4) + 2u * out_off);
+        [[unroll]] for (uint j = 0u; j < SV4; j++) {
+            outb.v[lane * SV4 + j] = eg2_bf16_x4(acc[j] * inv);
+        }
+    } else {
+        F32x4 outf = F32x4(arg(5) + 4u * out_off);
+        [[unroll]] for (uint j = 0u; j < SV4; j++) {
+            outf.v[lane * SV4 + j] = acc[j] * inv;
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_eg2_attn_scalar_64
+void main() {
+    const uint n_head = arg_u32(6);
+    const uint kvh = arg_u32(7);
+    const uint half_window = arg_u32(8);
+    const uint M = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= M) return;
+    const uint h = gl_WorkGroupID.y;
+    const uint kv = h / (n_head / kvh);
+    const uint lane = gl_SubgroupInvocationID;
+
+    U32 bounds = U32(arg(3));
+    const int seq_start = int(bounds.v[2u * row]);
+    const int seq_end = int(bounds.v[2u * row + 1u]);
+    const uint lo = uint(half_window > 0u ? max(seq_start, int(row) - int(half_window)) : seq_start);
+    const uint hi = uint(half_window > 0u ? min(seq_end, int(row) + int(half_window) + 1) : seq_end);
+
+    U32 qbuf = U32(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 64u));
+    const vec2 q = unpackHalf2x16(qbuf.v[lane]);
+
+    vec2 acc = vec2(0.0);
+    float mx = -1.0 / 0.0;
+    float sum = 0.0;
+
+    const uint kstride2 = (kvh * 64u) / 2u;
+    U32 kbuf = U32(arg(1) + 2u * uint64_t(kv) * 64u);
+    U32 vbuf = U32(arg(2) + 2u * uint64_t(kv) * 64u);
+
+    for (uint k = lo; k < hi; k++) {
+        const vec2 kv2 = unpackHalf2x16(kbuf.v[k * kstride2 + lane]);
+        const float score = subgroupAdd(dot(q, kv2));
+        const float new_mx = max(mx, score);
+        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
+        const float p = exp(score - new_mx);
+        sum = sum * alpha + p;
+        mx = new_mx;
+        const vec2 vv2 = unpackHalf2x16(vbuf.v[k * kstride2 + lane]);
+        acc = acc * alpha + p * vv2;
+    }
+
+    const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+    const vec2 res = acc * inv;
+    const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 64u;
+    if (want_f32 == 0u) {
+        U32(arg(4) + 2u * out_off).v[lane] =
+            uint(bf16_bits(res.x)) | (uint(bf16_bits(res.y)) << 16u);
+    } else {
+        F32(arg(5) + 4u * out_off).v[2u * lane] = res.x;
+        F32(arg(5) + 4u * out_off).v[2u * lane + 1u] = res.y;
+    }
+}
+#endif

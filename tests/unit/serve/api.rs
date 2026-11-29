@@ -246,3 +246,355 @@ fn a_thinking_budget_of_zero_is_refused() {
     assert!(ThinkingBudgets::parse("low=0,medium=8000").is_err());
     assert!(ThinkingBudgets::parse("low=1").is_ok());
 }
+
+#[test]
+fn embedding_request_validation_and_response_encoding() {
+    use crate::embeddinggemma2::config::{Config, Pooling};
+    use crate::serve::data_uri::decode_base64;
+
+    let cfg = Config {
+        n_layer: 2,
+        hidden: 512,
+        ple_dim: 512,
+        embd_out: 768,
+        vocab: 1000,
+        ff: 2048,
+        n_head: 4,
+        swa: vec![true, false],
+        n_head_kv: vec![2, 1],
+        head_dim: 512,
+        head_dim_swa: 256,
+        window: 1024,
+        half_window: 512,
+        rope_base: 1e6,
+        rope_base_swa: 1e4,
+        rms_eps: 1e-6,
+        context_length: 8,
+        pooling: Pooling::Mean,
+        bos: 2,
+        eos: 1,
+        add_bos: true,
+        add_eos: true,
+    };
+
+    // Valid single and batch token requests, dimensions, base64 format, plus string inputs.
+    let single_text: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({"input": "hello world"})).unwrap();
+    assert!(matches!(single_text.input, EmbeddingInput::Single(_)));
+    let many_texts: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({"input": ["a", "b"]})).unwrap();
+    assert!(matches!(many_texts.input, EmbeddingInput::Many(ref v) if v.len() == 2));
+
+    let req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [[2, 5, 1], [2, 6, 7, 1]],
+        "encoding_format": "base64",
+        "dimensions": 256,
+    }))
+    .unwrap();
+    let prep = validate_prepared_tokens(req, &cfg).unwrap();
+    assert_eq!(prep.len(), 2);
+    assert_eq!(prep.prompt_tokens, 7);
+    assert_eq!(prep.format, EmbeddingFormat::Base64);
+    assert_eq!(prep.dimensions, Some(256));
+    assert!(prep.normalize);
+
+    // Invalid cases.
+    let bad_dim: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 5, 1],
+        "dimensions": 0,
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_dim, &cfg).is_err());
+
+    let bad_fmt: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 5, 1],
+        "encoding_format": "int8",
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_fmt, &cfg).is_err());
+
+    let bad_tok: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [2, 1000, 1],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(bad_tok, &cfg).is_err());
+
+    let too_long: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(too_long, &cfg).is_err());
+
+    let empty_seq: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [[]],
+    }))
+    .unwrap();
+    assert!(validate_prepared_tokens(empty_seq, &cfg).is_err());
+
+    // Float & base64 responses match little-endian f32 bytes identically.
+    let v0 = vec![0.5f32, -0.25, 0.125];
+    let v1 = vec![-1.0f32, 0.0, 1.0];
+    let r_f = embedding_response(
+        "embeddinggemma-2",
+        vec![v0.clone(), v1.clone()],
+        EmbeddingFormat::Float,
+        7,
+    );
+    assert_eq!(r_f["object"], "list");
+    assert_eq!(r_f["model"], "embeddinggemma-2");
+    assert_eq!(r_f["usage"]["prompt_tokens"], 7);
+    assert_eq!(r_f["data"][0]["embedding"], serde_json::json!([0.5, -0.25, 0.125]));
+
+    let r_b = embedding_response(
+        "embeddinggemma-2",
+        vec![v0.clone()],
+        EmbeddingFormat::Base64,
+        3,
+    );
+    let b64 = r_b["data"][0]["embedding"].as_str().unwrap();
+    let decoded = decode_base64(b64).unwrap();
+    let recovered: &[f32] = bytemuck::cast_slice(&decoded);
+    assert_eq!(recovered, v0.as_slice());
+}
+
+fn minimal_1x1_png() -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut enc = png::Encoder::new(&mut buf, 1, 1);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&[200u8, 100, 50]).unwrap();
+    drop(writer);
+    buf
+}
+
+fn minimal_wav_16k(n_samples: usize) -> Vec<u8> {
+    let data_bytes = (n_samples * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16_000u32.to_le_bytes());
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..n_samples {
+        let s = ((i as f32 * 0.05).sin() * 12000.0) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
+    use crate::embeddinggemma2::config::{Config, Pooling};
+    use crate::embeddinggemma2::mmproj::{AudioConfig, VisionConfig};
+    use crate::embeddinggemma2::multimodal::MultimodalPart;
+    use crate::embeddinggemma2::tokenizer::EmbeddingTokenizer;
+    use crate::serve::data_uri::encode_base64;
+
+    let mut cfg = Config {
+        n_layer: 2,
+        hidden: 512,
+        ple_dim: 512,
+        embd_out: 768,
+        vocab: 262_144,
+        ff: 2048,
+        n_head: 4,
+        swa: vec![true, false],
+        n_head_kv: vec![2, 1],
+        head_dim: 512,
+        head_dim_swa: 256,
+        window: 1024,
+        half_window: 512,
+        rope_base: 1e6,
+        rope_base_swa: 1e4,
+        rms_eps: 1e-6,
+        context_length: 2048,
+        pooling: Pooling::Mean,
+        bos: 2,
+        eos: 1,
+        add_bos: true,
+        add_eos: true,
+    };
+    let tok = EmbeddingTokenizer::from_test_vocab(&cfg).unwrap();
+    let mm = EmbeddingMmPolicy {
+        vision: Ok(VisionConfig::embeddinggemma_2()),
+        audio: Ok(AudioConfig::embeddinggemma_2()),
+        ..EmbeddingMmPolicy::text_only("enabled below")
+    };
+
+    let png_uri =
+        format!("data:image/png;base64,{}", encode_base64(&minimal_1x1_png()));
+    let wav_b64 = encode_base64(&minimal_wav_16k(16_000));
+    let wav_uri = format!("data:audio/wav;base64,{wav_b64}");
+
+    // 1. OpenAI / llama-server `{"content": [...]}` object with image + audio + text.
+    let req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": {
+            "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": png_uri}},
+                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+            ]
+        },
+        "normalize": false,
+        "image_max_soft_tokens": 16
+    }))
+    .unwrap();
+    let prep = prepare_embedding(req, &tok, &cfg, &mm).unwrap();
+    assert!(!prep.normalize);
+    assert_eq!(prep.len(), 1);
+    let PreparedEmbeddingKind::Multimodal(items) = &prep.kind else {
+        panic!("expected multimodal");
+    };
+    assert_eq!(items[0].parts.len(), 3);
+    assert!(matches!(items[0].parts[1], MultimodalPart::Image(_)));
+    assert!(matches!(items[0].parts[2], MultimodalPart::Audio(_)));
+    assert!(prep.prompt_tokens > 10);
+
+    // 2. Top-level array of parts + audio_url.
+    let parts_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [
+            {"type": "input_text", "text": "clip "},
+            {"type": "audio_url", "audio_url": {"url": wav_uri}}
+        ]
+    }))
+    .unwrap();
+    let p2 = prepare_embedding(parts_req, &tok, &cfg, &mm).unwrap();
+    assert!(
+        matches!(p2.kind, PreparedEmbeddingKind::Multimodal(ref v) if v.len() == 1)
+    );
+
+    // 3. Mixed batch combining text strings, parts array, and content object.
+    let mixed_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": [
+            "plain text",
+            [{"type": "image_url", "image_url": {"url": png_uri}}],
+            {"content": [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}]}
+        ]
+    }))
+    .unwrap();
+    let p3 = prepare_embedding(mixed_req, &tok, &cfg, &mm).unwrap();
+    assert_eq!(p3.len(), 3);
+
+    // 4. Context limit enforcement across multimodal items.
+    cfg.context_length = 4;
+    let too_long_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": {"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}
+    }))
+    .unwrap();
+    assert!(prepare_embedding(too_long_req, &tok, &cfg, &mm).is_err());
+    cfg.context_length = 2048;
+
+    // 5. Security: refuse http/https/file URLs and unsupported parts / options / text-only server.
+    for bad in [
+        serde_json::json!({"input": [{"type": "image_url", "image_url": {"url": "http://example.com/a.png"}}]}),
+        serde_json::json!({"input": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}),
+        serde_json::json!({"input": [{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}]}),
+        serde_json::json!({"input": [{"type": "input_audio", "input_audio": {"data": "http://example.com/a.wav", "format": "wav"}}]}),
+        serde_json::json!({"input": [{"type": "video_url", "video_url": {"url": "file:///tmp/v.mp4"}}]}),
+        serde_json::json!({"input": "hi", "video_fps": 0.0}),
+        serde_json::json!({"input": "hi", "video_max_frames": 0}),
+        serde_json::json!({"input": "hi", "image_max_soft_tokens": 0}),
+        serde_json::json!({"input": "hi", "image_max_soft_tokens": 10_000_000}),
+        serde_json::json!({"input": "hi", "video_fps": 1e9}),
+        serde_json::json!({"input": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}],
+            "video_max_frames": 128, "video_max_soft_tokens": 1120}),
+        serde_json::json!({"input": vec!["a"; 2049]}),
+        // Content parts count over the whole request, media parts fewer.
+        serde_json::json!({"input": vec![serde_json::json!({"type": "text", "text": "a"}); 2049]}),
+        serde_json::json!({"image_max_soft_tokens": 1, "input":
+            vec![serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}); 129]}),
+        serde_json::json!({"input": vec![[2u32]; 2049]}),
+        // Media past the per-request token budget stops at the part that crosses it.
+        serde_json::json!({"image_max_soft_tokens": 1120, "input":
+            vec![serde_json::json!({"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}); 40]}),
+    ] {
+        let req: EmbeddingRequest = serde_json::from_value(bad).unwrap();
+        assert!(prepare_embedding(req, &tok, &cfg, &mm).is_err());
+    }
+
+    // Video options a request has no video for do not refuse it.
+    let unused: EmbeddingRequest = serde_json::from_value(
+        serde_json::json!({"input": "hi", "video_max_soft_tokens": 1120}),
+    )
+    .unwrap();
+    assert!(!unused.may_decode_media());
+    prepare_embedding(unused, &tok, &cfg, &mm).unwrap();
+
+    let text_only = EmbeddingMmPolicy::text_only("no mmproj loaded");
+    let img_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": {"content": [{"type": "image_url", "image_url": {"url": png_uri}}]}
+    }))
+    .unwrap();
+    let err = prepare_embedding(img_req, &tok, &cfg, &text_only).unwrap_err();
+    assert!(err.to_string().contains("no mmproj"), "{err}");
+
+    // 6. Total-token cap across items in a single request.
+    let big_tokens: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": vec![vec![2u32; 1000]; 132]
+    }))
+    .unwrap();
+    let err = prepare_embedding(big_tokens, &tok, &cfg, &mm).unwrap_err();
+    assert!(err.to_string().contains("total tokens"), "{err}");
+
+    let big_text: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "input": vec!["a".repeat(1000); 132]
+    }))
+    .unwrap();
+    let err = prepare_embedding(big_text, &tok, &cfg, &mm).unwrap_err();
+    assert!(err.to_string().contains("total tokens"), "{err}");
+}
+
+#[test]
+fn embedding_tokenizer_does_not_parse_special_tokens_in_text() {
+    let mut cfg = crate::embeddinggemma2::config::Config::embeddinggemma_2();
+    cfg.add_bos = true;
+    cfg.add_eos = true;
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<pad>".into(), serde_json::json!(0));
+    vocab.insert("<eos>".into(), serde_json::json!(cfg.eos));
+    vocab.insert("<bos>".into(), serde_json::json!(cfg.bos));
+    vocab.insert("<|image|>".into(), serde_json::json!(258_880));
+    for (idx, b) in (32u8..=126u8).enumerate() {
+        let ch = if b == b' ' { 'Ġ' } else { b as char };
+        vocab
+            .entry(ch.to_string())
+            .or_insert_with(|| serde_json::json!(10 + idx as u32));
+    }
+    let spec = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [
+            {"id": cfg.bos, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": cfg.eos, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 258_880, "content": "<|image|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        ],
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": false
+        }
+    });
+    let inner = tokenizers::Tokenizer::from_bytes(spec.to_string().as_bytes()).unwrap();
+    let tok = crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::from_raw_parts(
+        inner, &cfg,
+    );
+
+    let raw = tok.encode_raw("<bos><|image|><eos>").unwrap();
+    assert!(!raw.contains(&cfg.bos), "raw matched BOS: {raw:?}");
+    assert!(!raw.contains(&cfg.eos), "raw matched EOS: {raw:?}");
+    assert!(!raw.contains(&258_880), "raw matched <|image|>: {raw:?}");
+
+    let ids = tok.encode("<bos>hi").unwrap();
+    assert_eq!(ids.first().copied(), Some(cfg.bos));
+    assert_eq!(ids.last().copied(), Some(cfg.eos));
+    assert!(!ids[1..ids.len() - 1].contains(&cfg.bos), "body matched BOS: {ids:?}");
+}

@@ -230,7 +230,15 @@ impl Qwen36Model {
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
         #[cfg(target_os = "linux")]
         let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
-            crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg)?
+            match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg) {
+                Ok(ane) => ane,
+                Err(e) => {
+                    eprintln!(
+                        "ane_ffn: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };

@@ -770,7 +770,15 @@ impl Inkling2Vision {
         }
 
         #[cfg(target_os = "linux")]
-        let ane = AneVisionAccel::maybe_load(ctx, &g, &cfg, &blocks)?;
+        let ane = match AneVisionAccel::maybe_load(ctx, &g, &cfg, &blocks) {
+            Ok(ane) => ane,
+            Err(e) => {
+                eprintln!(
+                    "ane_vision: initialization failed ({e:#}); falling back to GPU vision"
+                );
+                None
+            }
+        };
 
         Ok(Self {
             cfg,

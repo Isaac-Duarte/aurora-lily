@@ -402,7 +402,6 @@ impl AneLinear {
             ) => {
                 if *first_in_foreign {
                     pass.external_buffer_acquire(first_in)?;
-                    *first_in_foreign = false;
                 }
                 ane_k::pack_f32_to_f16(
                     ctx,
@@ -431,7 +430,6 @@ impl AneLinear {
                 let mid = ctx.begin()?;
                 mid.set_short();
                 mid.wait_external_semaphore(first_sem_out)?;
-                mid.external_buffer_acquire(first_in)?;
                 mid.external_buffer_acquire(first_out)?;
                 if *second_in_foreign {
                     mid.external_buffer_acquire(second_in)?;
@@ -450,7 +448,6 @@ impl AneLinear {
                 mid.external_buffer_release(second_in)?;
                 mid.signal_external_semaphore(second_sem_in)?;
                 let pending2 = mid.commit()?;
-                *first_in_foreign = false;
                 *second_in_foreign = true;
                 pending2.wait_submitted()?;
                 let second_in_fd = second_sem_in.export_sync_file()?;
@@ -465,8 +462,6 @@ impl AneLinear {
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
-                next.external_buffer_acquire(second_in)?;
-                *second_in_foreign = false;
                 next.external_buffer_acquire(second_out)?;
                 ane_k::unpack_f16_to_f32(
                     ctx,
@@ -568,7 +563,6 @@ impl AneLinear {
             } => {
                 if *in_foreign {
                     pass.external_buffer_acquire(in_gpu)?;
-                    *in_foreign = false;
                 }
                 ane_k::pack_f32_to_f16(
                     ctx,
@@ -597,8 +591,6 @@ impl AneLinear {
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
-                next.external_buffer_acquire(in_gpu)?;
-                *in_foreign = false;
                 next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_f32(
@@ -775,7 +767,18 @@ impl AneDenseFfn {
             .and_then(|v| parse_bool_env(&v))
             .unwrap_or(false);
 
-        let dev = probe_devices()?.into_iter().find(|d| {
+        let devs = match probe_devices() {
+            Ok(d) => d,
+            Err(e) => {
+                if env_prefill.is_some() {
+                    eprintln!(
+                        "ane_ffn: probing /dev/accel failed ({e:#}); staying on GPU"
+                    );
+                }
+                return Ok(None);
+            }
+        };
+        let dev = devs.into_iter().find(|d| {
             d.abi_version == DRM_ANE_ABI_V3
                 && d.supports_h16_in_place()
                 && d.wedged != Some(true)
@@ -886,22 +889,38 @@ impl AneDenseFfn {
                     }
                 },
                 Err(_) => {
-                    let gate_hwx = compile_weights(
+                    let gate_hwx = match compile_weights(
                         dev.chip_family,
                         quant,
                         chunk_m,
                         hidden,
                         ff,
                         &gate_f32,
-                    )?;
-                    let up_hwx = compile_weights(
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            eprintln!(
+                                "ane_ffn: stopped compiling FFN at layer {il}/{max_layers} (gate): {e:#}"
+                            );
+                            break;
+                        }
+                    };
+                    let up_hwx = match compile_weights(
                         dev.chip_family,
                         quant,
                         chunk_m,
                         hidden,
                         ff,
                         &up_f32,
-                    )?;
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            eprintln!(
+                                "ane_ffn: stopped compiling FFN at layer {il}/{max_layers} (up): {e:#}"
+                            );
+                            break;
+                        }
+                    };
                     let gate = match AneLinear::load_hwx(
                         ctx,
                         &dev.path,
@@ -940,14 +959,22 @@ impl AneDenseFfn {
                 }
             };
 
-            let down_hwx = compile_weights(
+            let down_hwx = match compile_weights(
                 dev.chip_family,
                 quant,
                 chunk_m,
                 ff,
                 hidden,
                 &down_f32,
-            )?;
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!(
+                        "ane_ffn: stopped compiling FFN at layer {il}/{max_layers} (down): {e:#}"
+                    );
+                    break;
+                }
+            };
             let down = match AneLinear::load_hwx(
                 ctx,
                 &dev.path,
@@ -1414,7 +1441,6 @@ impl AneDenseFfn {
                     };
                     if *gu_in_foreign {
                         pass.external_buffer_acquire(gu_in_gpu)?;
-                        *gu_in_foreign = false;
                     }
                     ane_k::pack_f32_to_f16(
                         ctx,
@@ -1443,12 +1469,9 @@ impl AneDenseFfn {
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
-                    mid.external_buffer_acquire(gu_in_gpu)?;
-                    *gu_in_foreign = false;
                     mid.external_buffer_acquire(gu_out_gpu)?;
                     if *down_in_foreign {
                         mid.external_buffer_acquire(down_in_gpu)?;
-                        *down_in_foreign = false;
                     }
                     ane_k::swiglu_f16(
                         ctx,
@@ -1490,11 +1513,9 @@ impl AneDenseFfn {
                     };
                     if *gate_in_foreign {
                         pass.external_buffer_acquire(gate_in_gpu)?;
-                        *gate_in_foreign = false;
                     }
                     if *up_in_foreign {
                         pass.external_buffer_acquire(up_in_gpu)?;
-                        *up_in_foreign = false;
                     }
                     ane_k::pack_f32_to_f16(
                         ctx,
@@ -1546,15 +1567,10 @@ impl AneDenseFfn {
                     mid.set_short();
                     mid.wait_external_semaphore(gate_sem_out)?;
                     mid.wait_external_semaphore(up_sem_out)?;
-                    mid.external_buffer_acquire(gate_in_gpu)?;
-                    *gate_in_foreign = false;
-                    mid.external_buffer_acquire(up_in_gpu)?;
-                    *up_in_foreign = false;
                     mid.external_buffer_acquire(gate_out_gpu)?;
                     mid.external_buffer_acquire(up_out_gpu)?;
                     if *down_in_foreign {
                         mid.external_buffer_acquire(down_in_gpu)?;
-                        *down_in_foreign = false;
                     }
                     ane_k::swiglu_f16(
                         ctx,
@@ -1593,8 +1609,6 @@ impl AneDenseFfn {
 
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;
-            next.external_buffer_acquire(down_in_gpu)?;
-            *down_in_foreign = false;
             next.external_buffer_acquire(down_out_gpu)?;
             ane_k::unpack_f16_to_f32(
                 ctx,

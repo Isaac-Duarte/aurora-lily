@@ -15,25 +15,32 @@ use half::f16;
 
 use crate::ane::{DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17};
 
+/// Container, alignment, and task-stream bounds enforced by the Linux `accel/ane`
+/// ABI v3 validator (`aurora-silicon/linux`: `drivers/accel/ane/ane_h16_hwx.c`,
+/// `ane_h16_tasks.c`, and `ane_h16_program.c`), plus clean-room conservative
+/// tiling bounds for single-stage conv1x1 emission:
+///
 /// Hardware DMA cache-line alignment in bytes for surface row strides and kernel chunks.
 pub const DMA_LINE_BYTES: usize = 64;
-/// Hardware page / segment VM alignment (16 KiB).
+/// Hardware page / segment VM alignment (16 KiB, `ane_h16_hwx.c`).
 pub const PAGE_SIZE: usize = 0x4000;
 /// Maximum HWX container file size accepted by `ane_h16_hwx.c` (257 MiB).
 pub const MAX_HWX_BYTES: usize = 0x1010_0000;
-/// Maximum single segment VM size (256 MiB).
+/// Maximum single segment VM size enforced by `ane_h16_hwx.c` (256 MiB).
 const MAX_SEGMENT_VM_BYTES: usize = 0x1000_0000;
-/// Maximum total non-guard VM size across segments (512 MiB).
+/// Maximum total non-guard VM size across segments enforced by `ane_h16_hwx.c` (512 MiB).
 const MAX_NON_GUARD_VM_BYTES: usize = 0x2000_0000;
-/// Maximum `__TEXT,__text` task stream size (384 KiB).
+/// Maximum `__TEXT,__text` task stream size enforced by `ane_h16_hwx.c` (384 KiB).
 const MAX_TEXT_BYTES: usize = 0x60000;
-/// Size of `__TEXT,__const` (16 KiB of zero bytes).
+/// Size of `__TEXT,__const` (16 KiB of zero bytes, `ane_h16_hwx.c`).
 const TEXT_CONST_BYTES: usize = 0x4000;
-/// On-chip L2 SRAM capacity (2 MiB).
+/// Conservative on-chip L2 SRAM tiling budget (2 MiB) used by this emitter to
+/// keep generated single-stage conv1x1 input/output tiles within SRAM without
+/// spilling; hardware-observed policy bound, not a kernel ABI limit.
 const L2_CAPACITY_BYTES: usize = 0x20_0000;
-/// Maximum byte length of one NE group's kernel chunk (64 KiB).
+/// Maximum byte length of one NE group's kernel chunk (64 KiB, `ane_h16_tasks.c`).
 const MAX_KERNEL_CHUNK_BYTES: usize = 0x10000;
-/// Maximum number of output-split tasks (stage field is 8 bits, 1..=255).
+/// Maximum number of output-split tasks (8-bit stage index field, 1..=255).
 const MAX_SPLIT_TASKS: usize = 255;
 
 const HWX_MAGIC: u32 = 0xbeefface;
@@ -121,6 +128,10 @@ impl AneTarget {
         self.profile().cpu_subtype
     }
 
+    /// Per-architecture HWX container and NE task-descriptor constants matching
+    /// the Linux `accel/ane` ABI v3 validator (`ane_h16_hwx.c` / `ane_h16_tasks.c`
+    /// for `cpu_subtype`, prologue mode, and descriptor layout) and clean-room
+    /// hardware-verified H16/H17 task-header/NE configuration encodings.
     fn profile(self) -> TargetProfile {
         match self {
             Self::H16 => TargetProfile {

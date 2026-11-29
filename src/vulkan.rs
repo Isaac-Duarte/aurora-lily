@@ -457,6 +457,11 @@ struct Dev {
     /// Number of submitted Vulkan batches currently waiting on an external
     /// semaphore (`WaitExternal`), decremented once the batch's fence completes.
     ext_wait_in_flight: AtomicUsize,
+    /// Set once any queue wait fails without confirmed completion (e.g. a
+    /// timed-out external semaphore wait or an abandoned in-flight pass);
+    /// prevents Drop paths from destroying buffers, semaphores, query pools,
+    /// or command pools that the GPU may still reference.
+    queue_unconfirmed: AtomicBool,
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
@@ -929,6 +934,7 @@ impl Dev {
                 queue_family_foreign,
                 ext_sem_fd,
                 ext_wait_in_flight: AtomicUsize::new(0),
+                queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
                 cooperative_matrix_register_ops,
@@ -1608,6 +1614,13 @@ impl GpuBuffer {
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            // Queue completion was not confirmed: retain the Vulkan buffer,
+            // device memory, and any host/file mapping backing it so in-flight
+            // GPU work cannot reference destroyed handles.
+            std::mem::forget(self.file.take());
+            return;
+        }
         // SAFETY: the owner dropped the last handle after every pass that
         // used the buffer completed.
         unsafe {
@@ -1760,6 +1773,9 @@ struct ExternalSemaphoreInner {
 
 impl Drop for ExternalSemaphoreInner {
     fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: the watcher holds an Arc clone until the submission's
         // `vk::Fence` signals, so `drop` runs only after every wait/signal
         // operation on this semaphore has completed.
@@ -2190,8 +2206,7 @@ impl Submitter {
                                 if let Some(batch) = ext_batch {
                                     ext_batches.push(batch);
                                 }
-                                if self.profile {
-                                    self.wait_completed(self.serial);
+                                if self.profile && self.wait_completed(self.serial) {
                                     let gpu_secs = match &self.stamps {
                                         Some(stamps) => match stamps.take(&self.dev.device) {
                                             Ok(secs) => secs,
@@ -2436,9 +2451,9 @@ impl Submitter {
     }
 
     /// Blocks until the queue has completed `serial` command buffers, or a
-    /// fault.
-    fn wait_completed(&self, serial: u64) {
-        wait_completed(&self.dev, &self.fault, serial);
+    /// fault. Returns `true` only when completion was confirmed by the device.
+    fn wait_completed(&self, serial: u64) -> bool {
+        wait_completed(&self.dev, &self.fault, serial)
     }
 
     /// Blocks until the host has raised `event` to `value`.
@@ -2465,11 +2480,23 @@ impl Submitter {
     }
 }
 
+/// Marks queue completion as unconfirmed and keeps the Vulkan device alive
+/// (leaking at most one `Arc<Dev>` clone) so subsequent Drops never destroy
+/// buffers, semaphores, query pools, or command pools while GPU commands may
+/// still reference them.
+fn mark_queue_unconfirmed(dev: &Arc<Dev>) {
+    if !dev.queue_unconfirmed.swap(true, Ordering::AcqRel) {
+        std::mem::forget(dev.clone());
+    }
+}
+
 /// Blocks until the queue has completed `serial` command buffers; a device
 /// error becomes the context's fault, which also ends the wait. While an
 /// external semaphore wait is in flight, bounds waiting by `GATE_PATIENCE` so a
 /// stalled external fence cannot hang inference or context teardown.
-fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) {
+///
+/// Returns `true` only when the timeline semaphore reached `serial`.
+fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) -> bool {
     let semaphores = [dev.completed];
     let values = [serial];
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
@@ -2477,7 +2504,7 @@ fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) {
     while !fault.is_set() {
         // SAFETY: a valid timeline semaphore.
         match unsafe { dev.device.wait_semaphores(&info, 1_000_000_000) } {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(vk::Result::TIMEOUT) => {
                 if dev.ext_wait_in_flight.load(Ordering::Acquire) > 0
                     && started.elapsed() > GATE_PATIENCE
@@ -2488,18 +2515,23 @@ fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) {
                     );
                     eprintln!("vulkan: {message}");
                     fault.record(message);
-                    // Keep the Vulkan device alive while the stalled wait may still be live.
-                    std::mem::forget(dev.clone());
-                    return;
+                    mark_queue_unconfirmed(dev);
+                    return false;
                 }
             }
             Err(e) => {
                 let message = format!("waiting for the GPU failed: {e}");
                 eprintln!("vulkan: {message}");
                 fault.record(message);
+                if e != vk::Result::ERROR_DEVICE_LOST {
+                    mark_queue_unconfirmed(dev);
+                }
+                return false;
             }
         }
     }
+    mark_queue_unconfirmed(dev);
+    false
 }
 
 /// The watcher thread: raises each completion's event once the queue is
@@ -2516,9 +2548,11 @@ fn watch(
     // The trace: host time minus GPU time, and when it was last measured.
     let mut calibration = (0.0f64, f64::NEG_INFINITY);
     while let Ok(Completion { serial, then }) = completions.recv() {
-        if serial > 0 {
-            wait_completed(&dev, &fault, serial);
-        }
+        let completed = if serial > 0 {
+            wait_completed(&dev, &fault, serial)
+        } else {
+            !fault.is_set()
+        };
         let now = host_secs();
         match then {
             Then::Signal(event, value) => {
@@ -2527,7 +2561,7 @@ fn watch(
             }
             Then::Seen(slot) => {
                 trace::event_at(now, "seen", "", 0, u64::from(slot), serial);
-                if let Some(stamps) = &stamps {
+                if completed && let Some(stamps) = &stamps {
                     if now - calibration.1 > 0.05
                         && let Some(offset) = stamps.offset(&dev)
                     {
@@ -2593,10 +2627,10 @@ fn watch(
                                 "waiting for external-semaphore fence timed out or failed: {e}"
                             ));
                             // Queue completion is unconfirmed: keep the semaphores,
-                            // fence, and device alive rather than destroying in-use
-                            // Vulkan handles or blocking context teardown forever.
+                            // fence, buffers, pools, and device alive rather than
+                            // destroying in-use Vulkan handles or blocking teardown.
+                            mark_queue_unconfirmed(&dev);
                             std::mem::forget(batch_sems);
-                            std::mem::forget(dev.clone());
                         }
                     }
                 }
@@ -2648,13 +2682,15 @@ impl Drop for MetalContext {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        if let Some(stamps) = self.stamps.take() {
-            // SAFETY: the submitter, its last user, has ended.
-            unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
-        }
-        if let Some(stamps) = self.trace_stamps.take() {
-            // SAFETY: the watcher, its last user, has ended.
-            unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+        if !self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            if let Some(stamps) = self.stamps.take() {
+                // SAFETY: the submitter, its last user, has ended and queue completion was confirmed.
+                unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+            }
+            if let Some(stamps) = self.trace_stamps.take() {
+                // SAFETY: the watcher, its last user, has ended and queue completion was confirmed.
+                unsafe { self.dev.device.destroy_query_pool(stamps.pool, None) };
+            }
         }
         trace::dump();
     }
@@ -3304,6 +3340,9 @@ impl SlotInner {
 
 impl Drop for SlotInner {
     fn drop(&mut self) {
+        if self.dev.queue_unconfirmed.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: dropped with its pool (or after a fault, when nothing is
         // submitted any more).
         unsafe { self.dev.device.destroy_command_pool(self.pool, None) };
@@ -3324,6 +3363,7 @@ impl Slot {
     /// buffers may still be on the queue.
     fn abandon(mut self) {
         if let Some(inner) = self.inner.take() {
+            mark_queue_unconfirmed(&self.pool.dev);
             std::mem::forget(inner);
         }
     }

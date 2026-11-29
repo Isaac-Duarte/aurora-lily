@@ -524,6 +524,49 @@ fn bidirectional_packed_and_swa_attention_matches_cpu_and_scalar() {
     assert_close(&of.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
 }
 
+/// `y` against `w @ x`. Without matrix units a GEMM multiplies in f16, so its
+/// error follows the size of the terms, not of their sum: the bound of
+/// `gemms_without_matrix_units_match_cpu` (gemma4.rs).
+fn assert_gemm(
+    ctx: &MetalContext,
+    y: &Tensor,
+    w: &[f32],
+    x: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let (got, want) = (y.to_f32().unwrap(), matmul_f32(w, x, m, k, n));
+    if ctx.matrix_units() || m <= glm53::GEMV_MAX_ROWS {
+        assert_close(&got, &want, 2e-3, 2e-3);
+        return;
+    }
+    let abs = |v: &[f32]| v.iter().map(|a| a.abs()).collect::<Vec<_>>();
+    let bound = matmul_f32(&abs(w), &abs(x), m, k, n);
+    for ((g, e), b) in got.iter().zip(&want).zip(&bound) {
+        assert!((g - e).abs() <= b * 2f32.powi(-8) + 1e-6, "{g} vs {e}, terms {b}");
+    }
+}
+
+/// What a fused gate kernel multiplied. With matrix units the projection is
+/// inside it, so the reference's; without them it went through `scratch`, which
+/// is checked as a GEMM and then taken as the elementwise kernel's input.
+fn projected(
+    ctx: &MetalContext,
+    scratch: &Tensor,
+    w: &[f32],
+    x: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
+    if ctx.matrix_units() {
+        return matmul_f32(w, x, m, k, n);
+    }
+    assert_gemm(ctx, scratch, w, x, m, k, n);
+    scratch.to_f32().unwrap()
+}
+
 #[test]
 fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
     let ctx = ctx();
@@ -642,27 +685,12 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
                 )
             };
 
-            assert_close(
-                &y0.to_f32().unwrap(),
-                &matmul_f32(&rw0, &x_q, m, k, n0),
-                2e-3,
-                2e-3,
-            );
-            assert_close(
-                &y1.to_f32().unwrap(),
-                &matmul_f32(&rw1, &x_q, m, k, n1),
-                2e-3,
-                2e-3,
-            );
-            assert_close(
-                &y2.to_f32().unwrap(),
-                &matmul_f32(&rw2, &x_q, m, k, n2),
-                2e-3,
-                2e-3,
-            );
+            assert_gemm(&ctx, &y0, &rw0, &x_q, m, k, n0);
+            assert_gemm(&ctx, &y1, &rw1, &x_q, m, k, n1);
+            assert_gemm(&ctx, &y2, &rw2, &x_q, m, k, n2);
 
-            let cg = matmul_f32(&rwg, &x_q, m, k, ff);
-            let cu = matmul_f32(&rwu, &x_q, m, k, ff);
+            let cg = projected(&ctx, &gg_s1, &rwg, &x_q, m, k, ff);
+            let cu = projected(&ctx, &gg_s2, &rwu, &x_q, m, k, ff);
             let exp_gg: Vec<f32> =
                 cg.iter().zip(&cu).map(|(&g, &u)| eg2_gelu_tanh(g) * u).collect();
             assert_close(
@@ -672,7 +700,7 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
                 2e-2,
             );
 
-            let cp = matmul_f32(&rwp, &x_q, m, k, ple);
+            let cp = projected(&ctx, &ple_s, &rwp, &x_q, m, k, ple);
             let exp_ple: Vec<f32> =
                 cp.iter().zip(&inp_ple).map(|(&g, &p)| eg2_gelu_tanh(g) * p).collect();
             assert_close(
@@ -701,12 +729,7 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             } else {
                 gm_round_vec(&cw1)
             };
-            assert_close(
-                &y1.to_f32().unwrap(),
-                &matmul_f32(&rw1, &x_q, m, k, n1),
-                2e-3,
-                2e-3,
-            );
+            assert_gemm(&ctx, &y1, &rw1, &x_q, m, k, n1);
         }
 
         if matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K) {
@@ -721,10 +744,14 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             let mg = glm53::QWeight::from_bytes(&ctx, &mg_raw, ty, mk, mn).unwrap();
             let mu = glm53::QWeight::from_bytes(&ctx, &mu_raw, ty, mk, mn).unwrap();
             let mp = glm53::QWeight::from_bytes(&ctx, &mp_raw, ty, mk, mn).unwrap();
-            let rmw = gm_round_vec(&deq(&mw_raw, ty, mn * mk));
-            let rmg = gm_round_vec(&deq(&mg_raw, ty, mn * mk));
-            let rmu = gm_round_vec(&deq(&mu_raw, ty, mn * mk));
-            let rmp = gm_round_vec(&deq(&mp_raw, ty, mn * mk));
+            // The rounded operands are the matrix-unit paths'.
+            let big = |w: &[f32]| {
+                if ctx.matrix_units() { gm_round_vec(w) } else { w.to_vec() }
+            };
+            let rmw = big(&deq(&mw_raw, ty, mn * mk));
+            let rmg = big(&deq(&mg_raw, ty, mn * mk));
+            let rmu = big(&deq(&mu_raw, ty, mn * mk));
+            let rmp = big(&deq(&mp_raw, ty, mn * mk));
 
             let x_q = bf16_round_vec(&f32s(&mut rng, m_big * mk, -1.0, 1.0));
             let x_t = Tensor::from_f32(&ctx, &x_q, &[m_big, mk]).unwrap();
@@ -752,15 +779,10 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             .unwrap();
             pass.commit_wait().unwrap();
 
-            assert_close(
-                &y.to_f32().unwrap(),
-                &matmul_f32(&rmw, &x_q, m_big, mk, mn),
-                2e-3,
-                2e-3,
-            );
-            let exp_gg: Vec<f32> = matmul_f32(&rmg, &x_q, m_big, mk, mn)
+            assert_gemm(&ctx, &y, &rmw, &x_q, m_big, mk, mn);
+            let exp_gg: Vec<f32> = projected(&ctx, &gg_s1, &rmg, &x_q, m_big, mk, mn)
                 .into_iter()
-                .zip(matmul_f32(&rmu, &x_q, m_big, mk, mn))
+                .zip(projected(&ctx, &gg_s2, &rmu, &x_q, m_big, mk, mn))
                 .map(|(g, u)| eg2_gelu_tanh(g) * u)
                 .collect();
             assert_close(
@@ -769,7 +791,7 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
                 2e-2,
                 2e-2,
             );
-            let exp_ple: Vec<f32> = matmul_f32(&rmp, &x_q, m_big, mk, mn)
+            let exp_ple: Vec<f32> = projected(&ctx, &ple_s, &rmp, &x_q, m_big, mk, mn)
                 .into_iter()
                 .zip(inp_ple)
                 .map(|(g, p)| eg2_gelu_tanh(g) * p)

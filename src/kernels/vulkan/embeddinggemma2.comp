@@ -6,13 +6,9 @@
 #include "glm53_quant.glsl"
 #include "gemma4_half.glsl"
 
-bfloat16_t eg2_bf16(float f) {
-    uint u = floatBitsToUint(f);
-    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
-    r = (u & 0x7FFFFFFFu) > 0x7F800000u ? u : r;
-    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
-}
-
+// BF16 is written as its 16 bits (common.glsl, `bf16_bits`), never through the
+// bfloat type: a GPU without matrix units does not enable that type, and one
+// module serves both.
 uvec2 eg2_bf16_words(vec4 f) {
     uvec4 u = floatBitsToUint(f);
     uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
@@ -20,8 +16,15 @@ uvec2 eg2_bf16_words(vec4 f) {
     return uvec2((r.x >> 16) | (r.y & 0xFFFF0000u), (r.z >> 16) | (r.w & 0xFFFF0000u));
 }
 
+u16vec4 eg2_bf16_x4(vec4 f) {
+    uvec2 w = eg2_bf16_words(f);
+    return u16vec4(unpackUint2x16(w.x), unpackUint2x16(w.y));
+}
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer EG2Bits4 { u16vec4 v[]; };
+
 #define EG2_STORE_BF16_X4(addr, aligned, idx, f) \
-    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { BF16x4(addr).v[idx] = bf16(f); }
+    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { EG2Bits4(addr).v[idx] = eg2_bf16_x4(f); }
 
 float eg2_gelu_tanh(float x) {
     float x3 = x * x * x;
@@ -75,7 +78,7 @@ void main() {
     const float val = eb_w[lane] * scale;
     const uint64_t off = uint64_t(r) * uint64_t(H) + uint64_t(t) * 32u + uint64_t(lane);
     F32(arg(2) + 4u * off).v[0] = val;
-    BF16(arg(3) + 2u * off).v[0] = eg2_bf16(val);
+    U16(arg(3) + 2u * off).v[0] = bf16_bits(val);
 }
 #endif
 
@@ -583,7 +586,7 @@ void main() {
     const uint want_f32 = arg_u32(6);
     const uint64_t idx = uint64_t(row) * uint64_t(ff) + uint64_t(col);
     const float y = eg2_gelu_tanh(F32(arg(0) + 4u * idx).v[0]) * F32(arg(1) + 4u * idx).v[0];
-    BF16(arg(2) + 2u * idx).v[0] = eg2_bf16(y);
+    U16(arg(2) + 2u * idx).v[0] = bf16_bits(y);
     if (want_f32 != 0u) F32(arg(3) + 4u * idx).v[0] = y;
 }
 #endif
@@ -603,7 +606,7 @@ void main() {
     const uint want_f32 = arg_u32(6);
     const uint64_t idx = uint64_t(row) * uint64_t(ple) + uint64_t(col);
     const float y = eg2_gelu_tanh(F32(arg(0) + 4u * idx).v[0]) * F32(arg(1) + 4u * idx).v[0];
-    BF16(arg(2) + 2u * idx).v[0] = eg2_bf16(y);
+    U16(arg(2) + 2u * idx).v[0] = bf16_bits(y);
     if (want_f32 != 0u) F32(arg(3) + 4u * idx).v[0] = y;
 }
 #endif
@@ -721,9 +724,9 @@ void main() {
     const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
     const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * uint64_t(SD);
     if (want_f32 == 0u) {
-        BF16x4 outb = BF16x4(arg(4) + 2u * out_off);
+        EG2Bits4 outb = EG2Bits4(arg(4) + 2u * out_off);
         [[unroll]] for (uint j = 0u; j < SV4; j++) {
-            outb.v[lane * SV4 + j] = bf16(acc[j] * inv);
+            outb.v[lane * SV4 + j] = eg2_bf16_x4(acc[j] * inv);
         }
     } else {
         F32x4 outf = F32x4(arg(5) + 4u * out_off);

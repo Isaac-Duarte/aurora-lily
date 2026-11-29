@@ -805,7 +805,13 @@ pub fn proj_sets(
     }
 
     // Fallback: group by uniform type if m <= GEMV_MAX_ROWS, else gemm_bx / gemm.
-    if m <= glm53::GEMV_MAX_ROWS {
+    // A GEMV row is 32-value tasks, a power of two of them below 32: the vision
+    // tower's 768-wide rows are 24, so they take the GEMM.
+    let gemv_takes = sets.iter().all(|(w, _)| {
+        let tasks = w.cols / 32;
+        tasks >= 32 || tasks.is_power_of_two()
+    });
+    if m <= glm53::GEMV_MAX_ROWS && gemv_takes {
         let mut i = 0;
         while i < sets.len() {
             let ty = sets[i].0.ty;

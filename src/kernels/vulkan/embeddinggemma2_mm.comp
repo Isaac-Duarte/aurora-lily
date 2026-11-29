@@ -5,13 +5,9 @@
 #include "common.glsl"
 #include "gemma4_half.glsl"
 
-bfloat16_t eg2_bf16(float f) {
-    uint u = floatBitsToUint(f);
-    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
-    r = (u & 0x7FFFFFFFu) > 0x7F800000u ? u : r;
-    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
-}
-
+// BF16 is written as its 16 bits (common.glsl, `bf16_bits`), never through the
+// bfloat type: a GPU without matrix units does not enable that type, and one
+// module serves both.
 uvec2 eg2_bf16_words(vec4 f) {
     uvec4 u = floatBitsToUint(f);
     uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
@@ -19,8 +15,15 @@ uvec2 eg2_bf16_words(vec4 f) {
     return uvec2((r.x >> 16) | (r.y & 0xFFFF0000u), (r.z >> 16) | (r.w & 0xFFFF0000u));
 }
 
+u16vec4 eg2_bf16_x4(vec4 f) {
+    uvec2 w = eg2_bf16_words(f);
+    return u16vec4(unpackUint2x16(w.x), unpackUint2x16(w.y));
+}
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer EG2Bits4 { u16vec4 v[]; };
+
 #define EG2_STORE_BF16_X4(addr, aligned, idx, f) \
-    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { BF16x4(addr).v[idx] = bf16(f); }
+    if (aligned) { U32x2(addr).v[idx] = eg2_bf16_words(f); } else { EG2Bits4(addr).v[idx] = eg2_bf16_x4(f); }
 
 float eg2_tanh_safe(float u) {
     return u > 10.0 ? 1.0 : (u < -10.0 ? -1.0 : tanh(u));
@@ -431,7 +434,7 @@ void main() {
         const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out) + uint64_t(tid);
         F32(arg(3) + 4u * out_off).v[0] = val;
         if (want_bf16 != 0u) {
-            BF16(arg(4) + 2u * out_off).v[0] = eg2_bf16(val);
+            U16(arg(4) + 2u * out_off).v[0] = bf16_bits(val);
         }
     }
 }
@@ -493,7 +496,7 @@ void main() {
     const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out) + uint64_t(lane);
     F32(arg(3) + 4u * out_off).v[0] = val;
     if (want_bf16 != 0u) {
-        BF16(arg(4) + 2u * out_off).v[0] = eg2_bf16(val);
+        U16(arg(4) + 2u * out_off).v[0] = bf16_bits(val);
     }
 }
 #endif
@@ -597,7 +600,7 @@ void main() {
     const uint64_t idx = uint64_t(row) * uint64_t(D) + uint64_t(col);
     float v = clamp(F32(arg(0) + 4u * idx).v[0], arg_f32(5), arg_f32(6));
     v = clamp(eg2_silu(v), arg_f32(7), arg_f32(8));
-    BF16(arg(1) + 2u * idx).v[0] = eg2_bf16(v);
+    U16(arg(1) + 2u * idx).v[0] = bf16_bits(v);
     if (want_f32 != 0u) F32(arg(2) + 4u * idx).v[0] = v;
 }
 #endif

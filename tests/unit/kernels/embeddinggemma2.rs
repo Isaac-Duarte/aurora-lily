@@ -1080,9 +1080,9 @@ fn scalar_attention_job_rows_follow_the_budget() {
 }
 
 /// `attention_jobs` with a budget small enough to split 101 rows into jobs
-/// of 16 commits the pass before it, runs every chunk as its own job and
-/// returns a pass the next dispatch can use; the heads match one scalar
-/// dispatch bit for bit.
+/// of 16 runs every chunk as its own job and returns a pass the next
+/// dispatch can use; the heads, F32 and BF16, match one scalar dispatch bit
+/// for bit.
 #[test]
 fn attention_jobs_split_matches_one_scalar_dispatch() {
     let ctx = ctx();
@@ -1148,7 +1148,21 @@ fn attention_jobs_split_matches_one_scalar_dispatch() {
         true,
     )
     .unwrap();
+    // The returned pass takes the next dispatch: the BF16 heads, split too.
+    let pass = attention_jobs_within(
+        &ctx, pass, &qt, &kt, &vt, &bounds_t, &sb, None, n_head, kvh, d, 0, m, budget,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let pass = ctx.begin_concurrent().unwrap();
+    attention(
+        &ctx, &pass, &qt, &kt, &vt, &bounds_t, &wb, None, n_head, kvh, d, 0, m, true,
+    )
+    .unwrap();
     pass.commit_wait().unwrap();
     let (a, b) = (whole.to_f32().unwrap(), split.to_f32().unwrap());
+    assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    let (a, b) = (wb.to_f32().unwrap(), sb.to_f32().unwrap());
     assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
 }

@@ -291,6 +291,19 @@ within tolerance), comparison 3 exactly, comparison 4 through `compare.py`.
 The facts lily's implementation has to reproduce, with the tolerances and the
 numbers behind them, are in `reference/VISION.md`.
 
+## reference/mistral_embed_reference.py
+
+Generates PyTorch `bf16` and `f32` reference embeddings (text, images, and
+16-frame video) for `Mistral-Multimodal-Embed-1B` so `lily-mistral-embed parity` can
+check cosine similarity and exact tokenization (`docs/mistral-embed.md`).
+
+```sh
+python3 tools/reference/mistral_embed_reference.py \
+    --model ~/models/Mistral-Multimodal-Embed-1B \
+    --image image_00.jpg --image image_01.jpg --video video_02.mp4 \
+    --out pytorch_golden.json
+```
+
 ## bench/timeline.sh and bench/summarize.py
 
 The performance timeline. `timeline.sh` runs

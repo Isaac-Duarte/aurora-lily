@@ -214,10 +214,9 @@ impl<'a> PendingRing<'a> {
         Ok(())
     }
 
-    /// Checks every accepted ANE `sync_file` fence status first (enforcing
-    /// `ANE_SYNC_WAIT_MS` even when a GPU pass is waiting on it), then waits
-    /// for every remaining in-flight GPU pass.
-    pub fn wait_all(mut self) -> Result<()> {
+    /// Drains all in-flight ANE fences and GPU passes without consuming the ring,
+    /// allowing safe reuse of per-program external semaphores across chunks.
+    pub fn drain(&mut self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         while let Some(entry) = self.ane_fences.pop_front() {
             if let Err(e) = drain_ane_fence(entry) {
@@ -233,6 +232,13 @@ impl<'a> PendingRing<'a> {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Checks every accepted ANE `sync_file` fence status first (enforcing
+    /// `ANE_SYNC_WAIT_MS` even when a GPU pass is waiting on it), then waits
+    /// for every remaining in-flight GPU pass.
+    pub fn wait_all(mut self) -> Result<()> {
+        self.drain()
     }
 }
 
@@ -637,6 +643,138 @@ impl AneLinear {
                 begin_pass(ctx)
             }
         }
+    }
+
+    /// Runs `[total_m, in_channels] -> [total_m, out_channels]` directly over
+    /// row-major BF16 GPU tensors in chunks of at most `chunk_m`, chaining
+    /// Borealis <-> ANE in-kernel via `dma-buf` + `SYNC_FD`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bf16_chunked<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        input: &Tensor,
+        output: &Tensor,
+        total_m: usize,
+        chunk_m: usize,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(total_m > 0 && chunk_m > 0, "ANE BF16 run with empty m");
+        ensure!(
+            input.dtype() == DType::BF16 && output.dtype() == DType::BF16,
+            "run_bf16_chunked expects BF16 tensors"
+        );
+        self.ensure_healthy()?;
+
+        let mut row_off = 0usize;
+        while row_off < total_m {
+            let cm = (total_m - row_off).min(chunk_m);
+            match &mut self.backend {
+                AneLinearBackend::DmaBufSync {
+                    in_gpu,
+                    out_gpu,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    in_foreign,
+                } => {
+                    if *in_foreign {
+                        pass.external_buffer_acquire(in_gpu)?;
+                    }
+                    crate::kernels::mistral_embed::ane_pack_bf16_to_f16(
+                        ctx,
+                        &pass,
+                        input,
+                        in_gpu,
+                        row_off,
+                        cm,
+                        self.in_channels,
+                        self.in_stride,
+                    )?;
+                    pass.external_buffer_release(in_gpu)?;
+                    pass.signal_external_semaphore(sem_gpu_to_ane)?;
+                    let pending = pass.commit()?;
+                    *in_foreign = true;
+                    pending.wait_submitted()?;
+                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                    let out_fd = self
+                        .prog
+                        .exec_sync(in_fd.as_ref(), true)?
+                        .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
+                    let out_fd =
+                        ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                    ring.push(pending)?;
+
+                    let next = begin_pass(ctx)?;
+                    next.wait_external_semaphore(sem_ane_to_gpu)?;
+                    next.external_buffer_acquire(out_gpu)?;
+                    crate::kernels::mistral_embed::ane_unpack_f16_to_bf16(
+                        ctx,
+                        &next,
+                        out_gpu,
+                        self.out_stride,
+                        output,
+                        row_off,
+                        cm,
+                        self.out_channels,
+                    )?;
+                    next.external_buffer_release(out_gpu)?;
+                    next.memory_barrier()?;
+                    if row_off + cm < total_m {
+                        // Retire this program's external semaphores before the next
+                        // chunk re-signals them on the same `AneLinear`.
+                        next.commit_wait()?;
+                        ring.drain()?;
+                        pass = begin_pass(ctx)?;
+                    } else {
+                        pass = next;
+                    }
+                }
+                AneLinearBackend::MmapInPlace { in_map, out_map } => {
+                    pass.commit_wait()?;
+                    let in_bytes = input.contents();
+                    let in_u16: &[u16] = bytemuck::cast_slice(in_bytes);
+                    let mut in_f32 = vec![0.0f32; cm * self.in_channels];
+                    let base = row_off * self.in_channels;
+                    for (dst, &bits) in in_f32
+                        .iter_mut()
+                        .zip(in_u16[base..base + cm * self.in_channels].iter())
+                    {
+                        *dst = half::bf16::from_bits(bits).to_f32();
+                    }
+                    // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
+                    pack_f32_to_fp16_surface(
+                        &in_f32,
+                        cm,
+                        self.in_channels,
+                        self.in_stride,
+                        unsafe { in_map.as_mut_slice()? },
+                    )?;
+                    self.prog.exec_in_place()?;
+                    let mut out_f32 = vec![0.0f32; cm * self.out_channels];
+                    // SAFETY: `exec_in_place` completed before reading output surface.
+                    unpack_fp16_surface_slice_to_f32(
+                        unsafe { out_map.as_slice() },
+                        self.out_stride,
+                        0,
+                        cm,
+                        self.out_channels,
+                        &mut out_f32,
+                    )?;
+                    let out_bf16: Vec<u16> = out_f32
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    output
+                        .view(row_off * self.out_channels, &[cm, self.out_channels])?
+                        .write_bytes(bytemuck::cast_slice(&out_bf16))?;
+                    pass = begin_pass(ctx)?;
+                }
+            }
+            row_off += cm;
+        }
+        Ok(pass)
     }
 }
 

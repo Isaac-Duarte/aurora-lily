@@ -110,6 +110,8 @@ pub mod glm53;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod inkling2;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod mistral_embed;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod moe_ffn;
 pub mod npy;
 /// Linux: what macOS's quality-of-service classes become.

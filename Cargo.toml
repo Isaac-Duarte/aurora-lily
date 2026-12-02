@@ -55,6 +55,10 @@ path = "src/bin/lily-vision-probe.rs"
 name = "lily-ane-probe"
 path = "src/bin/lily-ane-probe.rs"
 
+[[bin]]
+name = "lily-mistral-embed"
+path = "src/bin/lily-mistral-embed.rs"
+
 [dependencies]
 anyhow = { version = "1.0.102", features = ["backtrace"] }
 bytemuck = { version = "1.25.0", features = ["extern_crate_alloc"] }

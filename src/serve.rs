@@ -406,7 +406,7 @@ impl ApiKey {
         Ok(Self(key.to_owned()))
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -2124,10 +2124,14 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     // and held for the process's life: the idle unload and the reloads keep
     // it (`crate::instance`).
     crate::instance::acquire()?;
+    let model_type = checkpoint_model_type(model_dir)?;
+    if model_type == crate::mistral_embed::MODEL_TYPE {
+        return crate::mistral_embed::serve::run(model_dir, options);
+    }
     // Before any other thread exists, so they all inherit the mask and the
     // stop signals only ever reach the thread that waits for them.
     let signals = signal::Signals::block()?;
-    match checkpoint_model_type(model_dir)?.as_str() {
+    match model_type.as_str() {
         "qwen4_exp" => run_with::<Qwen4ExpModel>(model_dir, options, signals),
         crate::glm53::config::ARCH => {
             run_with::<crate::glm53::Glm53Model>(model_dir, options, signals)
@@ -2153,7 +2157,8 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
              deepseek4 GGUF (DeepSeek V4 Flash), a qwen35moe GGUF \
              (Qwen3.6-35B-A3B), a qwen35 GGUF (Agnes 3.0 Flash), a \
              gemma4 GGUF (Gemma 4 26B-A4B), an inkling2_loop/inkling2 GGUF \
-             (Inkling 2 Mini) and a gemma-embedding2 GGUF (EmbeddingGemma 2)"
+             (Inkling 2 Mini), a gemma-embedding2 GGUF (EmbeddingGemma 2) and \
+             mistral_contrastive (Mistral Multimodal Embed)"
         ),
     }
 }

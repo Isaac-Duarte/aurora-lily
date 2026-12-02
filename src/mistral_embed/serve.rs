@@ -27,7 +27,7 @@
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -38,8 +38,9 @@ use serde_json::{Value, json};
 use super::config::{PreprocessDefaults, TransformKind};
 use super::model::MistralEmbedModel;
 use super::preprocess::{
-    ImagePreprocessOptions, MAX_VIDEO_FRAMES, PreprocessedImage, PreprocessedVideo,
-    decode_video_bytes, preprocess_image_bytes, preprocess_video_frames,
+    ImagePreprocessOptions, MAX_RESIZE_EDGE, MAX_VIDEO_FRAMES, PreprocessedImage,
+    PreprocessedVideo, decode_video_bytes, preprocess_image_bytes,
+    preprocess_video_frames,
 };
 use crate::metal::MetalContext;
 use crate::qwen4exp::image::{ImageLimits, decode_image};
@@ -47,6 +48,7 @@ use crate::serve::data_uri::{decode_base64, parse_image_data_uri};
 use crate::serve::{ServeOptions, dashboard, http};
 
 const MAX_EMBED_BODY_BYTES: usize = 256 << 20;
+const MAX_BATCH_ITEMS: usize = 1024;
 const MODEL_ID: &str = "mistral-multimodal-embed-1b";
 
 #[derive(Deserialize)]
@@ -146,6 +148,9 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let max_conns = options.queue.max(1).saturating_mul(2).saturating_add(64);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
     let shared = Arc::new(ServerState {
         cfg,
         defaults,
@@ -159,10 +164,34 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let _ = send_err(
+                        stream,
+                        503,
+                        "server_error",
+                        "too many open connections; retry later",
+                        true,
+                    );
+                    continue;
+                }
                 let st = shared.clone();
-                let _ = std::thread::Builder::new()
+                let conns = active_conns.clone();
+                let spawned = std::thread::Builder::new()
                     .name("lily-embed-http".into())
-                    .spawn(move || handle_connection(stream, &st));
+                    .spawn(move || {
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = ConnGuard(conns);
+                        handle_connection(stream, &st);
+                    });
+                if spawned.is_err() {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) => {
                 eprintln!("accept error: {e}");
@@ -293,7 +322,7 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
     ) {
         Ok(pair) => pair,
         Err(e) => {
-            let status = if e.is::<http::BodyTooLarge>() { 413 } else { 400 };
+            let status = http_read_error_status(&e);
             let _ = send_err(
                 stream,
                 status,
@@ -337,9 +366,10 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
         }
         ("POST", "/v1/embeddings") => {
             if let Err(e) = body.read(&mut req) {
+                let status = http_read_error_status(&e);
                 let _ = send_err(
                     stream,
-                    400,
+                    status,
                     "invalid_request_error",
                     &format!("{e:#}"),
                     false,
@@ -456,14 +486,25 @@ fn parse_and_prepare(body: &[u8], st: &ServerState) -> Result<EmbedJob> {
         Some(s) => s.parse::<TransformKind>()?,
         None => st.defaults.image_transform,
     };
+    let grid_unit = st.cfg.grid_unit();
+    let image_size = req.image_size.unwrap_or(st.defaults.image_size);
+    ensure!(
+        image_size >= grid_unit && image_size <= MAX_RESIZE_EDGE,
+        "image_size {image_size} out of range {grid_unit}..={MAX_RESIZE_EDGE}"
+    );
+    let video_size = req.video_size.unwrap_or(st.defaults.video_size);
+    ensure!(
+        video_size >= grid_unit && video_size <= MAX_RESIZE_EDGE,
+        "video_size {video_size} out of range {grid_unit}..={MAX_RESIZE_EDGE}"
+    );
     let img_opts = ImagePreprocessOptions {
-        size: req.image_size.unwrap_or(st.defaults.image_size),
+        size: image_size,
         transform,
         use_cv2_resize: st.defaults.use_cv2_resize,
         limits: ImageLimits::default(),
     };
     let vid_opts = ImagePreprocessOptions {
-        size: req.video_size.unwrap_or(st.defaults.video_size),
+        size: video_size,
         transform,
         use_cv2_resize: st.defaults.use_cv2_resize,
         limits: ImageLimits::default(),
@@ -477,6 +518,11 @@ fn parse_and_prepare(body: &[u8], st: &ServerState) -> Result<EmbedJob> {
     let items =
         parse_input_value(&req.input, &st.cfg, &img_opts, &vid_opts, video_num_frames)?;
     ensure!(!items.is_empty(), "input must contain at least one item");
+    ensure!(
+        items.len() <= MAX_BATCH_ITEMS,
+        "input batch of {} items exceeds limit of {MAX_BATCH_ITEMS}",
+        items.len()
+    );
 
     let (dummy_tx, _) = mpsc::sync_channel(1);
     Ok(EmbedJob {
@@ -667,7 +713,9 @@ fn check_guard(
         && !keyed
         && !request.header("Host").is_some_and(|h| {
             dashboard::names_host(h, &st.bound_ip.to_string(), st.port)
+                || dashboard::names_host(h, "127.0.0.1", st.port)
                 || dashboard::names_host(h, "localhost", st.port)
+                || dashboard::names_host(h, "[::1]", st.port)
         })
     {
         return Err((403, "the API answers under its own loopback address only"));
@@ -685,6 +733,19 @@ fn check_guard(
         return Err((401, "missing or wrong API key (Authorization: Bearer <key>)"));
     }
     Ok(())
+}
+
+fn http_read_error_status(err: &anyhow::Error) -> u16 {
+    if err.is::<http::BodyTooLarge>() {
+        413
+    } else if err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    }) {
+        408
+    } else {
+        400
+    }
 }
 
 fn resolve_bind(bind: &str) -> Result<SocketAddr> {

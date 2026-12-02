@@ -665,6 +665,18 @@ impl AneLinear {
             input.dtype() == DType::BF16 && output.dtype() == DType::BF16,
             "run_bf16_chunked expects BF16 tensors"
         );
+        let need_in = total_m
+            .checked_mul(self.in_channels)
+            .context("ANE BF16 input size overflow")?;
+        let need_out = total_m
+            .checked_mul(self.out_channels)
+            .context("ANE BF16 output size overflow")?;
+        ensure!(
+            input.numel() >= need_in && output.numel() >= need_out,
+            "ANE BF16 tensor too small (in {} < {need_in} or out {} < {need_out})",
+            input.numel(),
+            output.numel()
+        );
         self.ensure_healthy()?;
 
         let mut row_off = 0usize;

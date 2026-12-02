@@ -35,19 +35,24 @@ and point `lily` at its directory (no conversion required):
 - **Text**: a JSON string (`"iconic windmill"`), an array of token IDs
   (`[1, 2345, 2]`), or `{"type": "text", "text": "..."}`.
 - **Image**: `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`
-  (or `{"type": "image", "data": "..."}`). Supports JPEG, PNG, and WebP data URIs
-  or raw base64. Optional `"max_size"` overrides the default 1036 px longest-edge
-  cap.
+  (or `{"type": "image", "image": "data:..."}`). Supports PNG and JPEG data
+  URIs.
 - **Video**: `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`
   (decoded via `ffmpeg` into uniformly sampled frames, default 16 frames at
   224 px) or pre-extracted frames
-  `{"type": "video", "frames": ["data:image/jpeg;base64,...", ...], "max_size": 224}`.
+  `{"type": "video", "frames": ["data:image/jpeg;base64,...", ...]}`.
 
 Optional top-level fields:
 
 - `encoding_format`: `"float"` (default) or `"base64"` (little-endian `f32`).
 - `dimensions`: `1..=1024` (truncates to the leading `dimensions` elements and
-  L2-renormalizes).
+  L2-renormalizes when `normalize` is `true`).
+- `normalize`: `true` (default) or `false`.
+- `image_size`: longest-edge pixels for images (`28..=2048`, default `448` from
+  `preprocessor_config.json`).
+- `image_transform`: `"keep_ratio"` (default), `"squash"`, or `"center_crop"`.
+- `video_size`: longest-edge pixels for video frames (`28..=2048`, default `224`).
+- `video_num_frames`: sampled frames per video (`1..=128`, default `16`).
 
 Remote `http://` / `https://` URLs are never fetched by the server.
 

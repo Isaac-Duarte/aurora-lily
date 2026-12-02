@@ -39,6 +39,8 @@ pub const IMAGE_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 pub const MAX_VIDEO_BYTES: usize = 128 << 20;
 /// Maximum frames allowed in a single video clip.
 pub const MAX_VIDEO_FRAMES: usize = 128;
+/// Maximum longest-edge resize target accepted by preprocessing (pixels).
+pub const MAX_RESIZE_EDGE: usize = 2048;
 
 /// Options controlling image/frame preprocessing.
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +274,17 @@ pub fn preprocess_rgb(
     opts: &ImagePreprocessOptions,
 ) -> Result<PreprocessedImage> {
     let grid_unit = cfg.grid_unit();
+    ensure!(
+        rgb.height > 0 && rgb.width > 0,
+        "image has empty dimensions {}x{}",
+        rgb.width,
+        rgb.height
+    );
+    ensure!(
+        opts.size >= grid_unit && opts.size <= MAX_RESIZE_EDGE,
+        "image resize target {} out of range {grid_unit}..={MAX_RESIZE_EDGE}",
+        opts.size
+    );
     if matches!(opts.transform, TransformKind::Squash | TransformKind::CenterCrop) {
         ensure!(
             opts.size.is_multiple_of(grid_unit),
@@ -304,6 +317,10 @@ pub fn preprocess_rgb(
                     as usize;
                 let nw = ((rgb.width as f64 * scale).round_ties_even() as isize).max(1)
                     as usize;
+                ensure!(
+                    (nh as u64).saturating_mul(nw as u64) <= 33_554_432,
+                    "center_crop intermediate image {nw}x{nh} exceeds safe pixel limit"
+                );
                 let r = resize_area_f32(&src_f32, rgb.height, rgb.width, nh, nw);
                 let c = center_crop_f32(&r, nh, nw, opts.size, opts.size);
                 (c, opts.size, opts.size)
@@ -330,6 +347,10 @@ pub fn preprocess_rgb(
                     as usize;
                 let nw = ((rgb.width as f64 * scale).round_ties_even() as isize).max(1)
                     as usize;
+                ensure!(
+                    (nh as u64).saturating_mul(nw as u64) <= 33_554_432,
+                    "center_crop intermediate image {nw}x{nh} exceeds safe pixel limit"
+                );
                 let r = resize_bicubic(rgb, nw, nh);
                 let f: Vec<f32> =
                     r.data.iter().map(|&b| f32::from(b) / 255.0).collect();
@@ -546,8 +567,17 @@ pub fn decode_video_file(path: &Path, num_frames: usize) -> Result<Vec<RgbImage>
 
 /// Decodes `num_frames` evenly spaced RGB frames from in-memory video bytes
 /// (e.g. from a `data:video/mp4;base64,...` URI) by writing to a private
-/// temporary file and calling [`decode_video_file`].
+/// temporary file (`0600`, `O_CREAT | O_EXCL`) and calling [`decode_video_file`].
 pub fn decode_video_bytes(bytes: &[u8], num_frames: usize) -> Result<Vec<RgbImage>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     ensure!(!bytes.is_empty(), "empty video payload");
     ensure!(
         bytes.len() <= MAX_VIDEO_BYTES,
@@ -555,16 +585,34 @@ pub fn decode_video_bytes(bytes: &[u8], num_frames: usize) -> Result<Vec<RgbImag
         bytes.len()
     );
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir()
-        .join(format!("lily-video-{}-{seq}.bin", std::process::id()));
-    let mut f = std::fs::File::create(&tmp)
-        .with_context(|| format!("creating temp video {}", tmp.display()))?;
-    f.write_all(bytes)?;
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("lily-video-{pid}-{seq}.bin"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                created = Some((f, TempFileGuard(tmp)));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temp video {}", tmp.display()));
+            }
+        }
+    }
+    let (mut f, guard) = created
+        .context("failed to allocate unique temp video file after 64 attempts")?;
+    f.write_all(bytes)
+        .with_context(|| format!("writing temp video {}", guard.0.display()))?;
     drop(f);
-    let res = decode_video_file(&tmp, num_frames);
-    let _ = std::fs::remove_file(&tmp);
-    res
+    decode_video_file(&guard.0, num_frames)
 }
 
 fn probe_video(path: &Path) -> Result<(usize, usize, usize)> {

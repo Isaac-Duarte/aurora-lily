@@ -73,44 +73,41 @@ language models and multimodal embeddings separated under each machine.
 The server as each configuration runs it (the commands below), on five chat requests, greedy, 400
 generated tokens each: four short coding-agent questions (40–90 prompt tokens) and one long-context
 request (a 14 000-character source file to summarize, 4 200–4 900 prompt tokens). Tokens per second,
-measured 2026-11-15 on `main` (7838f9b) with Mesa `aurora-wip` plus the AGX compiler pull requests
-listed under [Running it](#running-it); the Gemma 4 UD-Q5_K_M, Qwen3.8-Flash-Next q4-xl, DeepSeek V4
-Flash and GLM 5.3 Flash rows were re-measured, and the Inkling 2 Mini and Agnes 3.0 Flash rows added,
-on 2026-11-22 on `main` (07acf0a) with Mesa's daily build of that day (`502365481c1c`), each taking the
-second of two back-to-back runs (the first pays cold page-cache costs on the large checkpoints). Inkling
-2 Mini runs its native NVFP4+MXFP8 checkpoint ([docs/inkling2.md](docs/inkling2.md)); Agnes 3.0 Flash
-is set up in [docs/agnes3.md](docs/agnes3.md):
+measured 2026-12-01 on `main` (`73a8ab3`) with Linux `7.3.0-daily2+` and Mesa Borealis
+(`26.3.0-devel git-0d2c782050`), each taking the second of two back-to-back runs (the first pays
+cold page-cache costs on the large checkpoints). Qwen3.6 rows are from the 2026-11-15 run on `main`
+(`7838f9b`); Inkling 2 Mini runs its native NVFP4+MXFP8 checkpoint ([docs/inkling2.md](docs/inkling2.md)),
+and Agnes 3.0 Flash is set up in [docs/agnes3.md](docs/agnes3.md):
 
 | Memory | Model              | Weights     |  Decode | Drafts accepted | Prefill, long prompt | Prefill, short prompts |
 |--------|--------------------|-------------|--------:|----------------:|---------------------:|-----------------------:|
-| 16 GB  | Gemma 4            | UD-IQ2_M    | 123–131 |               – |                3 400 |                680–940 |
-| 32 GB  | Qwen3.6            | Q4_K_M      | 138–149 |          82–87% |                3 710 |                580–860 |
-| 32 GB  | Gemma 4            | UD-Q5_K_M   | 127–164 |          72–90% |                3 130 |                380–460 |
-| 32 GB  | Agnes 3.0 Flash    | Q4_K        |   33–43 |          74–90% |                  575 |                165–365 |
-| 64 GB  | Qwen3.6            | Q8_0        | 138–145 |          83–90% |          3 170–3 450 |                570–690 |
-| 64 GB  | Qwen3.8-Flash-Next | Q2          |   80–97 |          67–88% |                1 640 |                260–300 |
-| 64 GB  | Inkling 2 Mini     | NVFP4+MXFP8 |  81–104 |          34–54% |                1 950 |                210–310 |
-| 128 GB | Qwen3.8-Flash-Next | q4-xl       |  96–117 |          69–88% |                1 560 |                250–260 |
-| 128 GB | DeepSeek V4 Flash  | Q2          |   52–61 |          78–90% |                  815 |                140–180 |
-| 128 GB | GLM 5.3 Flash      | Q2          |   39–48 |          62–83% |                  525 |                140–155 |
+| 16 GB  | Gemma 4            | UD-IQ2_M    | 134–143 |               – |                3 637 |              866–1 047 |
+| 32 GB  | Qwen3.6 [^q36]     | Q4_K_M      | 138–149 |          82–87% |                3 710 |                580–860 |
+| 32 GB  | Gemma 4            | UD-Q5_K_M   | 142–194 |          67–93% |                3 587 |                810–974 |
+| 32 GB  | Agnes 3.0 Flash    | Q4_K        |   41–46 |          74–90% |                  729 |                380–418 |
+| 64 GB  | Qwen3.6 [^q36]     | Q8_0        | 138–145 |          83–90% |          3 170–3 450 |                570–690 |
+| 64 GB  | Qwen3.8-Flash-Next | Q2          |  91–108 |          68–89% |                1 783 |                252–306 |
+| 64 GB  | Inkling 2 Mini     | NVFP4+MXFP8 |  84–113 |          30–52% |                2 444 |                320–395 |
+| 128 GB | Qwen3.8-Flash-Next | q4-xl       | 111–132 |          70–90% |                2 087 |                387–469 |
+| 128 GB | DeepSeek V4 Flash  | Q2          |   57–61 |          67–84% |                  968 |                141–185 |
+| 128 GB | GLM 5.3 Flash      | Q2          |   50–54 |          66–83% |                  652 |                194–212 |
+
+[^q36]: Carried from 2026-11-15 (`main` `7838f9b`); Qwen3.6 checkpoints were not re-measured on 2026-12-01.
 
 - Decode is the range over the five requests; drafts are on wherever the configuration has a draft
   model or head (the 16 GB Gemma setting leaves them off to save memory).
 - Short prompts mostly measure fixed per-request costs. Agent output (tool calls, code copied from the
   context) drafts well, so decode in agent use is often faster than this set.
-- In later back-to-back runs, Agnes 3.0 Flash sometimes stalled at 10–13 tok/s decode on a single
-  request; the cause is not known yet. The range above is the rate without those stalls.
-- Long-prompt prefill for Gemma 4 UD-Q5_K_M and Qwen3.8-Flash-Next q4-xl came in 10–15% below the
-  2026-11-15 measurement, and Gemma's short-prompt prefill about 35% below. That is outside run-to-run
-  noise but has not yet been checked with an interleaved A/B, so it may be a regression or a slower run.
 - On the 140 W adapter, minutes of continuous GPU load can exceed what the adapter and battery supply,
   and the GPU then clocks down. These are short runs; long batch jobs may see lower numbers.
 
-#### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
+#### Multimodal embeddings
 
-Measured 2026-12-01 with `lily-mistral-embed bench --iters 7 --warmup 2` on Linux 7.3.0 and Mesa
-Borealis (`M5Hybrid` default: `2.60 GB` GPU RAM, `0.32 s` load, sustaining `~42–44 TFLOPS`
-end-to-end on batched images and video; [docs/mistral-embed.md](docs/mistral-embed.md)):
+Measured 2026-12-01 on Linux `7.3.0-daily2+` and Mesa Borealis (`26.3.0-devel git-0d2c782050`):
+
+**Mistral-Multimodal-Embed-1B** (`lily-mistral-embed bench --iters 7 --warmup 2`, `M5Hybrid` default:
+`2.60 GB` GPU RAM, `0.32 s` load, `~42–44 TFLOPS` sustained on vision/video;
+[docs/mistral-embed.md](docs/mistral-embed.md)):
 
 | Workload | Latency (median) | Throughput |
 |---|---:|---:|
@@ -122,54 +119,73 @@ end-to-end on batched images and video; [docs/mistral-embed.md](docs/mistral-emb
 | Image 1× / 8× (1036×1036) | 205.5 / 1 540 ms | 4.87 / 5.19 img/s |
 | Video 1× (16f 224×224) | 84.14 ms | 11.9 clip/s (190 frames/s) |
 
+**EmbeddingGemma 2** (`lily-embed bench`, `BF16` 533M / `Q8_0` 296M + `mmproj-BF16`;
+[docs/embeddinggemma2.md](docs/embeddinggemma2.md)):
+
+| Workload | `BF16` median | `BF16` throughput | `Q8_0` median | `Q8_0` throughput |
+|---|---:|---:|---:|---:|
+| Text `1×32` | 2.33 ms | 429 seq/s (13.7k tok/s) | 2.67 ms | 375 seq/s (12.0k tok/s) |
+| Text `1×512` | 10.12 ms | 98.8 seq/s (50.6k tok/s) | 9.47 ms | 105.6 seq/s (54.1k tok/s) |
+| Text `64×64` (4 096 tok) | 33.36 ms | 1 918 seq/s (122.8k tok/s) | 33.78 ms | 1 895 seq/s (121.3k tok/s) |
+| Image `1×280` / `8×280` | 38.4 / 243.4 ms | 26.0 / 32.9 img/s | 37.3 / 250.1 ms | 26.8 / 32.0 img/s |
+| Audio `5s` / `30s` | 19.1 / 34.9 ms | 52.3 / 28.6 seq/s | 19.3 / 30.4 ms | 51.8 / 32.8 seq/s |
+| Video `8×140` | 110.7 ms | 9.0 clip/s | 111.7 ms | 9.0 clip/s |
+
 #### Compared with macOS
 
 The same M5 Max under macOS, as published by the projects lily on Linux follows:
 
-| Model                    | Engine on macOS   | Prefill, macOS     | Prefill, Linux          | Decode, macOS               | Decode, Linux                |
-|--------------------------|-------------------|--------------------|-------------------------|-----------------------------|------------------------------|
-| Qwen3.8-Flash-Next q4-xl | lily (Metal) [^1] | 2 410–2 524        | 1 560                   | 77–80 plain, 98–107 drafted | ~69 plain, 96–117 drafted    |
-| DeepSeek V4 Flash Q2     | ds4 (Metal) [^2]  | 790 (2K), 710 (4K) | ~1 000 (2K), 815 (4.4K) | 39 plain                    | ~40 plain, 52–61 with DSpark |
+| Model                    | Engine on macOS   | Prefill, macOS     | Prefill, Linux           | Decode, macOS               | Decode, Linux                 |
+|--------------------------|-------------------|--------------------|--------------------------|-----------------------------|-------------------------------|
+| Qwen3.8-Flash-Next q4-xl | lily (Metal) [^1] | 2 410–2 524        | 2 087 (4.5K)             | 77–80 plain, 98–107 drafted | 111–132 drafted               |
+| DeepSeek V4 Flash Q2     | ds4 (Metal) [^2]  | 790 (2K), 710 (4K) | 968 (4.4K)               | 39 plain                    | 57–61 with DSpark             |
 
 [^1]: [fabiogreter's lily](https://github.com/fabiogreter/lily-qwen3.8-flash-next), `docs/performance.md`
     (2026-10-12): fresh prompts over HTTP, 4K–64K tokens, 2 drafts.
 [^2]: [antirez's ds4](https://github.com/antirez/ds4), `speed-bench/m5_max.csv`.
 
-Drafted decode on Linux matches or beats macOS (plain decode is still a little behind); Qwen3.8-Flash-Next's prefill is still about 35% behind lily on Metal.
+Drafted decode on Linux beats macOS on both models, and DeepSeek V4 Flash prefill beats `ds4` on
+Metal by ~36% at 4K; Qwen3.8-Flash-Next prefill is now within ~15% of lily on Metal.
 Neither project publishes M5 Max numbers for the other models.
 
 ### M4 Air (16 GB)
 
 #### Chat / language models
 
-Measured 2026-11-24 on a 16 GB M4 MacBook Air (J713, 10-core CPU, 8-core GPU, fanless, on AC) at
-`main` (`5a447c6`) with Linux 7.3.0 and Mesa Borealis, cool start below 54 °C. Rates are tokens per
-second from the model `bench`, `spec`, and `profile` commands (64 greedy output tokens):
+Measured 2026-12-01 on a 16 GB M4 MacBook Air (J713, 10-core CPU, 8-core GPU + H16 ANE, fanless, on
+AC) at `main` (`73a8ab3`) with Linux `7.3.0-daily2+` and Mesa Borealis (`26.3.0-devel git-0d2c782050`).
+Rates are tokens per second from the model `bench`, `spec`, and `profile` commands (64 greedy output
+tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
 
-| Model           | Weights    |     Prefill | Decode, plain | Decode, drafted | Notes                                                        |
-|-----------------|------------|------------:|--------------:|----------------:|--------------------------------------------------------------|
-| Qwen3.5-4B      | Q4_K       |       203.1 |          30.5 |       35.4–37.0 | 1K / 256p; `--drafts 2`, 83–86% accepted                     |
-| Gemma 4 26B-A4B | UD-IQ2_M   | 173.2–177.6 |     27.3–30.4 |       37.9–38.0 | 256p–1K; `--drafts 2`, 73% accepted on a coding prompt       |
-| Inkling 2 Mini  | UD-Q2_K_XL |       100.1 |     19.1–19.8 |            30.6 | 256p bench; drafted is `profile` `verify(4)` (3.27 tok/step) |
+| Model           | Weights    |                Prefill | Decode, plain | Decode, drafted | Notes                                                                                     |
+|-----------------|------------|-----------------------:|--------------:|----------------:|-------------------------------------------------------------------------------------------|
+| Qwen3.5-4B      | Q4_K       | 733–813 (ANE) / 224 (GPU) |     33.5–35.0 |       40.3–41.2 | 1K / 256p; auto H16 ANE `all:int4` (3.6× vs GPU); `--drafts 2`, 98% acc                   |
+| Qwen3.5-9B      | Q4_K       | 154 (16L ANE) / 120 (GPU) |     19.8–20.1 |       25.4–25.6 | 1K / 256p; 16L FFN-only ANE; `--drafts 2`, 100% acc                                       |
+| Gemma 4 26B-A4B | UD-IQ2_M   |            206.5–222.7 |     34.0–36.2 |       40.6–42.4 | 256p–1K bench; drafted served (`--memory-limit-gb 10.15 --max-seq 2048 --mtp-drafts 2`)   |
+| Inkling 2 Mini  | UD-Q2_K_XL |                   73.4 |     22.8–24.1 |            32.2 | 256p bench; drafted is `profile` `verify(4)` (3.27 tok/step)                              |
 
-- **Workload and parity.** Qwen3.5-4B and Gemma 4 `bench` use `src/qwen36/model.rs` (256 and 1 024
-  prompt tokens); Inkling 2 Mini uses `--memory-limit-gb 10.6` (256-token prompt) with DSpark
-  (`Q8_0`). Speculative decoding matches plain greedy output verbatim (`64/64` tokens on Qwen3.5-4B
-  and Gemma 4; `128/128` chat tokens on Inkling 2 Mini).
+- **H16 ANE prefill (`src/ane_ffn.rs`).** Dense `qwen35` models automatically offload prefill to the
+  M4's H16 Apple Neural Engine over zero-copy `dma-buf` + `SYNC_FD` fences (`all:int4` by default).
+  On Qwen3.5-4B, all 32 fused SwiGLU FFN subgraphs and 64 mixer projections load onto ANE (~12.8 s),
+  boosting 1K prefill from `224` to **`813 tok/s` (3.6×)** while keeping exact `64/64` greedy parity.
+- **Qwen3.5-9B on 16 GB.** The 5.8 GB Q4_K checkpoint fits comfortably alongside a desktop session
+  with `LILY_ANE_PREFILL=0` (`120 tok/s` prefill, `20.0 / 25.6 tok/s` plain / drafted) or capped
+  FFN-only ANE (`LILY_ANE_PREFILL=int4 LILY_ANE_PREFILL_LAYERS=16 LILY_ANE_PREFILL_MIXER=0`,
+  `154 tok/s` prefill). Leaving uncapped auto ANE enabled on 9B pins all 96 ANE programs on top of
+  the 5.8 GB weights and can exhaust 16 GB RAM.
 - **Fanless thermal throttling.** The M4 Air clocks down under sustained GPU load as the die reaches
-  80–100 °C. Heat-soaked runs measure lower than cool starts (and multi-request
-  served Gemma 4 decode drops to about 19 tok/s once warm).
-- **Qwen3.5-9B.** Also fits in 16 GB (6.7 GB weights and scratch versus 3.2 GB for 4B) using the
-  Q4_K recipe under [Running it](#running-it), decoding around 11–18 tok/s in short coding runs.
+  80–100 °C. Heat-soaked runs measure lower than cool starts.
 - **Served overhead.** Serving over HTTP (`/v1/chat/completions`) adds fixed per-request framing
   overhead on short prompts; see [docs/gemma4.md](docs/gemma4.md) and
   [docs/inkling2.md](docs/inkling2.md) for per-model notes and memory flags.
 
-#### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
+#### Multimodal embeddings
 
-Measured 2026-12-01 with `lily-mistral-embed bench --iters 7 --warmup 2` on Linux 7.3.0 and Mesa
-Borealis (`Q8_32` + fused zero-copy H16 ANE FP16 offload: `1.75 GB` GPU RAM, `5.37 s` load;
-GPU-only uses `1.07 GB` RAM and `0.56 s` load; [docs/mistral-embed.md](docs/mistral-embed.md)):
+Measured 2026-12-01 on Linux `7.3.0-daily2+` and Mesa Borealis (`26.3.0-devel git-0d2c782050`):
+
+**Mistral-Multimodal-Embed-1B** (`lily-mistral-embed bench --iters 7 --warmup 2`, `Q8_32` + fused
+zero-copy H16 ANE FP16 offload: `1.75 GB` GPU RAM, `5.37 s` load; GPU-only uses `1.07 GB` RAM and
+`0.56 s` load; [docs/mistral-embed.md](docs/mistral-embed.md)):
 
 | Workload | GPU + H16 ANE (default) | Throughput | GPU-only (`Q8_32`) |
 |---|---:|---:|---:|
@@ -182,6 +198,18 @@ GPU-only uses `1.07 GB` RAM and `0.56 s` load; [docs/mistral-embed.md](docs/mist
 
 Fused H16 ANE offload delivers **1.9–2.8× higher throughput** than pure GPU across batched text,
 long text, images, and 16-frame video (`5.2–5.8 TFLOPS` sustained on a fanless M4 Air).
+
+**EmbeddingGemma 2** (`lily-embed bench`, `BF16` 533M / `Q8_0` 296M + `mmproj-BF16`, GPU-only;
+[docs/embeddinggemma2.md](docs/embeddinggemma2.md)):
+
+| Workload | `BF16` median | `BF16` throughput | `Q8_0` median (warm) | `Q8_0` throughput |
+|---|---:|---:|---:|---:|
+| Text `1×32` | 27.0 ms | 37.1 seq/s (1 186 tok/s) | 25.9 ms | 38.6 seq/s (1 236 tok/s) |
+| Text `1×512` | 158.9 ms | 6.3 seq/s (3 222 tok/s) | 156.7 ms | 6.4 seq/s (3 266 tok/s) |
+| Text `64×64` (4 096 tok) | 838 ms | 76.4 seq/s (4 888 tok/s) | 863 ms | 74.1 seq/s (4 745 tok/s) |
+| Image `1×280` | 1 467 ms | 0.7 img/s | 1 674 ms | 0.6 img/s |
+| Audio `5s` / `30s` | 93.8 / 507.8 ms | 10.7 / 2.0 seq/s | 108.8 / 581.8 ms | 9.2 / 1.7 seq/s |
+| Video `8×140` | 5 060 ms | 0.2 clip/s | 4 737 ms | 0.2 clip/s |
 
 ### M1 (Air 16 GB & Max 64 GB)
 

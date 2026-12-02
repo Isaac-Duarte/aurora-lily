@@ -1,0 +1,199 @@
+#version 460
+// M5 matrix-unit (16x16 BF16 cooperative matrix) GEMM for Split Q8_32 weights:
+//   C[M, N] (BF16) = A[M, K] (BF16) * dequant(Q[N, K], S[N, K/32])^T [+ bias[N]]
+//
+// Each group of 32 weights along K shares one float16_t `max_abs` scale in S,
+// and Q stores signed int8 values in [-127, 127] (16-byte aligned rows), so
+// `unpackSnorm4x8(word) * float(scale)` decodes 4 weights in one hardware op
+// while cutting weight memory traffic by 47% vs BF16.
+//
+// Matches gemm.comp's proven 64x64 tile (2 subgroups = 64 threads, each subgroup
+// owns 32x64 = 8 MatC accumulators, K walked 64 at a time in MAT_K64 order with
+// software-pipelined column-block loads).
+//
+// Buffers: 0 A [M, K] bf16, 1 Q [N, K] u8/i8, 2 S [N, K/32] f16, 3 C [M, N] bf16,
+//          [4 bias [N] bf16 for _bias variant].
+// Params:  K, N, M.
+#include "common.glsl"
+#include "matmul.glsl"
+
+#if defined(KERNEL_mistral_embed_gemm_q8_nt_nax) || defined(KERNEL_mistral_embed_gemm_q8_nt_bias_nax)
+
+#define Q8_A_LOAD(m, at0, at1)                                                                \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define Q8_A_BLOCK(m, v)                                                                      \
+    MatA m##0, m##1, m##2, m##3;                                                              \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+
+// Load 4 columns x 8 int8 weights (uvec2 each) + 4 float16_t scales for one 16-col B block.
+#define Q8_B_LOAD(bb, q_at, s_at)                                                             \
+    uvec2 q##bb##0 = qw.v[q_at(bb, 0)], q##bb##1 = qw.v[q_at(bb, 1)],                         \
+          q##bb##2 = qw.v[q_at(bb, 2)], q##bb##3 = qw.v[q_at(bb, 3)];                         \
+    float s##bb##0 = float(sw.v[s_at(bb, 0)]), s##bb##1 = float(sw.v[s_at(bb, 1)]),           \
+          s##bb##2 = float(sw.v[s_at(bb, 2)]), s##bb##3 = float(sw.v[s_at(bb, 3)]);
+
+// Decode 4 columns x 8 int8 into MAT_K64_B order and run the 4 multiplies against both A blocks.
+#define Q8_B_BLOCK(bb)                                                                        \
+    {                                                                                         \
+        uvec2 qb0 = q##bb##0, qb1 = q##bb##1, qb2 = q##bb##2, qb3 = q##bb##3;                 \
+        float sb0 = s##bb##0, sb1 = s##bb##1, sb2 = s##bb##2, sb3 = s##bb##3;                 \
+        vec4 f0a = unpackSnorm4x8(qb0.x) * sb0, f0b = unpackSnorm4x8(qb0.y) * sb0;            \
+        vec4 f1a = unpackSnorm4x8(qb1.x) * sb1, f1b = unpackSnorm4x8(qb1.y) * sb1;            \
+        vec4 f2a = unpackSnorm4x8(qb2.x) * sb2, f2b = unpackSnorm4x8(qb2.y) * sb2;            \
+        vec4 f3a = unpackSnorm4x8(qb3.x) * sb3, f3b = unpackSnorm4x8(qb3.y) * sb3;            \
+        MatB mb;                                                                              \
+        mb[0] = bfloat16_t(f0a.x); mb[1] = bfloat16_t(f1a.x); mb[2] = bfloat16_t(f2a.x); mb[3] = bfloat16_t(f3a.x); \
+        mb[4] = bfloat16_t(f0a.y); mb[5] = bfloat16_t(f1a.y); mb[6] = bfloat16_t(f2a.y); mb[7] = bfloat16_t(f3a.y); \
+        acc0##bb = coopMatMulAdd(ma0, mb, acc0##bb); acc1##bb = coopMatMulAdd(mc0, mb, acc1##bb); \
+        mb[0] = bfloat16_t(f0a.z); mb[1] = bfloat16_t(f1a.z); mb[2] = bfloat16_t(f2a.z); mb[3] = bfloat16_t(f3a.z); \
+        mb[4] = bfloat16_t(f0a.w); mb[5] = bfloat16_t(f1a.w); mb[6] = bfloat16_t(f2a.w); mb[7] = bfloat16_t(f3a.w); \
+        acc0##bb = coopMatMulAdd(ma1, mb, acc0##bb); acc1##bb = coopMatMulAdd(mc1, mb, acc1##bb); \
+        mb[0] = bfloat16_t(f0b.x); mb[1] = bfloat16_t(f1b.x); mb[2] = bfloat16_t(f2b.x); mb[3] = bfloat16_t(f3b.x); \
+        mb[4] = bfloat16_t(f0b.y); mb[5] = bfloat16_t(f1b.y); mb[6] = bfloat16_t(f2b.y); mb[7] = bfloat16_t(f3b.y); \
+        acc0##bb = coopMatMulAdd(ma2, mb, acc0##bb); acc1##bb = coopMatMulAdd(mc2, mb, acc1##bb); \
+        mb[0] = bfloat16_t(f0b.z); mb[1] = bfloat16_t(f1b.z); mb[2] = bfloat16_t(f2b.z); mb[3] = bfloat16_t(f3b.z); \
+        mb[4] = bfloat16_t(f0b.w); mb[5] = bfloat16_t(f1b.w); mb[6] = bfloat16_t(f2b.w); mb[7] = bfloat16_t(f3b.w); \
+        acc0##bb = coopMatMulAdd(ma3, mb, acc0##bb); acc1##bb = coopMatMulAdd(mc3, mb, acc1##bb); \
+    }
+
+#define Q8_GROUP(q_at, s_at)                                                                  \
+    {                                                                                         \
+        Q8_A_LOAD(va, a00 + g, a01 + g)                                                       \
+        Q8_A_BLOCK(ma, va)                                                                    \
+        Q8_A_LOAD(vc, a10 + g, a11 + g)                                                       \
+        Q8_B_LOAD(0, q_at, s_at)                                                              \
+        Q8_A_BLOCK(mc, vc)                                                                    \
+        Q8_B_LOAD(1, q_at, s_at) Q8_B_BLOCK(0)                                                \
+        Q8_B_LOAD(2, q_at, s_at) Q8_B_BLOCK(1)                                                \
+        Q8_B_LOAD(3, q_at, s_at) Q8_B_BLOCK(2)                                                \
+        Q8_B_BLOCK(3)                                                                         \
+    }
+
+#define Q8_Q_INSIDE(bb, j) (q_at_base + g + (16u * bb + j) * K8)
+#define Q8_S_INSIDE(bb, j) (s_at_base + sg_off + (16u * bb + j) * K32)
+#define Q8_Q_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+#define Q8_S_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K32 + s_half + sg_off)
+
+#ifdef KERNEL_mistral_embed_gemm_q8_nt_bias_nax
+#define Q8_BIAS(v, col)                                                                       \
+    for (uint j = 0u; j < 4u && col + j < N; ++j) v[j] += float(bias.v[col + j]);
+#else
+#define Q8_BIAS(v, col)
+#endif
+
+#define Q8_STORE(acc, i, bb)                                                                  \
+    for (uint h = 0u; h < 2u; ++h) {                                                          \
+        uint row = 16u * i + lane_row + h, col = col0 + 16u * bb + lane_col;                  \
+        if (row0 + row >= M || col >= N) continue;                                            \
+        vec4 v = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]);     \
+        Q8_BIAS(v, col)                                                                       \
+        if (c_wide) {                                                                         \
+            MAT_STORE_HALF(c_tile, row * N + col, v);                                         \
+        } else if ((N & 3u) == 0u) {                                                          \
+            MAT_STORE_HALF_UNALIGNED(c_tile, row * N + col, v);                               \
+        } else {                                                                              \
+            for (uint j = 0u; j < 4u && col + j < N; ++j)                                     \
+                BF16(c_tile).v[row * N + col + j] = bfloat16_t(v[j]);                         \
+        }                                                                                     \
+    }
+
+void main() {
+    uint64_t a = arg(0), q_ptr = arg(1), s_ptr = arg(2), c = arg(3);
+#ifdef KERNEL_mistral_embed_gemm_q8_nt_bias_nax
+    BF16 bias = BF16(arg(4));
+    uint K = arg_u32(5), N = arg_u32(6), M = arg_u32(7);
+#else
+    uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+#endif
+    uint row0 = threadgroup_position_in_grid.y * 64u + 32u * gl_SubgroupID;
+    uint col0 = threadgroup_position_in_grid.x * 64u;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint odd16 = 16u * mat_a_odd();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+    uint K64 = K & ~63u;
+    uint K8 = K >> 3u;
+    uint K32 = K >> 5u;
+    uint G8 = K64 >> 3u;
+
+    U32x4 aw = U32x4(a);
+    U32x2 qw = U32x2(q_ptr);
+    F16 sw = F16(s_ptr);
+
+    uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+
+    uint b_col = col0 + lane_col;
+    uint b_vec = lane_row >> 1u;      // 0..7 (each step = 8 elements)
+    uint s_half = b_vec >> 2u;        // 0 for k in 0..31, 1 for k in 32..63
+    uint q_at_base = b_col * K8 + b_vec;
+    uint s_at_base = b_col * K32 + s_half;
+
+    if (col0 + 64u <= N) {
+        for (uint g = 0u; g < G8; g += 8u) {
+            uint sg_off = g >> 2u;    // 2 scale groups per 64-deep K group
+            Q8_GROUP(Q8_Q_INSIDE, Q8_S_INSIDE)
+        }
+    } else {
+        for (uint g = 0u; g < G8; g += 8u) {
+            uint sg_off = g >> 2u;
+            Q8_GROUP(Q8_Q_CLAMPED, Q8_S_CLAMPED)
+        }
+    }
+
+    // Handle K % 64 == 32 tail (two 16-deep K steps in standard K order).
+    if (K64 < K) {
+        uint k_rem = K - K64; // 32
+        uint s_tail = K64 >> 5u;
+        for (uint kt = 0u; kt < k_rem; kt += 16u) {
+            uint k_abs = K64 + kt;
+            uint a_k8 = (k_abs >> 3u) + mat_a_half();
+            uint r0 = min(a_row, M - 1u), r1 = min(a_row + 1u, M - 1u);
+            uint r2 = min(a_row + 16u, M - 1u), r3 = min(a_row + 17u, M - 1u);
+            MatA ta0, ta1;
+            MAT_A_OF_ROWS(ta0, aw.v[r0 * K8 + a_k8], aw.v[r1 * K8 + a_k8], odd16);
+            MAT_A_OF_ROWS(ta1, aw.v[r2 * K8 + a_k8], aw.v[r3 * K8 + a_k8], odd16);
+
+            uint q_k_byte = k_abs + lane_row; // even k_abs + even lane_row -> 2-byte aligned
+            uint q_k_word = q_k_byte >> 2u;
+            uint q_shift = (q_k_byte & 2u) * 8u;
+            U32 q32 = U32(q_ptr);
+            uint K4 = K >> 2u;
+#define Q8_TAIL_B(bb)                                                                         \
+            {                                                                                 \
+                MatB mb;                                                                      \
+                for (uint j = 0u; j < 4u; ++j) {                                              \
+                    uint cn = min(b_col + 16u * bb + j, N - 1u);                              \
+                    uint w = q32.v[cn * K4 + q_k_word];                                       \
+                    vec4 fv = unpackSnorm4x8(w) * float(sw.v[cn * K32 + s_tail]);             \
+                    if (q_shift == 0u) {                                                      \
+                        mb[j] = bfloat16_t(fv.x);                                             \
+                        mb[4u + j] = bfloat16_t(fv.y);                                        \
+                    } else {                                                                  \
+                        mb[j] = bfloat16_t(fv.z);                                             \
+                        mb[4u + j] = bfloat16_t(fv.w);                                        \
+                    }                                                                         \
+                }                                                                             \
+                acc0##bb = coopMatMulAdd(ta0, mb, acc0##bb);                                  \
+                acc1##bb = coopMatMulAdd(ta1, mb, acc1##bb);                                  \
+            }
+            Q8_TAIL_B(0)
+            Q8_TAIL_B(1)
+            Q8_TAIL_B(2)
+            Q8_TAIL_B(3)
+#undef Q8_TAIL_B
+        }
+    }
+
+    uint64_t c_tile = c + 2u * uint64_t(row0) * uint64_t(N);
+    bool c_wide = (c & 3u) == 0u && (N & 3u) == 0u;
+    Q8_STORE(acc00, 0u, 0u) Q8_STORE(acc01, 0u, 1u) Q8_STORE(acc02, 0u, 2u) Q8_STORE(acc03, 0u, 3u)
+    Q8_STORE(acc10, 1u, 0u) Q8_STORE(acc11, 1u, 1u) Q8_STORE(acc12, 1u, 2u) Q8_STORE(acc13, 1u, 3u)
+}
+#endif

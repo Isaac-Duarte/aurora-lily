@@ -107,6 +107,7 @@ void main() {
 
     for (uint k0 = seg_start; k0 < k_limit; k0 += BK) {
         // 1. S = Q K^T: subgroup s computes key columns 16*s .. 16*s+15 for both query row blocks.
+        // Software-pipeline g=1 K loads ahead of g=0 multiplies to hide global load latency.
         {
             const uint kb = k0 + 16u * s;
             MatC sacc0 = MatC(0.0);
@@ -116,21 +117,36 @@ void main() {
                 const uint kc1 = min(kb + lane_col + 1u, k_limit - 1u);
                 const uint kc2 = min(kb + lane_col + 2u, k_limit - 1u);
                 const uint kc3 = min(kb + lane_col + 3u, k_limit - 1u);
-                [[unroll]] for (uint g = 0u; g < 2u; ++g) {
-                    const uint goff = 8u * g + b_vec;
-                    const uvec4 w0 = kw.v[kc0 * stride8 + goff];
-                    const uvec4 w1 = kw.v[kc1 * stride8 + goff];
-                    const uvec4 w2 = kw.v[kc2 * stride8 + goff];
-                    const uvec4 w3 = kw.v[kc3 * stride8 + goff];
-                    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
-                        MatA ma0, ma1;
-                        MAT_OF_WORDS(ma0, q_tile[((0u * 8u + 4u * g + t) << 5u) + lane]);
-                        MAT_OF_WORDS(ma1, q_tile[((1u * 8u + 4u * g + t) << 5u) + lane]);
-                        MatB mb;
-                        MAT_K64_B(mb, t, w0, w1, w2, w3)
-                        sacc0 = coopMatMulAdd(ma0, mb, sacc0);
-                        sacc1 = coopMatMulAdd(ma1, mb, sacc1);
-                    }
+                const uint r0_base = kc0 * stride8 + b_vec;
+                const uint r1_base = kc1 * stride8 + b_vec;
+                const uint r2_base = kc2 * stride8 + b_vec;
+                const uint r3_base = kc3 * stride8 + b_vec;
+                const uvec4 w00 = kw.v[r0_base];
+                const uvec4 w01 = kw.v[r1_base];
+                const uvec4 w02 = kw.v[r2_base];
+                const uvec4 w03 = kw.v[r3_base];
+                // Issue g=1 loads before g=0 multiplies so they stay in flight across NAX ops.
+                const uvec4 w10 = kw.v[r0_base + 8u];
+                const uvec4 w11 = kw.v[r1_base + 8u];
+                const uvec4 w12 = kw.v[r2_base + 8u];
+                const uvec4 w13 = kw.v[r3_base + 8u];
+                [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                    MatA ma0, ma1;
+                    MAT_OF_WORDS(ma0, q_tile[((0u * 8u + t) << 5u) + lane]);
+                    MAT_OF_WORDS(ma1, q_tile[((1u * 8u + t) << 5u) + lane]);
+                    MatB mb;
+                    MAT_K64_B(mb, t, w00, w01, w02, w03)
+                    sacc0 = coopMatMulAdd(ma0, mb, sacc0);
+                    sacc1 = coopMatMulAdd(ma1, mb, sacc1);
+                }
+                [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                    MatA ma0, ma1;
+                    MAT_OF_WORDS(ma0, q_tile[((0u * 8u + 4u + t) << 5u) + lane]);
+                    MAT_OF_WORDS(ma1, q_tile[((1u * 8u + 4u + t) << 5u) + lane]);
+                    MatB mb;
+                    MAT_K64_B(mb, t, w10, w11, w12, w13)
+                    sacc0 = coopMatMulAdd(ma0, mb, sacc0);
+                    sacc1 = coopMatMulAdd(ma1, mb, sacc1);
                 }
             }
             [[unroll]] for (uint e = 0u; e < 8u; ++e) {
@@ -191,25 +207,37 @@ void main() {
         }
         const uint dcol0 = (32u * s + lane_col) >> 2u;
         const uint dcol1 = (32u * s + 16u + lane_col) >> 2u;
-        for (uint kk = 0u; kk < BK / 16u; ++kk) {
-            const uint kb = k0 + 16u * kk;
-            if (kb >= k_limit) break;
-            MatA pa0, pa1;
-            coopMatLoad(pa0, p_tile, 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(pa1, p_tile, 16u * BK + 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
-            const uint vr0 = min(kb + lane_row, k_limit - 1u);
-            const uint vr1 = min(kb + lane_row + 1u, k_limit - 1u);
-            const uvec2 h00 = vw.v[vr0 * stride4 + dcol0];
-            const uvec2 h01 = vw.v[vr1 * stride4 + dcol0];
-            const uvec2 h10 = vw.v[vr0 * stride4 + dcol1];
-            const uvec2 h11 = vw.v[vr1 * stride4 + dcol1];
-            MatB vb0, vb1;
-            MAT_B_OF_ROWS(vb0, h00, h01);
-            MAT_B_OF_ROWS(vb1, h10, h11);
-            acc00 = coopMatMulAdd(pa0, vb0, acc00);
-            acc01 = coopMatMulAdd(pa0, vb1, acc01);
-            acc10 = coopMatMulAdd(pa1, vb0, acc10);
-            acc11 = coopMatMulAdd(pa1, vb1, acc11);
+        // Software-pipeline V loads across the 4 x 16-row K sub-blocks.
+        if (k0 < k_limit) {
+            uint vr0 = min(k0 + lane_row, k_limit - 1u);
+            uint vr1 = min(k0 + lane_row + 1u, k_limit - 1u);
+            uvec2 h00 = vw.v[vr0 * stride4 + dcol0];
+            uvec2 h01 = vw.v[vr1 * stride4 + dcol0];
+            uvec2 h10 = vw.v[vr0 * stride4 + dcol1];
+            uvec2 h11 = vw.v[vr1 * stride4 + dcol1];
+            for (uint kk = 0u; kk < BK / 16u; ++kk) {
+                const uint kb = k0 + 16u * kk;
+                if (kb >= k_limit) break;
+                MatA pa0, pa1;
+                coopMatLoad(pa0, p_tile, 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(pa1, p_tile, 16u * BK + 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+                MatB vb0, vb1;
+                MAT_B_OF_ROWS(vb0, h00, h01);
+                MAT_B_OF_ROWS(vb1, h10, h11);
+                const uint next_kb = kb + 16u;
+                if (kk + 1u < BK / 16u && next_kb < k_limit) {
+                    const uint nvr0 = min(next_kb + lane_row, k_limit - 1u);
+                    const uint nvr1 = min(next_kb + lane_row + 1u, k_limit - 1u);
+                    h00 = vw.v[nvr0 * stride4 + dcol0];
+                    h01 = vw.v[nvr1 * stride4 + dcol0];
+                    h10 = vw.v[nvr0 * stride4 + dcol1];
+                    h11 = vw.v[nvr1 * stride4 + dcol1];
+                }
+                acc00 = coopMatMulAdd(pa0, vb0, acc00);
+                acc01 = coopMatMulAdd(pa0, vb1, acc01);
+                acc10 = coopMatMulAdd(pa1, vb0, acc10);
+                acc11 = coopMatMulAdd(pa1, vb1, acc11);
+            }
         }
         barrier();
     }

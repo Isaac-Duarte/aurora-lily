@@ -11,7 +11,7 @@ backend.
 
 | Memory | Model                        | Weights                              | Speculative drafts            |
 |--------|------------------------------|--------------------------------------|-------------------------------|
-| 16 GB  | Mistral-Multimodal-Embed-1B  | HF BF16 safetensors (2.0 GB GPU)     | – (embeddings: text/img/vid)  |
+| 16 GB  | Mistral-Multimodal-Embed-1B  | HF BF16 safetensors (1.07–2.60 GB)   | – (embeddings: text/img/vid)  |
 | 16 GB  | Qwen3.5-4B / 9B              | Q4_K conversion below                | embedded MTP head             |
 | 16 GB  | Gemma 4 26B-A4B    | unsloth's UD-IQ2_M GGUF              | optional: Gemma's draft model |
 | 16 GB  | Inkling 2 Mini     | unsloth's UD-Q2_K_XL / UD-IQ2_XXS    | optional: DSpark (Q8_0)       |
@@ -279,9 +279,12 @@ llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0 \
   Mistral's 1B contrastive embedding model (`mistral_contrastive`) encoding
   text, native-resolution images, and multi-frame videos into a shared
   1024-dimensional space over `POST /v1/embeddings`. Loads the published BF16
-  safetensors directly on M5 (16×16 NAX cooperative matrices), M4 (GPU plus
-  automatic zero-copy H16 ANE FP16 offload, 2.0–2.3× faster on batches, images
-  and video), and M1–M3 ([docs/mistral-embed.md](docs/mistral-embed.md)).
+  safetensors directly and quantizes linear weights on load where it wins:
+  on M5 (`2.60 GB` hybrid: Split `Q8_32` GEMV for short text + 16×16 NAX BF16
+  GEMMs and software-pipelined NAX FlashAttention), M4 (`1.75 GB` Split `Q8_32`
+  GPU plus automatic zero-copy fused H16 ANE FP16 offload, 2.0–2.8× faster on
+  batches, images and video), and M1–M3 (`1.07 GB` Split `Q8_32` GPU, -47%
+  memory) ([docs/mistral-embed.md](docs/mistral-embed.md)).
 - **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**: Qwen's `qwen4_exp` preview: 48 layers (36 Gated
   DeltaNet, 12 sparse attention with an indexer), 512 experts with 10
   active, a four-stream gated residual, a 32 GB hashed n-gram embedding and

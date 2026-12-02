@@ -7,10 +7,15 @@ across all Apple Silicon Macs: M5 (16×16 BF16 cooperative matrix units), M4
 (universal GPU kernels plus automatic H16 ANE offload), and M1–M3 (universal
 GPU kernels).
 
-The checkpoint is ~2.4 GB on disk (2.01 GB resident on the GPU in native BF16;
-2.69 GB with H16 ANE FP16 programs on M4) and encodes text, native-resolution
-images, and multi-frame videos into a shared 1024-dimensional L2-normalized
-embedding space.
+The checkpoint is ~2.4 GB on disk. By default (`LILY_MISTRAL_EMBED_WEIGHTS=auto`),
+M1–M4 quantize linear weights on the fly into 16-byte-aligned Split `Q8_32`
+(**1.07 GB** GPU-only; **1.75 GB** with H16 ANE FP16 programs on M4), while M5
+uses `hybrid` weights (**2.60 GB**: `Q8_32` for bandwidth-bound `M <= 8` text
+GEMV + native `BF16` for 44-TFLOPS cooperative-matrix GEMM). Native `bf16`
+(2.01 GB) and pure `q8` (1.07 GB) are also selectable via
+`LILY_MISTRAL_EMBED_WEIGHTS=auto|q8|bf16|hybrid`. It encodes text,
+native-resolution images, and multi-frame videos into a shared 1024-dimensional
+L2-normalized embedding space.
 
 ## Running it
 
@@ -98,20 +103,30 @@ and benchmarks without starting the HTTP server:
   - `src/kernels/vulkan/mistral_embed.comp`: universal `LILY_BF16_BITS`
     shaders requiring no `BFloat16` or `CooperativeMatrix` SPIR-V capability
     (runs identically on M1, M4, and M5): norms, RoPE 1D/2D/3D, `PatchMerger`,
-    pooling, BF16 GEMV (`M <= 8`), FP16-FMA-widened tiled BF16 SGEMM (with
-    post-K-loop overflow fallback), 13.6 KB shared-memory block-tiled `D=128`
-    FlashAttention (`attn_scalar_d128`), and ANE FP16 pack/unpack.
+    pooling, BF16 and Split `Q8_32` GEMV (`M <= 8`, 8-element/lane zero-spill
+    `unpackSnorm4x8`), FP16-FMA-widened tiled BF16 & Split `Q8_32` SGEMM (`KS=32`,
+    with post-K-loop overflow fallback), 13.6 KB shared-memory block-tiled
+    `D=128` FlashAttention (`attn_scalar_d128`), and fused GPU↔ANE bridge
+    kernels (`rmsnorm_to_ane_f16`, `ane_add_rmsnorm_to_ane_f16`,
+    `ane_unpack_qkv_rope_1d/2d`).
   - `src/kernels/vulkan/mistral_embed_attn_mu.comp`: M5 16×16 BF16
-    cooperative-matrix `D=128` FlashAttention (`BQ=32, BK=64`) over packed
-    variable-length sequences (causal and bidirectional).
-  - M5 GEMMs dispatch through lily's BF16 cooperative-matrix NAX GEMM
-    (`gemm_bf16_mu`).
+    cooperative-matrix `D=128` FlashAttention (`BQ=32, BK=64`, software-pipelined
+    K and V loads) over packed variable-length sequences (causal and bidirectional).
+  - `src/kernels/vulkan/mistral_embed_gemm_q8_mu.comp`: M5 16×16 BF16
+    cooperative-matrix Split `Q8_32` GEMM (used when `LILY_MISTRAL_EMBED_WEIGHTS=q8`
+    is forced on M5; `auto` uses `BF16` NAX GEMM for `M > 8` and `Q8_32` GEMV
+    for `M <= 8`).
+  - On non-matrix-unit GPUs (M1–M4), multi-image and multi-frame vision batches
+    exceeding `1 024` patches are automatically sub-batched into `<= 1 024`-patch
+    GPU submissions to stay well within the Asahi GPU watchdog budget and hit
+    the single-chunk fused ANE fast path on M4.
 - **H16 ANE offload (`src/mistral_embed/ane.rs`)**:
   - Controlled by `LILY_ANE_EMBED=auto|fp16|int8|off` (default `auto`).
   - `auto` activates zero-copy `dma-buf` + `SYNC_FD` FP16 ANE offload on
-    non-matrix-unit GPUs with `/dev/ane0` (M4), offloading all 126 dense linear
-    projections across the vision, text, and temporal towers when `M >= 128`
-    (with per-tower chunking: `vision_m=1024`, `text_m=512`).
+    non-matrix-unit GPUs with `/dev/ane0` (M4), compiling all 126 `.hwx`
+    programs in parallel across CPU cores and fusing `rmsnorm → ANE pack`,
+    `ANE QKV unpack + RoPE`, and `ANE O/FFN unpack + add_rmsnorm → next ANE pack`
+    when `M <= chunk_m` (`vision_m=1024`, `text_m=512`, `min_m=64`).
   - On M5 (`matrix_units=true`), `auto` stays GPU-only because the 40-core NAX
     GPU runs >40 TFLOPS end-to-end.
   - `fp16` keeps cosine similarity `>= 0.995` across all modalities; `int8` is
@@ -124,12 +139,12 @@ Verified against the official PyTorch `transformers` reference
 Mistral's published sample assets (`image_00.jpg`, `image_01.jpg`,
 `video_02.mp4`, and four English/French texts):
 
-| Machine | Backend | Text min cos (vs bf16 / f32) | Image min cos (JPEG / lossless PNG) | Video 16f min cos (vs bf16) |
+| Machine | Backend (default `auto`) | Text min cos (vs bf16 / f32) | Image min cos (JPEG / lossless PNG) | Video 16f min cos (vs bf16) |
 |---|---|---|---|---|
-| M5 Max (128 GB) | Vulkan NAX (`matrix_units=true`) | `0.999967` / `0.999956` | `0.996886` (JPEG) | `0.998063` |
-| M4 Air (16 GB) | Vulkan + H16 ANE (`fp16`) | `0.999955` / – | `0.9951` (JPEG) | `0.9966` |
-| M1 Air (16 GB) | Vulkan universal | `0.999959` / – | `0.997550` (JPEG) | `0.998029` |
-| x86-64 Vulkan | Vulkan universal | `0.999951` / `0.999943` | `0.9967` (JPEG) / `0.999707` (PNG) | `0.999654` |
+| M5 Max (128 GB) | Vulkan NAX `hybrid` (`2.60 GB`) | `0.999953` / `0.999953` | `0.996886` (JPEG) | `0.998063` |
+| M4 Air (16 GB) | Vulkan `q8_32` + H16 ANE `fp16` (`1.75 GB`) | `0.999912` / `0.999905` | `0.9950` (JPEG) | `0.9967` |
+| M1 Air (16 GB) | Vulkan `q8_32` (`1.07 GB`) | `0.999915` / `0.999920` | `0.995947` (JPEG) | `0.997602` |
+| x86-64 Vulkan | Vulkan `bf16` / `q8_32` | `0.999951` / `0.999877` | `0.9967` (JPEG) / `0.999707` (PNG) | `0.999654` / `0.999470` |
 
 The ~0.003 delta on JPEG inputs is strictly due to `zune-jpeg` vs
 `libjpeg-turbo` 4:2:0 chroma upsampling; on the identical decoded RGB pixels
@@ -139,24 +154,26 @@ Hugging Face `AutoTokenizer`.
 
 ## Measured speed
 
-Measured 2026-12-01 with `lily-mistral-embed bench --iters 7 --warmup 2` on Linux 7.3.0
-and Mesa Borealis across all three Aurora Apple Silicon test Macs (medians in
-ms, GPU + model forward pass):
+Measured 2026-12-01 with `lily-mistral-embed bench` on Linux 7.3.0 and Mesa
+Borealis across all three Aurora Apple Silicon test Macs (default `auto` mode,
+medians in ms, GPU + model forward pass):
 
-| Workload | M5 Max (128 GB, NAX GPU) | M4 Air (16 GB, GPU + H16 ANE `fp16`) | M4 Air (GPU-only) | M1 Air (16 GB, GPU) |
+| Workload | M5 Max (128 GB, NAX `hybrid`) | M4 Air (16 GB, `q8_32` + fused H16 ANE) | M4 Air (`q8_32` GPU-only) | M1 Air (16 GB, `q8_32` GPU) |
 |---|---:|---:|---:|---:|
-| Load time | `0.22 s` (2.01 GB) | `5.95 s` (2.69 GB) | `0.30 s` (2.01 GB) | `0.41 s` (2.01 GB) |
-| Text 1× (6 tok) | **2.69 ms** (`371.5 req/s`) | **12.01 ms** (`83.3 req/s`) | 12.16 ms | **24.09 ms** (`41.5 req/s`) |
-| Text 32× (726 tok) | **19.01 ms** (`1 683.5 text/s`) | **205.6 ms** (`155.6 text/s`, min 174.9 ms) | 407.20 ms | **823.33 ms** (`38.9 text/s`) |
-| Text long 1× (515 tok) | **16.27 ms** (`31 645 tok/s`) | **246.3 ms** (`2 091 tok/s`, min 218.6 ms) | 311.50 ms | **649.90 ms** (`792.4 tok/s`) |
-| Image 1× (448×448) | **28.93 ms** (`34.6 img/s`) | **351.1 ms** (`2.85 img/s`, min 332.2 ms) | 521.21 ms | **1 098.56 ms** (`0.91 img/s`) |
-| Image 8× (448×448) | **178.22 ms** (`44.9 img/s`) | **2 439 ms** (`3.28 img/s`, min 2 374 ms) | 4 095.09 ms | **8 587.52 ms** (`0.93 img/s`) |
-| Image 1× (1036×1036) | **209.44 ms** (`4.8 img/s`) | – | – | – |
-| Image 8× (1036×1036) | **1 554.87 ms** (`5.1 img/s`) | – | – | – |
-| Video 1× (16f 224×224) | **85.09 ms** (`11.8 clip/s`) | **807.0 ms** (`1.24 clip/s`, min 782.0 ms) | 1 828.69 ms | **3 685.22 ms** (`0.27 clip/s`) |
+| Load time & GPU RAM | `0.32 s` (`2.60 GB`) | `5.37 s` (`1.75 GB`) | `0.56 s` (`1.07 GB`) | `0.84 s` (`1.07 GB`) |
+| Text 1× (6 tok) | **2.05 ms** (`487.1 req/s`) | **9.84 ms** (`101.6 req/s`) | 10.38 ms | **20.55 ms** (`48.7 req/s`) |
+| Text 32× (726 tok) | **19.01 ms** (`1 683.8 text/s`) | **203.5 ms** (min `176.2 ms`, `157–182 text/s`) | 444.58 ms | **811.90 ms** (`39.4 text/s`) |
+| Text long 1× (515 tok) | **16.17 ms** (`31 846 tok/s`) | **180.8 ms** (`2 848 tok/s`) | 338.74 ms | **641.42 ms** (`802.9 tok/s`) |
+| Image 1× (448×448) | **28.82 ms** (`34.7 img/s`) | **351.4 ms** (cool min `279.6 ms`, `2.8–3.6 img/s`) | 555.57 ms | **1 094.74 ms** (`0.91 img/s`) |
+| Image 8× (448×448) | **177.20 ms** (`45.1 img/s`) | **2 791 ms** (`2.9 img/s`) | 4 444.94 ms | **8 760 ms** (`0.91 img/s`) |
+| Image 1× (1036×1036) | **205.46 ms** (`4.9 img/s`) | – | – | – |
+| Image 8× (1036×1036) | **1 540.4 ms** (`5.2 img/s`) | – | – | – |
+| Video 1× (16f 224×224) | **84.14 ms** (`11.9 clip/s`) | **706.6 ms** (min `639.0 ms`, `1.4–1.6 clip/s`) | 1 990.95 ms | **3 751.74 ms** (`0.27 clip/s`) |
 
-On the fanless M4 Air, H16 ANE offload delivers a **2.0–2.3× speedup** on
-batched text, images, and 16-frame video (and lowers GPU thermal load). On the
-M5 Max, an end-to-end HTTP `POST /v1/embeddings` request combining 2 texts, 1
-JPEG image, and 1 16-frame MP4 video (including decoding and preprocessing)
-completes in **91.3 ms**.
+On the fanless M4 Air, fused H16 ANE offload delivers a **1.9–2.8× speedup**
+over GPU-only on batched text, long text, images, and 16-frame video while
+shrinking total GPU memory to **1.75 GB** (`1.07 GB` GPU-only on M1/M4). On the
+M5 Max, `hybrid` mode cuts single-query text latency by **31%** (`2.69 → 2.05 ms`,
+`487 req/s`) while sustaining **>41–44 TFLOPS** end-to-end on batched images
+and 16-frame video (and **91.3 ms** end-to-end over HTTP `POST /v1/embeddings`
+for 2 texts + 1 JPEG + 1 16-frame MP4 video).

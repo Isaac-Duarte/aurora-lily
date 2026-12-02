@@ -406,4 +406,81 @@ mod gpu_tests {
         assert_eq!(from_bf16_tensor(&amax_t), ref_a);
         assert!(max_abs_err(&l2_t.to_f32().unwrap(), &ref_l2) <= 1e-4);
     }
+
+    #[test]
+    fn gpu_linear_q8_all_m_regimes_match_cpu_ref() {
+        let Some(ctx) = try_ctx() else { return };
+        let k_dim = 160; // tests 64-group + 32-tail as well as multiple 32-groups
+        let n_dim = 140;
+        let b_f = det_vec(n_dim * k_dim, 0.5, 45);
+        let bias_f = det_vec(n_dim, 0.25, 46);
+        let bias_t = to_bf16_tensor(&ctx, &bias_f, &[n_dim]);
+
+        // Quantize B into Split Q8_32 and compute dequantized reference weights.
+        let k32 = k_dim / 32;
+        let mut q_bytes = vec![0u8; n_dim * k_dim];
+        let mut s_u16 = vec![0u16; n_dim * k32];
+        let mut b_deq = vec![0.0f32; n_dim * k_dim];
+        for r in 0..n_dim {
+            for g in 0..k32 {
+                let base = r * k_dim + g * 32;
+                let max_abs =
+                    b_f[base..base + 32].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let sc_f16 = half::f16::from_f32(max_abs);
+                let sc = sc_f16.to_f32();
+                s_u16[r * k32 + g] = sc_f16.to_bits();
+                let inv = if sc > 0.0 { 127.0 / sc } else { 0.0 };
+                for j in 0..32 {
+                    let q = (b_f[base + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    q_bytes[base + j] = q as u8;
+                    b_deq[base + j] = (f32::from(q) / 127.0) * sc;
+                }
+            }
+        }
+        let q_t =
+            Tensor::from_bytes(&ctx, &q_bytes, &[n_dim, k_dim], DType::I8).unwrap();
+        let s_t = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&s_u16),
+            &[n_dim, k32],
+            DType::F16,
+        )
+        .unwrap();
+
+        for m in [1usize, 5, 8, 17, 65] {
+            let a_f = det_vec(m * k_dim, 0.5, 47 + m as u64);
+            let a = to_bf16_tensor(&ctx, &a_f, &[m, k_dim]);
+            for with_bias in [false, true] {
+                let c = Tensor::zeros(&ctx, &[m, n_dim], DType::BF16).unwrap();
+                let pass = ctx.begin().unwrap();
+                k::linear_q8(
+                    &ctx,
+                    &pass,
+                    &a,
+                    &q_t,
+                    &s_t,
+                    with_bias.then_some(&bias_t),
+                    &c,
+                    m,
+                    n_dim,
+                    k_dim,
+                )
+                .unwrap();
+                pass.commit_wait().unwrap();
+                let ref_c = refops::linear(
+                    &a_f,
+                    &b_deq,
+                    with_bias.then_some(bias_f.as_slice()),
+                    m,
+                    n_dim,
+                    k_dim,
+                );
+                let err = max_abs_err(&from_bf16_tensor(&c), &ref_c);
+                assert!(
+                    err <= 0.06,
+                    "linear_q8 m={m} bias={with_bias} max_abs_err={err}"
+                );
+            }
+        }
+    }
 }

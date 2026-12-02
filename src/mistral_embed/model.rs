@@ -26,6 +26,8 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
+use half::{bf16, f16};
+use rayon::prelude::*;
 
 #[cfg(target_os = "linux")]
 use super::ane::AneEmbedAccel;
@@ -89,27 +91,132 @@ impl Drop for MmapFile {
     }
 }
 
+/// Linear projection weight stored as native BF16, Split Q8_32 (`q: i8[N, K]`
+/// and `s: f16[N, K/32]`), or Hybrid (both BF16 for M5 NAX large GEMM and Q8_32
+/// for bandwidth-bound `M <= 8` GEMV).
+enum LinearWeight {
+    Bf16(Tensor),
+    Q8_32 { q: Tensor, s: Tensor },
+    Hybrid { bf16: Tensor, q: Tensor, s: Tensor },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeightMode {
+    Bf16,
+    Q8_32,
+    M5Hybrid,
+}
+
+impl WeightMode {
+    fn from_env(matrix_units: bool) -> Self {
+        match std::env::var("LILY_MISTRAL_EMBED_WEIGHTS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("bf16" | "f16" | "full") => Self::Bf16,
+            Some("q8" | "q8_32" | "int8") => Self::Q8_32,
+            Some("hybrid") => Self::M5Hybrid,
+            // Default: M5 keeps 44-TFLOPS BF16 NAX GEMM + Q8_32 text GEMV for M<=8;
+            // M4/M1 use compact Q8_32 (1.07 GB GPU RAM).
+            _ => {
+                if matrix_units {
+                    Self::M5Hybrid
+                } else {
+                    Self::Q8_32
+                }
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8_32 => "q8_32",
+            Self::M5Hybrid => "hybrid(bf16+q8_text_gemv)",
+        }
+    }
+}
+
+/// Quantizes concatenated row-major BF16 weight slices `[N, K]` (`K % 32 == 0`)
+/// into Split Q8_32 (`q: Vec<u8>` signed i8 in `-127..=127`, `s: Vec<u16>` f16
+/// `max_abs` per 32-element group) in parallel via Rayon.
+fn quantize_bf16_slices_to_q8_32(
+    slices: &[&[u8]],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u16>)> {
+    ensure!(k > 0 && k.is_multiple_of(32), "Q8_32 K {k} must divide 32");
+    let total_bytes: usize = slices.iter().map(|s| s.len()).sum();
+    ensure!(
+        total_bytes == n * k * 2,
+        "Q8_32 input bytes {total_bytes} != expected {}",
+        n * k * 2
+    );
+    let k32 = k / 32;
+    let mut q_out = vec![0u8; n * k];
+    let mut s_out = vec![0u16; n * k32];
+
+    let mut row_off = 0usize;
+    for &raw in slices {
+        let slice_rows = raw.len() / (k * 2);
+        let u16s: &[u16] = bytemuck::cast_slice(raw);
+        let q_dst = &mut q_out[row_off * k..(row_off + slice_rows) * k];
+        let s_dst = &mut s_out[row_off * k32..(row_off + slice_rows) * k32];
+        q_dst
+            .par_chunks_exact_mut(k)
+            .zip(s_dst.par_chunks_exact_mut(k32))
+            .enumerate()
+            .for_each(|(r, (q_row, s_row))| {
+                let src_row = &u16s[r * k..(r + 1) * k];
+                for (g, s_cell) in s_row.iter_mut().enumerate() {
+                    let base = g * 32;
+                    let mut vals = [0.0f32; 32];
+                    let mut max_abs = 0.0f32;
+                    for j in 0..32 {
+                        let v = bf16::from_bits(src_row[base + j]).to_f32();
+                        vals[j] = v;
+                        let a = v.abs();
+                        if a > max_abs {
+                            max_abs = a;
+                        }
+                    }
+                    let sc_f16 = f16::from_f32(max_abs);
+                    let sc = sc_f16.to_f32();
+                    *s_cell = sc_f16.to_bits();
+                    let inv = if sc > 0.0 { 127.0 / sc } else { 0.0 };
+                    for j in 0..32 {
+                        let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        q_row[base + j] = q as u8;
+                    }
+                }
+            });
+        row_off += slice_rows;
+    }
+    Ok((q_out, s_out))
+}
+
 struct SwiGluBlockW {
     in_norm: Tensor,
-    qkv: Tensor,
-    o: Tensor,
+    qkv: LinearWeight,
+    o: LinearWeight,
     post_norm: Tensor,
-    gate_up: Tensor,
-    down: Tensor,
+    gate_up: LinearWeight,
+    down: LinearWeight,
 }
 
 struct TemporalBlockW {
     norm1_w: Tensor,
     norm1_b: Tensor,
-    qkv_w: Tensor,
+    qkv_w: LinearWeight,
     qkv_b: Tensor,
-    o_w: Tensor,
+    o_w: LinearWeight,
     o_b: Tensor,
     norm2_w: Tensor,
     norm2_b: Tensor,
-    fc_w: Tensor,
+    fc_w: LinearWeight,
     fc_b: Tensor,
-    proj_w: Tensor,
+    proj_w: LinearWeight,
     proj_b: Tensor,
 }
 
@@ -145,6 +252,8 @@ struct EmbedScratch {
     // Shared attention tiles & output pooling buffers.
     tiles_cap: usize,
     tiles_buf: Option<Tensor>,
+    temporal_tiles_cap: usize,
+    temporal_tiles_buf: Option<Tensor>,
 
     batch_cap: usize,
     pool_idx: Option<Tensor>,
@@ -222,6 +331,20 @@ impl EmbedScratch {
         Ok(())
     }
 
+    fn ensure_temporal_tiles(
+        &mut self,
+        ctx: &MetalContext,
+        num_tiles: usize,
+    ) -> Result<()> {
+        if num_tiles <= self.temporal_tiles_cap {
+            return Ok(());
+        }
+        let cap = num_tiles.next_power_of_two().max(64);
+        self.temporal_tiles_buf = Some(Tensor::zeros(ctx, &[4 * cap], DType::U32)?);
+        self.temporal_tiles_cap = cap;
+        Ok(())
+    }
+
     fn ensure_batch(
         &mut self,
         ctx: &MetalContext,
@@ -262,16 +385,16 @@ pub struct MistralEmbedModel {
     // Text tower weights.
     text_layers: Vec<SwiGluBlockW>,
     text_norm: Tensor,
-    text_projection: Tensor,
+    text_projection: LinearWeight,
 
     // Vision tower weights.
-    patch_conv_w: Tensor,
+    patch_conv_w: LinearWeight,
     ln_pre: Option<Tensor>,
     vision_layers: Vec<SwiGluBlockW>,
     pre_mm_projector_norm: Tensor,
-    patch_merger_w: Tensor,
+    patch_merger_w: LinearWeight,
     contrastive_pre_norm: Tensor,
-    visual_projection: Tensor,
+    visual_projection: LinearWeight,
 
     // Optional temporal video encoder weights.
     temporal_layers: Vec<TemporalBlockW>,
@@ -287,6 +410,7 @@ pub struct MistralEmbedModel {
 impl MistralEmbedModel {
     pub fn load(ctx: MetalContext, model_dir: &Path) -> Result<Self> {
         let t0 = Instant::now();
+        let weight_mode = WeightMode::from_env(ctx.matrix_units());
         let config = Config::from_dir(model_dir)?;
         let defaults = PreprocessDefaults::from_dir(model_dir);
         let tokenizer = EmbedTokenizer::from_dir(model_dir, config.eos_token_id)?;
@@ -327,7 +451,7 @@ impl MistralEmbedModel {
             Tensor::from_bytes(&ctx, raw, shape, DType::BF16)
         };
 
-        let load_fused = |names: &[&str], shape: &[usize]| -> Result<Tensor> {
+        let load_fused_bf16 = |names: &[&str], shape: &[usize]| -> Result<Tensor> {
             let mut total = 0usize;
             for &name in names {
                 let meta = ckpt
@@ -356,6 +480,76 @@ impl MistralEmbedModel {
             }
             Ok(t)
         };
+
+        let load_linear_mode = |names: &[&str],
+                                n: usize,
+                                k: usize,
+                                mode: WeightMode|
+         -> Result<LinearWeight> {
+            let mut slices = Vec::with_capacity(names.len());
+            for &name in names {
+                let meta = ckpt
+                    .meta(name)
+                    .with_context(|| format!("missing tensor {name}"))?;
+                ensure!(
+                    meta.dtype == SafetensorsDType::BF16,
+                    "tensor {name} dtype {:?} != BF16",
+                    meta.dtype
+                );
+                slices.push(read_raw(name)?);
+            }
+            match mode {
+                WeightMode::Bf16 => Ok(LinearWeight::Bf16(if names.len() == 1 {
+                    Tensor::from_bytes(&ctx, slices[0], &[n, k], DType::BF16)?
+                } else {
+                    load_fused_bf16(names, &[n, k])?
+                })),
+                WeightMode::Q8_32 => {
+                    let (q_bytes, s_u16) =
+                        quantize_bf16_slices_to_q8_32(&slices, n, k)?;
+                    let q = Tensor::from_bytes(&ctx, &q_bytes, &[n, k], DType::I8)?;
+                    let s = Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&s_u16),
+                        &[n, k / 32],
+                        DType::F16,
+                    )?;
+                    Ok(LinearWeight::Q8_32 { q, s })
+                }
+                WeightMode::M5Hybrid => {
+                    let bf16 = if names.len() == 1 {
+                        Tensor::from_bytes(&ctx, slices[0], &[n, k], DType::BF16)?
+                    } else {
+                        load_fused_bf16(names, &[n, k])?
+                    };
+                    let (q_bytes, s_u16) =
+                        quantize_bf16_slices_to_q8_32(&slices, n, k)?;
+                    let q = Tensor::from_bytes(&ctx, &q_bytes, &[n, k], DType::I8)?;
+                    let s = Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&s_u16),
+                        &[n, k / 32],
+                        DType::F16,
+                    )?;
+                    Ok(LinearWeight::Hybrid { bf16, q, s })
+                }
+            }
+        };
+        // Text tower gets Hybrid on M5Hybrid (fast Q8 GEMV for M<=8 + 44-TFLOPS BF16 NAX for M>8).
+        let text_mode = weight_mode;
+        // Vision/temporal always have M >= 64 (never hit GEMV), so M5Hybrid stores pure BF16 there.
+        let vis_mode = match weight_mode {
+            WeightMode::M5Hybrid => WeightMode::Bf16,
+            other => other,
+        };
+        let load_text_linear =
+            |names: &[&str], n: usize, k: usize| -> Result<LinearWeight> {
+                load_linear_mode(names, n, k, text_mode)
+            };
+        let load_linear =
+            |names: &[&str], n: usize, k: usize| -> Result<LinearWeight> {
+                load_linear_mode(names, n, k, vis_mode)
+            };
 
         // `logit_scale` scalar F32.
         let logit_scale = if let Some(meta) = ckpt.meta("logit_scale") {
@@ -395,17 +589,18 @@ impl MistralEmbedModel {
             let u = p("mlp.up_proj.weight");
             text_layers.push(SwiGluBlockW {
                 in_norm: load_bf16(&p("input_layernorm.weight"), &[th])?,
-                qkv: load_fused(&[&q, &k, &v], &[3 * th, th])?,
-                o: load_bf16(&p("self_attn.o_proj.weight"), &[th, th])?,
+                qkv: load_text_linear(&[&q, &k, &v], 3 * th, th)?,
+                o: load_text_linear(&[&p("self_attn.o_proj.weight")], th, th)?,
                 post_norm: load_bf16(&p("post_attention_layernorm.weight"), &[th])?,
-                gate_up: load_fused(&[&g, &u], &[2 * tff, th])?,
-                down: load_bf16(&p("mlp.down_proj.weight"), &[th, tff])?,
+                gate_up: load_text_linear(&[&g, &u], 2 * tff, th)?,
+                down: load_text_linear(&[&p("mlp.down_proj.weight")], th, tff)?,
             });
         }
         let text_norm = load_bf16("text_model.norm.weight", &[th])?;
-        let text_projection = load_bf16(
-            "text_model.text_projection.weight",
-            &[config.projection_dim, th],
+        let text_projection = load_text_linear(
+            &["text_model.text_projection.weight"],
+            config.projection_dim,
+            th,
         )?;
 
         // Vision tower: pad `patch_conv` from [1024, 588] to [1024, 640] (multiple of 64).
@@ -425,8 +620,23 @@ impl MistralEmbedModel {
             padded_pc[r * pin_pad * 2..r * pin_pad * 2 + pin * 2]
                 .copy_from_slice(&raw_pc[r * pin * 2..(r + 1) * pin * 2]);
         }
-        let patch_conv_w =
-            Tensor::from_bytes(&ctx, &padded_pc, &[vh, pin_pad], DType::BF16)?;
+        let patch_conv_w = match vis_mode {
+            WeightMode::Bf16 | WeightMode::M5Hybrid => LinearWeight::Bf16(
+                Tensor::from_bytes(&ctx, &padded_pc, &[vh, pin_pad], DType::BF16)?,
+            ),
+            WeightMode::Q8_32 => {
+                let (q_bytes, s_u16) =
+                    quantize_bf16_slices_to_q8_32(&[&padded_pc], vh, pin_pad)?;
+                let q = Tensor::from_bytes(&ctx, &q_bytes, &[vh, pin_pad], DType::I8)?;
+                let s = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&s_u16),
+                    &[vh, pin_pad / 32],
+                    DType::F16,
+                )?;
+                LinearWeight::Q8_32 { q, s }
+            }
+        };
 
         let ln_pre = if config.ln_pre {
             Some(load_bf16("vision_model.ln_pre.weight", &[vh])?)
@@ -444,22 +654,26 @@ impl MistralEmbedModel {
             let u = p("mlp.up_proj.weight");
             vision_layers.push(SwiGluBlockW {
                 in_norm: load_bf16(&p("input_layernorm.weight"), &[vh])?,
-                qkv: load_fused(&[&q, &k, &v], &[3 * vh, vh])?,
-                o: load_bf16(&p("self_attn.o_proj.weight"), &[vh, vh])?,
+                qkv: load_linear(&[&q, &k, &v], 3 * vh, vh)?,
+                o: load_linear(&[&p("self_attn.o_proj.weight")], vh, vh)?,
                 post_norm: load_bf16(&p("post_attention_layernorm.weight"), &[vh])?,
-                gate_up: load_fused(&[&g, &u], &[2 * vff, vh])?,
-                down: load_bf16(&p("mlp.down_proj.weight"), &[vh, vff])?,
+                gate_up: load_linear(&[&g, &u], 2 * vff, vh)?,
+                down: load_linear(&[&p("mlp.down_proj.weight")], vh, vff)?,
             });
         }
         let pre_mm_projector_norm =
             load_bf16("vision_model.pre_mm_projector_norm.weight", &[vh])?;
-        let patch_merger_w =
-            load_bf16("vision_model.patch_merger.merging_layer.weight", &[vh, 4 * vh])?;
+        let patch_merger_w = load_linear(
+            &["vision_model.patch_merger.merging_layer.weight"],
+            vh,
+            4 * vh,
+        )?;
         let contrastive_pre_norm =
             load_bf16("vision_model.contrastive_pre_norm.weight", &[vh])?;
-        let visual_projection = load_bf16(
-            "vision_model.visual_projection.weight",
-            &[config.projection_dim, vh],
+        let visual_projection = load_linear(
+            &["vision_model.visual_projection.weight"],
+            config.projection_dim,
+            vh,
         )?;
 
         // Temporal video encoder weights.
@@ -476,15 +690,15 @@ impl MistralEmbedModel {
             temporal_layers.push(TemporalBlockW {
                 norm1_w: load_bf16(&p("norm1.weight"), &[vh])?,
                 norm1_b: load_bf16(&p("norm1.bias"), &[vh])?,
-                qkv_w: load_fused(&[&qw, &kw, &vw], &[3 * vh, vh])?,
-                qkv_b: load_fused(&[&qb, &kb, &vb], &[3 * vh])?,
-                o_w: load_bf16(&p("out_proj.weight"), &[vh, vh])?,
+                qkv_w: load_linear(&[&qw, &kw, &vw], 3 * vh, vh)?,
+                qkv_b: load_fused_bf16(&[&qb, &kb, &vb], &[3 * vh])?,
+                o_w: load_linear(&[&p("out_proj.weight")], vh, vh)?,
                 o_b: load_bf16(&p("out_proj.bias"), &[vh])?,
                 norm2_w: load_bf16(&p("norm2.weight"), &[vh])?,
                 norm2_b: load_bf16(&p("norm2.bias"), &[vh])?,
-                fc_w: load_bf16(&p("mlp.c_fc.weight"), &[tmp_ff, vh])?,
+                fc_w: load_linear(&[&p("mlp.c_fc.weight")], tmp_ff, vh)?,
                 fc_b: load_bf16(&p("mlp.c_fc.bias"), &[tmp_ff])?,
-                proj_w: load_bf16(&p("mlp.c_proj.weight"), &[vh, tmp_ff])?,
+                proj_w: load_linear(&[&p("mlp.c_proj.weight")], vh, tmp_ff)?,
                 proj_b: load_bf16(&p("mlp.c_proj.bias"), &[vh])?,
             });
         }
@@ -502,9 +716,10 @@ impl MistralEmbedModel {
         let ane = AneEmbedAccel::maybe_load(&ctx, &config, read_raw)?;
 
         eprintln!(
-            "mistral_embed: loaded {} ({:.2} GB GPU, matrix_units={}, {:.2}s)",
+            "mistral_embed: loaded {} ({:.2} GB GPU, weights={}, matrix_units={}, {:.2}s)",
             model_dir.display(),
             ctx.current_allocated() as f64 / 1e9,
+            weight_mode.name(),
             ctx.matrix_units(),
             t0.elapsed().as_secs_f64(),
         );
@@ -665,127 +880,164 @@ impl MistralEmbedModel {
         #[cfg(target_os = "linux")]
         let use_ane = self.ane.as_ref().is_some_and(|a| a.should_use(total_tokens));
 
-        for (li, layer) in self.text_layers.iter().enumerate() {
-            if li == 0 {
-                k::rmsnorm_bf16(
+        #[cfg(target_os = "linux")]
+        let ran_fused_ane = if use_ane
+            && let Some(ane) = self.ane.as_ref()
+            && self.can_use_fused_ane_stack(
+                &ane.text_layers,
+                total_tokens,
+                ane.text_chunk_m,
+            ) {
+            pass = self.run_swiglu_stack_ane_fused(
+                pass,
+                &mut ring,
+                &self.text_layers,
+                &ane.text_layers,
+                x,
+                qkv,
+                attn,
+                pos_buf,
+                tiles_buf,
+                num_tiles,
+                total_tokens,
+                h,
+                heads,
+                cfg.text_head_dim,
+                cfg.text_rope_theta,
+                eps,
+                false, // 1D RoPE
+                true,  // causal
+            )?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ran_fused_ane = false;
+
+        if !ran_fused_ane {
+            for (li, layer) in self.text_layers.iter().enumerate() {
+                if li == 0 {
+                    k::rmsnorm_bf16(
+                        &self.ctx,
+                        &pass,
+                        x,
+                        &layer.in_norm,
+                        x_norm,
+                        total_tokens,
+                        h,
+                        eps,
+                    )?;
+                } else {
+                    k::add_rmsnorm_bf16(
+                        &self.ctx,
+                        &pass,
+                        x,
+                        attn,
+                        &layer.in_norm,
+                        x_norm,
+                        total_tokens,
+                        h,
+                        eps,
+                    )?;
+                }
+
+                // QKV projection.
+                pass = self.run_proj(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
+                    ProjSlot::Qkv,
+                    x_norm,
+                    &layer.qkv,
+                    None,
+                    qkv,
+                    total_tokens,
+                    3 * h,
+                    h,
+                )?;
+
+                k::rope_1d_qkv_bf16(
                     &self.ctx,
                     &pass,
-                    x,
-                    &layer.in_norm,
+                    qkv,
+                    pos_buf,
+                    total_tokens,
+                    h,
+                    cfg.text_head_dim,
+                    cfg.text_rope_theta,
+                )?;
+                k::attention_d128(
+                    &self.ctx, &pass, qkv, attn, tiles_buf, num_tiles, heads, true,
+                )?;
+
+                // O projection into `x_norm` (free scratch) then fused residual add + post_norm.
+                pass = self.run_proj(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
+                    ProjSlot::O,
+                    attn,
+                    &layer.o,
+                    None,
                     x_norm,
                     total_tokens,
                     h,
-                    eps,
+                    h,
                 )?;
-            } else {
+
                 k::add_rmsnorm_bf16(
                     &self.ctx,
                     &pass,
                     x,
-                    attn,
-                    &layer.in_norm,
                     x_norm,
+                    &layer.post_norm,
+                    attn, // reuse `attn` as normed MLP input
                     total_tokens,
                     h,
                     eps,
                 )?;
+
+                // SwiGLU FFN: output placed into `attn` (used as residual on next layer's add_rmsnorm).
+                pass = self.run_swiglu_ffn(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
+                    attn,
+                    x_norm, // input copy / scratch
+                    &layer.gate_up,
+                    &layer.down,
+                    gu,
+                    act,
+                    total_tokens,
+                    h,
+                    ff,
+                )?;
             }
-
-            // QKV projection.
-            pass = self.run_proj(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
-                ProjSlot::Qkv,
-                x_norm,
-                &layer.qkv,
-                None,
-                qkv,
-                total_tokens,
-                3 * h,
-                h,
-            )?;
-
-            k::rope_1d_qkv_bf16(
-                &self.ctx,
-                &pass,
-                qkv,
-                pos_buf,
-                total_tokens,
-                h,
-                cfg.text_head_dim,
-                cfg.text_rope_theta,
-            )?;
-            k::attention_d128(
-                &self.ctx, &pass, qkv, attn, tiles_buf, num_tiles, heads, true,
-            )?;
-
-            // O projection into `x_norm` (free scratch) then fused residual add + post_norm.
-            pass = self.run_proj(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
-                ProjSlot::O,
-                attn,
-                &layer.o,
-                None,
-                x_norm,
-                total_tokens,
-                h,
-                h,
-            )?;
-
-            k::add_rmsnorm_bf16(
-                &self.ctx,
-                &pass,
-                x,
-                x_norm,
-                &layer.post_norm,
-                attn, // reuse `attn` as normed MLP input
-                total_tokens,
-                h,
-                eps,
-            )?;
-
-            // SwiGLU FFN: output placed into `attn` (used as residual on next layer's add_rmsnorm).
-            pass = self.run_swiglu_ffn(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.text_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.text_chunk_m),
-                attn,
-                x_norm, // input copy / scratch
-                &layer.gate_up,
-                &layer.down,
-                gu,
-                act,
-                total_tokens,
-                h,
-                ff,
-            )?;
         }
 
         // Final residual add + RMSNorm.
@@ -802,8 +1054,7 @@ impl MistralEmbedModel {
         )?;
         // EOS gather -> text_projection -> L2 normalize in f32.
         k::pool_eos_bf16(&self.ctx, &pass, x_norm, pooled, idx_buf, batch, h)?;
-        k::linear_bf16(
-            &self.ctx,
+        self.run_linear_w(
             &pass,
             pooled,
             &self.text_projection,
@@ -876,8 +1127,7 @@ impl MistralEmbedModel {
             cfg.vision_norm_eps,
         )?;
         k::pool_amax_bf16(&self.ctx, &pass, vis_norm, pooled, segs_buf, batch, vh)?;
-        k::linear_bf16(
-            &self.ctx,
+        self.run_linear_w(
             &pass,
             pooled,
             &self.visual_projection,
@@ -930,6 +1180,21 @@ impl MistralEmbedModel {
             let n_frames = video.frames.len();
             let total_tokens = n_frames * gh_m * gw_m;
 
+            let bq =
+                if self.ctx.matrix_units() { k::ATTN_MU_BQ } else { k::ATTN_SCALAR_BQ };
+            let tiles_u32 = k::build_attention_tiles(&[(0, total_tokens)], bq);
+            let num_tiles = tiles_u32.len() / 4;
+            sc.ensure_temporal_tiles(&self.ctx, num_tiles)?;
+            sc.ensure_batch(&self.ctx, cfg, 1)?;
+            let tiles_buf =
+                sc.temporal_tiles_buf.as_ref().context("temporal_tiles_buf")?;
+            tiles_buf
+                .view(0, &[tiles_u32.len()])?
+                .write_bytes(bytemuck::cast_slice(&tiles_u32))?;
+            let segs_buf = sc.pool_segs.as_ref().context("pool_segs")?;
+            let segs_u32 = [0u32, total_tokens as u32];
+            segs_buf.view(0, &[2])?.write_bytes(bytemuck::cast_slice(&segs_u32))?;
+
             let (pass_out, _, total_merged) =
                 self.encode_vision_patches_locked(&mut sc, &video.frames)?;
             ensure!(total_merged == total_tokens);
@@ -938,35 +1203,9 @@ impl MistralEmbedModel {
             #[cfg(not(target_os = "linux"))]
             let mut pass = pass_out;
 
-            let bq =
-                if self.ctx.matrix_units() { k::ATTN_MU_BQ } else { k::ATTN_SCALAR_BQ };
-            let tiles_u32 = k::build_attention_tiles(&[(0, total_tokens)], bq);
-            let num_tiles = tiles_u32.len() / 4;
-            sc.ensure_tiles(&self.ctx, num_tiles)?;
-            sc.ensure_batch(&self.ctx, cfg, 1)?;
-
-            // Commit vision pass first before overwriting `tiles_buf` on host!
-            // (Or use a second tile buffer? Wait: committing here is only needed if we overwrite
-            // tiles_buf! Even better: let's keep temporal running in the SAME pass by putting
-            // temporal tiles right after vision tiles or simply using a separate slice — wait:
-            // committing once per video takes ~0.05 ms vs 50 ms of vision compute, OR we can
-            // commit_wait right here to safely reuse `tiles_buf`!)
-            pass.commit_wait()?;
-            #[cfg(target_os = "linux")]
-            {
-                ring.wait_all()?;
-                ring = PendingRing::new(DEFAULT_PENDING_RING);
-            }
-
-            let tiles_buf = sc.tiles_buf.as_ref().context("tiles_buf")?;
-            tiles_buf
-                .view(0, &[tiles_u32.len()])?
-                .write_bytes(bytemuck::cast_slice(&tiles_u32))?;
-
+            let tiles_buf =
+                sc.temporal_tiles_buf.as_ref().context("temporal_tiles_buf")?;
             let segs_buf = sc.pool_segs.as_ref().context("pool_segs")?;
-            let segs_u32 = [0u32, total_tokens as u32];
-            segs_buf.view(0, &[2])?.write_bytes(bytemuck::cast_slice(&segs_u32))?;
-
             let x = sc.vis_merged.as_ref().context("vis_merged")?;
             let x_norm = sc.vis_norm.as_ref().context("vis_norm")?;
             let qkv = sc.vis_qkv.as_ref().context("vis_qkv")?;
@@ -976,7 +1215,6 @@ impl MistralEmbedModel {
             let proj = sc.proj_bf16.as_ref().context("proj_bf16")?;
             let out_f32 = sc.out_f32.as_ref().context("out_f32")?;
 
-            pass = self.ctx.begin()?;
             #[cfg(target_os = "linux")]
             let use_ane = self.ane.as_ref().is_some_and(|a| a.should_use(total_tokens));
 
@@ -1113,8 +1351,7 @@ impl MistralEmbedModel {
                 let ran_ane = false;
 
                 if !ran_ane {
-                    k::linear_bf16(
-                        &self.ctx,
+                    self.run_linear_w(
                         &pass,
                         x_norm,
                         &blk.fc_w,
@@ -1125,8 +1362,7 @@ impl MistralEmbedModel {
                         vh,
                     )?;
                     k::gelu_erf_bf16(&self.ctx, &pass, mlp_h, total_tokens * tmp_ff)?;
-                    k::linear_bf16(
-                        &self.ctx,
+                    self.run_linear_w(
                         &pass,
                         mlp_h,
                         &blk.proj_w,
@@ -1165,8 +1401,7 @@ impl MistralEmbedModel {
                 cfg.vision_norm_eps,
             )?;
             k::pool_amax_bf16(&self.ctx, &pass, attn, pooled, segs_buf, 1, vh)?;
-            k::linear_bf16(
-                &self.ctx,
+            self.run_linear_w(
                 &pass,
                 pooled,
                 &self.visual_projection,
@@ -1200,11 +1435,116 @@ impl MistralEmbedModel {
     /// Runs the 24-layer ViT + `pre_mm_projector_norm` + 2x2 `PatchMerger` over
     /// a packed batch of images or video frames, leaving the merged tokens in
     /// `sc.vis_merged` (`[total_merged, vision_dim]`).
+    ///
+    /// When ANE offload is active and `total_patches > vision_chunk_m` across
+    /// multiple independent images/frames (e.g. `image 8x` or 16-frame video),
+    /// partitions into contiguous sub-batches of at most `vision_chunk_m` patches
+    /// so every sub-batch hits the fused single-chunk ANE fast path with zero
+    /// mid-layer `commit_wait()` stalls.
     fn encode_vision_patches_locked<'a>(
         &'a self,
         sc: &mut EmbedScratch,
         images: &[PreprocessedImage],
     ) -> Result<VisionEncoded<'a>> {
+        let cfg = &self.config;
+        let merge_sq = cfg.spatial_merge_size * cfg.spatial_merge_size;
+
+        let total_patches: usize =
+            images.iter().map(PreprocessedImage::num_patches).sum();
+        let total_merged = total_patches / merge_sq;
+
+        // Pre-compute overall merged segments for every image.
+        let mut merged_segs = Vec::with_capacity(images.len());
+        let mut m_off_all = 0usize;
+        for img in images {
+            let nm = img.num_patches() / merge_sq;
+            merged_segs.push((m_off_all, m_off_all + nm));
+            m_off_all += nm;
+        }
+
+        // Sub-batch independent images/frames on non-matrix-unit GPUs (M4 ANE + M1 GPU):
+        // - On M4 ANE: keeps every sub-batch <= `vision_chunk_m` so it hits the fused
+        //   single-chunk ANE fast path with zero mid-layer `commit_wait()` stalls.
+        // - On M1/M4 GPU-only: keeps every Vulkan submission <= 1,024 patches (~1 s on M1),
+        //   preventing multi-image/video batches from hitting the Asahi GPU watchdog timeout.
+        let subbatch_cap: Option<usize> = {
+            #[cfg(target_os = "linux")]
+            let ane_cap = self
+                .ane
+                .as_ref()
+                .filter(|a| a.should_use(total_patches))
+                .map(|a| a.vision_chunk_m);
+            #[cfg(not(target_os = "linux"))]
+            let ane_cap: Option<usize> = None;
+
+            if let Some(cap) = ane_cap {
+                Some(cap)
+            } else if !self.ctx.matrix_units() {
+                Some(1024)
+            } else {
+                None
+            }
+        };
+
+        if let Some(chunk_cap) = subbatch_cap
+            && total_patches > chunk_cap
+            && images.len() > 1
+        {
+            let max_single = images
+                .iter()
+                .map(PreprocessedImage::num_patches)
+                .max()
+                .unwrap_or(0)
+                .max(chunk_cap);
+            sc.ensure_vision(&self.ctx, cfg, max_single.max(total_patches))?;
+
+            let mut idx = 0usize;
+            let mut merged_cursor = 0usize;
+            while idx < images.len() {
+                let mut end = idx + 1;
+                let mut sub_patches = images[idx].num_patches();
+                while end < images.len()
+                    && sub_patches + images[end].num_patches() <= chunk_cap
+                {
+                    sub_patches += images[end].num_patches();
+                    end += 1;
+                }
+                let sub_imgs = &images[idx..end];
+                let sub_merged = sub_patches / merge_sq;
+                let out_pass =
+                    self.encode_vision_subbatch_locked(sc, sub_imgs, merged_cursor)?;
+                if end < images.len() {
+                    // Finish this sub-batch so scratch buffers, GPU watchdog budget,
+                    // and ANE semaphores are clean for the next sub-batch.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let (pass, ring) = out_pass;
+                        pass.commit_wait()?;
+                        ring.wait_all()?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        out_pass.commit_wait()?;
+                    }
+                } else {
+                    return Ok((out_pass, merged_segs, total_merged));
+                }
+                merged_cursor += sub_merged;
+                idx = end;
+            }
+        }
+
+        sc.ensure_vision(&self.ctx, cfg, total_patches)?;
+        let out_pass = self.encode_vision_subbatch_locked(sc, images, 0)?;
+        Ok((out_pass, merged_segs, total_merged))
+    }
+
+    fn encode_vision_subbatch_locked<'a>(
+        &'a self,
+        sc: &mut EmbedScratch,
+        images: &[PreprocessedImage],
+        merged_row_offset: usize,
+    ) -> Result<VisionPass<'a>> {
         let cfg = &self.config;
         let vh = cfg.vision_dim;
         let vff = cfg.vision_intermediate_size;
@@ -1218,19 +1558,15 @@ impl MistralEmbedModel {
             total_patches / (cfg.spatial_merge_size * cfg.spatial_merge_size);
 
         let mut patch_segs = Vec::with_capacity(images.len());
-        let mut merged_segs = Vec::with_capacity(images.len());
         let mut pos_hw = Vec::with_capacity(2 * total_patches);
         let mut merge_meta = Vec::with_capacity(4 * total_merged);
         let mut packed_patches = Vec::with_capacity(total_patches * pin_pad);
 
         let mut p_off = 0usize;
-        let mut m_off = 0usize;
         for img in images {
             let np = img.num_patches();
             let (mh, mw) = img.merged_grid(cfg.spatial_merge_size);
-            let nm = mh * mw;
             patch_segs.push((p_off, p_off + np));
-            merged_segs.push((m_off, m_off + nm));
             for r in 0..img.grid_h {
                 for c in 0..img.grid_w {
                     pos_hw.push(r as u32);
@@ -1249,7 +1585,6 @@ impl MistralEmbedModel {
             }
             packed_patches.extend_from_slice(&img.patches_bf16);
             p_off += np;
-            m_off += nm;
         }
 
         let bq =
@@ -1257,7 +1592,6 @@ impl MistralEmbedModel {
         let tiles_u32 = k::build_attention_tiles(&patch_segs, bq);
         let num_tiles = tiles_u32.len() / 4;
 
-        sc.ensure_vision(&self.ctx, cfg, total_patches)?;
         sc.ensure_tiles(&self.ctx, num_tiles)?;
 
         let vis_in = sc.vis_in.as_ref().context("vis_in")?;
@@ -1270,7 +1604,8 @@ impl MistralEmbedModel {
         let pos_buf = sc.vis_pos_hw.as_ref().context("vis_pos_hw")?;
         let tiles_buf = sc.tiles_buf.as_ref().context("tiles_buf")?;
         let unfold = sc.vis_unfold.as_ref().context("vis_unfold")?;
-        let merged = sc.vis_merged.as_ref().context("vis_merged")?;
+        let merged_full = sc.vis_merged.as_ref().context("vis_merged")?;
+        let merged = merged_full.view(merged_row_offset * vh, &[total_merged, vh])?;
         let meta_buf = sc.vis_meta.as_ref().context("vis_meta")?;
 
         vis_in
@@ -1292,8 +1627,7 @@ impl MistralEmbedModel {
 
         // 1. patch_conv GEMM: [total_patches, 640] @ [1024, 640]^T -> [total_patches, 1024].
         if let Some(ln_pre) = &self.ln_pre {
-            k::linear_bf16(
-                &self.ctx,
+            self.run_linear_w(
                 &pass,
                 vis_in,
                 &self.patch_conv_w,
@@ -1314,8 +1648,7 @@ impl MistralEmbedModel {
                 eps,
             )?;
         } else {
-            k::linear_bf16(
-                &self.ctx,
+            self.run_linear_w(
                 &pass,
                 vis_in,
                 &self.patch_conv_w,
@@ -1327,125 +1660,162 @@ impl MistralEmbedModel {
             )?;
         }
 
-        // 2. 24 Vision Transformer layers.
-        for (li, layer) in self.vision_layers.iter().enumerate() {
-            if li == 0 {
-                k::rmsnorm_bf16(
+        // 2. 24 Vision Transformer layers (fused single-chunk ANE fast path when eligible).
+        #[cfg(target_os = "linux")]
+        let ran_fused_ane = if use_ane
+            && let Some(ane) = self.ane.as_ref()
+            && self.can_use_fused_ane_stack(
+                &ane.vision_layers,
+                total_patches,
+                ane.vision_chunk_m,
+            ) {
+            pass = self.run_swiglu_stack_ane_fused(
+                pass,
+                &mut ring,
+                &self.vision_layers,
+                &ane.vision_layers,
+                x,
+                qkv,
+                attn,
+                pos_buf,
+                tiles_buf,
+                num_tiles,
+                total_patches,
+                vh,
+                heads,
+                cfg.vision_head_dim,
+                cfg.vision_rope_theta,
+                eps,
+                true,  // 2D RoPE
+                false, // bidirectional
+            )?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ran_fused_ane = false;
+
+        if !ran_fused_ane {
+            for (li, layer) in self.vision_layers.iter().enumerate() {
+                if li == 0 {
+                    k::rmsnorm_bf16(
+                        &self.ctx,
+                        &pass,
+                        x,
+                        &layer.in_norm,
+                        x_norm,
+                        total_patches,
+                        vh,
+                        eps,
+                    )?;
+                } else {
+                    k::add_rmsnorm_bf16(
+                        &self.ctx,
+                        &pass,
+                        x,
+                        attn,
+                        &layer.in_norm,
+                        x_norm,
+                        total_patches,
+                        vh,
+                        eps,
+                    )?;
+                }
+
+                pass = self.run_proj(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
+                    ProjSlot::Qkv,
+                    x_norm,
+                    &layer.qkv,
+                    None,
+                    qkv,
+                    total_patches,
+                    3 * vh,
+                    vh,
+                )?;
+
+                k::rope_2d_qkv_bf16(
                     &self.ctx,
                     &pass,
-                    x,
-                    &layer.in_norm,
+                    qkv,
+                    pos_buf,
+                    total_patches,
+                    vh,
+                    cfg.vision_head_dim,
+                    cfg.vision_rope_theta,
+                )?;
+                k::attention_d128(
+                    &self.ctx, &pass, qkv, attn, tiles_buf, num_tiles, heads, false,
+                )?;
+
+                pass = self.run_proj(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
+                    ProjSlot::O,
+                    attn,
+                    &layer.o,
+                    None,
                     x_norm,
                     total_patches,
                     vh,
-                    eps,
+                    vh,
                 )?;
-            } else {
+
                 k::add_rmsnorm_bf16(
                     &self.ctx,
                     &pass,
                     x,
-                    attn,
-                    &layer.in_norm,
                     x_norm,
+                    &layer.post_norm,
+                    attn,
                     total_patches,
                     vh,
                     eps,
                 )?;
+
+                pass = self.run_swiglu_ffn(
+                    pass,
+                    #[cfg(target_os = "linux")]
+                    &mut ring,
+                    #[cfg(target_os = "linux")]
+                    if use_ane {
+                        self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
+                    } else {
+                        None
+                    },
+                    #[cfg(target_os = "linux")]
+                    self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
+                    attn,
+                    x_norm,
+                    &layer.gate_up,
+                    &layer.down,
+                    gu,
+                    act,
+                    total_patches,
+                    vh,
+                    vff,
+                )?;
             }
-
-            pass = self.run_proj(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
-                ProjSlot::Qkv,
-                x_norm,
-                &layer.qkv,
-                None,
-                qkv,
-                total_patches,
-                3 * vh,
-                vh,
-            )?;
-
-            k::rope_2d_qkv_bf16(
-                &self.ctx,
-                &pass,
-                qkv,
-                pos_buf,
-                total_patches,
-                vh,
-                cfg.vision_head_dim,
-                cfg.vision_rope_theta,
-            )?;
-            k::attention_d128(
-                &self.ctx, &pass, qkv, attn, tiles_buf, num_tiles, heads, false,
-            )?;
-
-            pass = self.run_proj(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
-                ProjSlot::O,
-                attn,
-                &layer.o,
-                None,
-                x_norm,
-                total_patches,
-                vh,
-                vh,
-            )?;
-
-            k::add_rmsnorm_bf16(
-                &self.ctx,
-                &pass,
-                x,
-                x_norm,
-                &layer.post_norm,
-                attn,
-                total_patches,
-                vh,
-                eps,
-            )?;
-
-            pass = self.run_swiglu_ffn(
-                pass,
-                #[cfg(target_os = "linux")]
-                &mut ring,
-                #[cfg(target_os = "linux")]
-                if use_ane {
-                    self.ane.as_ref().and_then(|a| a.vision_layers[li].as_ref())
-                } else {
-                    None
-                },
-                #[cfg(target_os = "linux")]
-                self.ane.as_ref().map_or(0, |a| a.vision_chunk_m),
-                attn,
-                x_norm,
-                &layer.gate_up,
-                &layer.down,
-                gu,
-                act,
-                total_patches,
-                vh,
-                vff,
-            )?;
         }
 
         // 3. Final residual add + pre_mm_projector_norm -> 2x2 unfold -> patch_merger GEMM.
@@ -1469,13 +1839,12 @@ impl MistralEmbedModel {
             total_merged,
             vh,
         )?;
-        k::linear_bf16(
-            &self.ctx,
+        self.run_linear_w(
             &pass,
             unfold,
             &self.patch_merger_w,
             None,
-            merged,
+            &merged,
             total_merged,
             vh,
             4 * vh,
@@ -1485,7 +1854,212 @@ impl MistralEmbedModel {
         let out_pass = (pass, ring);
         #[cfg(not(target_os = "linux"))]
         let out_pass = pass;
-        Ok((out_pass, merged_segs, total_merged))
+        Ok(out_pass)
+    }
+
+    /// Checks whether every layer in `ane_layers` has full zero-copy `DmaBufSync`
+    /// QKV, O, and SwiGLU programs and `total_tokens` fits in a single ANE chunk.
+    #[cfg(target_os = "linux")]
+    fn can_use_fused_ane_stack(
+        &self,
+        ane_layers: &[Option<RefCell<super::ane::AneLayerBlock>>],
+        total_tokens: usize,
+        chunk_m: usize,
+    ) -> bool {
+        if total_tokens == 0 || total_tokens > chunk_m || ane_layers.is_empty() {
+            return false;
+        }
+        ane_layers.iter().all(|slot| {
+            let Some(cell) = slot else { return false };
+            let b = cell.borrow();
+            b.qkv.as_ref().is_some_and(|p| p.is_dmabuf_sync())
+                && b.o.as_ref().is_some_and(|p| p.is_dmabuf_sync())
+                && b.ffn.as_ref().is_some_and(|p| p.is_dmabuf_sync())
+        })
+    }
+
+    /// Runs an entire SwiGLU transformer stack (vision or text) on H16 ANE using
+    /// fused GPU<->ANE bridge kernels (`rmsnorm_to_ane_f16`, `ane_unpack_qkv_rope`,
+    /// `ane_add_rmsnorm_to_ane_f16`) so `QKV -> RoPE`, `O -> add_rmsnorm -> FFN`,
+    /// and `FFN -> add_rmsnorm -> next QKV` incur zero intermediate BF16 round-trips.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_swiglu_stack_ane_fused<'a>(
+        &'a self,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        layers: &[SwiGluBlockW],
+        ane_layers: &'a [Option<RefCell<super::ane::AneLayerBlock>>],
+        x: &Tensor,
+        qkv_buf: &Tensor,
+        attn: &Tensor,
+        pos_buf: &Tensor,
+        tiles_buf: &Tensor,
+        num_tiles: usize,
+        total_tokens: usize,
+        h: usize,
+        heads: usize,
+        head_dim: usize,
+        theta: f32,
+        eps: f32,
+        is_2d: bool,
+        is_causal: bool,
+    ) -> Result<ComputePass<'a>> {
+        let num_layers = layers.len();
+
+        // Prime layer 0's QKV ANE input surface with fused rmsnorm_to_ane_f16.
+        {
+            let mut b0 = ane_layers[0]
+                .as_ref()
+                .context("missing layer 0 ANE block")?
+                .borrow_mut();
+            let qkv0 = b0.qkv.as_mut().context("missing layer 0 QKV ANE")?;
+            let (in_buf, in_stride) = qkv0.acquire_dmabuf_input(&pass)?;
+            k::rmsnorm_to_ane_f16(
+                &self.ctx,
+                &pass,
+                x,
+                &layers[0].in_norm,
+                in_buf,
+                in_stride,
+                0,
+                total_tokens,
+                h,
+                eps,
+            )?;
+        }
+
+        for li in 0..num_layers {
+            let mut blk =
+                ane_layers[li].as_ref().context("missing ANE block")?.borrow_mut();
+            let super::ane::AneLayerBlock { qkv, o, ffn } = &mut *blk;
+            let qkv_prog = qkv.as_mut().context("missing QKV ANE")?;
+            let o_prog = o.as_mut().context("missing O ANE")?;
+            let ffn_prog = ffn.as_mut().context("missing FFN ANE")?;
+
+            // 1. Launch ANE QKV -> fused unpack + RoPE -> attention -> pack O.
+            let (p_qkv, qkv_out, qkv_out_stride) =
+                qkv_prog.launch_dmabuf_sync(&self.ctx, pass, ring, |c| c.begin())?;
+            k::ane_unpack_qkv_rope(
+                &self.ctx,
+                &p_qkv,
+                qkv_out,
+                qkv_out_stride,
+                qkv_buf,
+                pos_buf,
+                0,
+                total_tokens,
+                h,
+                head_dim,
+                theta,
+                is_2d,
+            )?;
+            qkv_prog.release_dmabuf_output(&p_qkv)?;
+            k::attention_d128(
+                &self.ctx, &p_qkv, qkv_buf, attn, tiles_buf, num_tiles, heads,
+                is_causal,
+            )?;
+            let (o_in, o_in_stride) = o_prog.acquire_dmabuf_input(&p_qkv)?;
+            k::ane_pack_bf16_to_f16(
+                &self.ctx,
+                &p_qkv,
+                attn,
+                o_in,
+                0,
+                total_tokens,
+                h,
+                o_in_stride,
+            )?;
+
+            // 2. Launch ANE O -> fused unpack(O) + add_rmsnorm(x) + pack(FFN).
+            let (p_o, o_out, o_out_stride) =
+                o_prog.launch_dmabuf_sync(&self.ctx, p_qkv, ring, |c| c.begin())?;
+            let (ffn_in, ffn_in_stride) = ffn_prog.acquire_dmabuf_input(&p_o)?;
+            k::ane_add_rmsnorm_to_ane_f16(
+                &self.ctx,
+                &p_o,
+                x,
+                o_out,
+                o_out_stride,
+                &layers[li].post_norm,
+                ffn_in,
+                ffn_in_stride,
+                0,
+                total_tokens,
+                h,
+                eps,
+            )?;
+            o_prog.release_dmabuf_output(&p_o)?;
+
+            // 3. Launch ANE SwiGLU FFN -> fused bridge to next layer's QKV (or final unpack).
+            let (p_ffn, ffn_out, ffn_out_stride) =
+                ffn_prog.launch_dmabuf_sync(&self.ctx, p_o, ring, |c| c.begin())?;
+            if li + 1 < num_layers {
+                let mut next_blk = ane_layers[li + 1]
+                    .as_ref()
+                    .context("missing next ANE block")?
+                    .borrow_mut();
+                let next_qkv = next_blk.qkv.as_mut().context("missing next QKV ANE")?;
+                let (nq_in, nq_stride) = next_qkv.acquire_dmabuf_input(&p_ffn)?;
+                k::ane_add_rmsnorm_to_ane_f16(
+                    &self.ctx,
+                    &p_ffn,
+                    x,
+                    ffn_out,
+                    ffn_out_stride,
+                    &layers[li + 1].in_norm,
+                    nq_in,
+                    nq_stride,
+                    0,
+                    total_tokens,
+                    h,
+                    eps,
+                )?;
+            } else {
+                k::ane_unpack_f16_to_bf16(
+                    &self.ctx,
+                    &p_ffn,
+                    ffn_out,
+                    ffn_out_stride,
+                    attn,
+                    0,
+                    total_tokens,
+                    h,
+                )?;
+            }
+            ffn_prog.release_dmabuf_output(&p_ffn)?;
+            pass = p_ffn;
+        }
+        Ok(pass)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linear_w(
+        &self,
+        pass: &ComputePass<'_>,
+        input: &Tensor,
+        weight: &LinearWeight,
+        bias: Option<&Tensor>,
+        output: &Tensor,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        match weight {
+            LinearWeight::Bf16(w) => {
+                k::linear_bf16(&self.ctx, pass, input, w, bias, output, m, n, k)
+            }
+            LinearWeight::Q8_32 { q, s } => {
+                k::linear_q8(&self.ctx, pass, input, q, s, bias, output, m, n, k)
+            }
+            LinearWeight::Hybrid { bf16, q, s } => {
+                if m <= k::GEMV_MAX_M {
+                    k::linear_q8(&self.ctx, pass, input, q, s, bias, output, m, n, k)
+                } else {
+                    k::linear_bf16(&self.ctx, pass, input, bf16, bias, output, m, n, k)
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1499,7 +2073,7 @@ impl MistralEmbedModel {
         #[cfg(target_os = "linux")] chunk_m: usize,
         slot: ProjSlot,
         input: &Tensor,
-        weight: &Tensor,
+        weight: &LinearWeight,
         bias: Option<&Tensor>,
         output: &Tensor,
         m: usize,
@@ -1519,7 +2093,7 @@ impl MistralEmbedModel {
             }
         }
         let _ = slot;
-        k::linear_bf16(&self.ctx, &pass, input, weight, bias, output, m, n, k)?;
+        self.run_linear_w(&pass, input, weight, bias, output, m, n, k)?;
         Ok(pass)
     }
 
@@ -1536,8 +2110,8 @@ impl MistralEmbedModel {
         #[cfg(target_os = "linux")] chunk_m: usize,
         io: &Tensor,
         tmp_out: &Tensor,
-        gate_up_w: &Tensor,
-        down_w: &Tensor,
+        gate_up_w: &LinearWeight,
+        down_w: &LinearWeight,
         gu_buf: &Tensor,
         act_buf: &Tensor,
         m: usize,
@@ -1554,9 +2128,9 @@ impl MistralEmbedModel {
             }
         }
         let _ = tmp_out;
-        k::linear_bf16(&self.ctx, &pass, io, gate_up_w, None, gu_buf, m, 2 * ff, h)?;
+        self.run_linear_w(&pass, io, gate_up_w, None, gu_buf, m, 2 * ff, h)?;
         k::silu_mul_gu_bf16(&self.ctx, &pass, gu_buf, act_buf, m, ff)?;
-        k::linear_bf16(&self.ctx, &pass, act_buf, down_w, None, io, m, h, ff)?;
+        self.run_linear_w(&pass, act_buf, down_w, None, io, m, h, ff)?;
         Ok(pass)
     }
 }

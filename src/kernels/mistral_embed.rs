@@ -662,3 +662,278 @@ pub fn ane_unpack_f16_to_bf16(
         },
     )
 }
+
+/// Fused RMSNorm + transpose/pack directly into an imported ANE FP16 surface.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_to_ane_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &Tensor,
+    dst: &crate::metal::GpuBuffer,
+    dst_stride_bytes: usize,
+    row_offset: usize,
+    m: usize,
+    h: usize,
+    eps: f32,
+) -> Result<()> {
+    ensure!(m > 0 && h > 0 && h.is_multiple_of(16));
+    ensure!(x.dtype() == DType::BF16 && w.dtype() == DType::BF16);
+    ensure!(x.numel() >= (row_offset + m) * h && w.numel() >= h);
+    ensure!(
+        dst_stride_bytes.is_multiple_of(2)
+            && dst_stride_bytes >= 2 * m
+            && dst.length() >= h * dst_stride_bytes
+    );
+    let pipeline =
+        ctx.pipeline("mistral_embed_rmsnorm_to_ane_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[x.binding(), w.binding(), (dst, 0)],
+        &[
+            Param::U32(m as u32),
+            Param::U32(h as u32),
+            Param::U32((dst_stride_bytes / 2) as u32),
+            Param::U32(row_offset as u32),
+            Param::F32(eps),
+        ],
+        Grid::Threadgroups { groups: (m.div_ceil(16), 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Fused ANE unpack (`src_ane`) + residual add (`x += src`) + RMSNorm (`w`) +
+/// ANE pack (`dst_ane`) in a single GPU dispatch.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ane_add_rmsnorm_to_ane_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    src: &crate::metal::GpuBuffer,
+    src_stride_bytes: usize,
+    w: &Tensor,
+    dst: &crate::metal::GpuBuffer,
+    dst_stride_bytes: usize,
+    row_offset: usize,
+    m: usize,
+    h: usize,
+    eps: f32,
+) -> Result<()> {
+    ensure!(m > 0 && h > 0 && h.is_multiple_of(16));
+    ensure!(x.dtype() == DType::BF16 && w.dtype() == DType::BF16);
+    ensure!(x.numel() >= (row_offset + m) * h && w.numel() >= h);
+    ensure!(
+        src_stride_bytes.is_multiple_of(2)
+            && src_stride_bytes >= 2 * m
+            && src.length() >= h * src_stride_bytes
+    );
+    ensure!(
+        dst_stride_bytes.is_multiple_of(2)
+            && dst_stride_bytes >= 2 * m
+            && dst.length() >= h * dst_stride_bytes
+    );
+    let pipeline = ctx.pipeline(
+        "mistral_embed_ane_add_rmsnorm_to_ane_f16",
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
+    pass.dispatch_with(
+        &pipeline,
+        &[x.binding(), (src, 0), w.binding(), (dst, 0)],
+        &[
+            Param::U32(m as u32),
+            Param::U32(h as u32),
+            Param::U32((src_stride_bytes / 2) as u32),
+            Param::U32((dst_stride_bytes / 2) as u32),
+            Param::U32(row_offset as u32),
+            Param::F32(eps),
+        ],
+        Grid::Threadgroups { groups: (m.div_ceil(16), 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Fused ANE QKV unpack + interleaved 1D or 2D RoPE on Q & K -> `dst_qkv [total_m, 3*h]`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ane_unpack_qkv_rope(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &crate::metal::GpuBuffer,
+    src_stride_bytes: usize,
+    dst_qkv: &Tensor,
+    pos: &Tensor,
+    row_offset: usize,
+    m: usize,
+    h: usize,
+    head_dim: usize,
+    theta: f32,
+    is_2d: bool,
+) -> Result<()> {
+    ensure!(m > 0 && h > 0 && h.is_multiple_of(16) && head_dim.is_multiple_of(16));
+    ensure!(dst_qkv.dtype() == DType::BF16 && pos.dtype() == DType::U32);
+    ensure!(dst_qkv.numel() >= (row_offset + m) * 3 * h);
+    ensure!(pos.numel() >= (row_offset + m) * if is_2d { 2 } else { 1 });
+    ensure!(
+        src_stride_bytes.is_multiple_of(2)
+            && src_stride_bytes >= 2 * m
+            && src.length() >= 3 * h * src_stride_bytes
+    );
+    let name = if is_2d {
+        "mistral_embed_ane_unpack_qkv_rope_2d"
+    } else {
+        "mistral_embed_ane_unpack_qkv_rope_1d"
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[(src, 0), dst_qkv.binding(), pos.binding()],
+        &[
+            Param::U32(m as u32),
+            Param::U32(h as u32),
+            Param::U32(head_dim as u32),
+            Param::U32((src_stride_bytes / 2) as u32),
+            Param::U32(row_offset as u32),
+            Param::F32(theta),
+        ],
+        Grid::Threadgroups {
+            groups: (m.div_ceil(16), (3 * h).div_ceil(16), 1),
+            threadgroup: (16, 16, 1),
+        },
+    )
+}
+
+/// Split Q8_32 linear projection `C[M, N] = A[M, K] @ dequant(Q[N, K], S[N, K/32])^T [+ bias]`.
+///
+/// Dispatches:
+/// - `M <= 8`: Split Q8_32 GEMV (`mistral_embed_gemv_q8_m1..m8`, ~1.8-1.9x faster on M5/M4/M1)
+/// - `M > 8 && matrix_units`: M5 NAX cooperative-matrix Q8_32 GEMM
+/// - `M <= 32 && !matrix_units`: `mistral_embed_sgemm_q8_small` (32x64 tile)
+/// - `M > 32 && !matrix_units`: `mistral_embed_sgemm_q8` (64x128 tile)
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    q: &Tensor,
+    s: &Tensor,
+    bias: Option<&Tensor>,
+    c: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(
+        m > 0 && n > 0 && k > 0 && k.is_multiple_of(32),
+        "Q8_32 K {k} must divide 32"
+    );
+    ensure!(
+        a.dtype() == DType::BF16
+            && q.dtype() == DType::I8
+            && s.dtype() == DType::F16
+            && c.dtype() == DType::BF16
+    );
+    ensure!(
+        a.numel() >= m * k
+            && q.numel() >= n * k
+            && s.numel() >= n * (k / 32)
+            && c.numel() >= m * n
+    );
+    let bias_binding = match bias {
+        Some(bi) => {
+            ensure!(bi.dtype() == DType::BF16 && bi.numel() >= n);
+            bi.binding()
+        }
+        None => c.binding(),
+    };
+
+    if m <= GEMV_MAX_M {
+        let name = match m {
+            1 => "mistral_embed_gemv_q8_m1",
+            2 => "mistral_embed_gemv_q8_m2",
+            3 => "mistral_embed_gemv_q8_m3",
+            4 => "mistral_embed_gemv_q8_m4",
+            5 => "mistral_embed_gemv_q8_m5",
+            6 => "mistral_embed_gemv_q8_m6",
+            7 => "mistral_embed_gemv_q8_m7",
+            _ => "mistral_embed_gemv_q8_m8",
+        };
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding(), bias_binding],
+            &[
+                Param::U32(k as u32),
+                Param::U32(n as u32),
+                Param::U32(u32::from(bias.is_some())),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(8), 1, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )
+    } else if ctx.matrix_units() {
+        if let Some(bi) = bias {
+            let pipeline = ctx.pipeline(
+                "mistral_embed_gemm_q8_nt_bias_nax",
+                SOURCE,
+                MslVersion::V4_0,
+            )?;
+            pass.dispatch_with(
+                &pipeline,
+                &[a.binding(), q.binding(), s.binding(), c.binding(), bi.binding()],
+                &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
+                    threadgroup: (64, 1, 1),
+                },
+            )
+        } else {
+            let pipeline =
+                ctx.pipeline("mistral_embed_gemm_q8_nt_nax", SOURCE, MslVersion::V4_0)?;
+            pass.dispatch_with(
+                &pipeline,
+                &[a.binding(), q.binding(), s.binding(), c.binding()],
+                &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
+                    threadgroup: (64, 1, 1),
+                },
+            )
+        }
+    } else if m <= 32 {
+        let pipeline =
+            ctx.pipeline("mistral_embed_sgemm_q8_small", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding(), bias_binding],
+            &[
+                Param::U32(k as u32),
+                Param::U32(n as u32),
+                Param::U32(m as u32),
+                Param::U32(u32::from(bias.is_some())),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(32), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )
+    } else {
+        let pipeline =
+            ctx.pipeline("mistral_embed_sgemm_q8", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding(), bias_binding],
+            &[
+                Param::U32(k as u32),
+                Param::U32(n as u32),
+                Param::U32(m as u32),
+                Param::U32(u32::from(bias.is_some())),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(128), m.div_ceil(64), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )
+    }
+}

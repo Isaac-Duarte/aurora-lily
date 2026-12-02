@@ -788,6 +788,88 @@ impl AneLinear {
         }
         Ok(pass)
     }
+
+    /// Acquires the ANE input `dma-buf` surface on `pass` (if currently owned by
+    /// the foreign ANE queue) and returns `(in_gpu, in_stride_bytes)` so a caller
+    /// can write directly into it with a fused GPU kernel (e.g. `rmsnorm_to_ane_f16`).
+    pub fn acquire_dmabuf_input<'a>(
+        &mut self,
+        pass: &ComputePass<'a>,
+    ) -> Result<(&crate::metal::GpuBuffer, usize)> {
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, in_foreign, .. } => {
+                if *in_foreign {
+                    pass.external_buffer_acquire(in_gpu)?;
+                }
+                Ok((in_gpu, self.in_stride))
+            }
+            AneLinearBackend::MmapInPlace { .. } => {
+                bail!("acquire_dmabuf_input requires DmaBufSync backend")
+            }
+        }
+    }
+
+    /// Releases the ANE input surface, commits `pass` with `sem_gpu_to_ane`,
+    /// runs `H16_EXEC_SYNC`, imports the ANE completion fence, opens a new GPU
+    /// pass waiting on it, and acquires `out_gpu` so a caller can consume the
+    /// output directly with a fused GPU kernel.
+    pub fn launch_dmabuf_sync<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+    ) -> Result<(ComputePass<'a>, &crate::metal::GpuBuffer, usize)> {
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync {
+                in_gpu,
+                out_gpu,
+                sem_gpu_to_ane,
+                sem_ane_to_gpu,
+                in_foreign,
+            } => {
+                pass.external_buffer_release(in_gpu)?;
+                pass.signal_external_semaphore(sem_gpu_to_ane)?;
+                let pending = pass.commit()?;
+                *in_foreign = true;
+                pending.wait_submitted()?;
+                let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                let out_fd = self
+                    .prog
+                    .exec_sync(in_fd.as_ref(), true)?
+                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
+                let out_fd =
+                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                ring.push(pending)?;
+
+                let next = begin_pass(ctx)?;
+                next.wait_external_semaphore(sem_ane_to_gpu)?;
+                next.external_buffer_acquire(out_gpu)?;
+                Ok((next, out_gpu, self.out_stride))
+            }
+            AneLinearBackend::MmapInPlace { .. } => {
+                bail!("launch_dmabuf_sync requires DmaBufSync backend")
+            }
+        }
+    }
+
+    /// Releases the ANE output `dma-buf` surface back to the foreign queue and
+    /// inserts a compute memory barrier.
+    pub fn release_dmabuf_output(&self, pass: &ComputePass<'_>) -> Result<()> {
+        match &self.backend {
+            AneLinearBackend::DmaBufSync { out_gpu, .. } => {
+                pass.external_buffer_release(out_gpu)?;
+                pass.memory_barrier()?;
+                Ok(())
+            }
+            AneLinearBackend::MmapInPlace { .. } => {
+                bail!("release_dmabuf_output requires DmaBufSync backend")
+            }
+        }
+    }
 }
 
 fn read_tensor_f32_prefix(t: &Tensor, len: usize) -> Result<Vec<f32>> {

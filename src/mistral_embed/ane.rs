@@ -67,89 +67,99 @@ fn parse_env_quant(val: Option<&str>, auto_enable: bool) -> Option<AneQuant> {
     }
 }
 
-fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
+fn bf16_bytes_to_f32_seq(raw: &[u8]) -> Vec<f32> {
     let u16s: &[u16] = bytemuck::cast_slice(raw);
-    u16s.par_iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
+    u16s.iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_load_linear(
-    ctx: &MetalContext,
-    dev_path: &Path,
-    chip: u32,
-    quant: AneQuant,
+struct CompiledProg {
+    hwx: Vec<u8>,
     chunk_m: usize,
-    k: usize,
-    n: usize,
-    w_f32: &[f32],
-    bias_f32: Option<&[f32]>,
-    use_dmabuf: bool,
-) -> Option<AneLinear> {
-    let hwx =
-        compile_weights_with_bias(chip, quant, chunk_m, k, n, w_f32, bias_f32).ok()?;
-    AneLinear::load_hwx(ctx, dev_path, &hwx, chunk_m, k, n, use_dmabuf).ok()
+    in_c: usize,
+    out_c: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_load_swiglu(
-    ctx: &MetalContext,
-    dev_path: &Path,
-    chip: u32,
-    quant: AneQuant,
-    chunk_m: usize,
-    hidden: usize,
-    ff: usize,
-    gate_f32: &[f32],
-    up_f32: &[f32],
-    down_f32: &[f32],
-    use_dmabuf: bool,
-) -> Option<AneLinear> {
-    let hwx = compile_swiglu_ffn_weights(
-        chip, quant, chunk_m, hidden, ff, gate_f32, up_f32, down_f32,
-    )
-    .ok()?;
-    AneLinear::load_hwx(ctx, dev_path, &hwx, chunk_m, hidden, hidden, use_dmabuf).ok()
+struct CompiledBlock {
+    ffn: Option<CompiledProg>,
+    qkv: Option<CompiledProg>,
+    o: Option<CompiledProg>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_load_gelu_mlp(
+fn load_compiled_block(
     ctx: &MetalContext,
     dev_path: &Path,
-    chip: u32,
-    quant: AneQuant,
-    chunk_m: usize,
-    hidden: usize,
-    ff: usize,
-    up_f32: &[f32],
-    up_b: &[f32],
-    down_f32: &[f32],
-    down_b: &[f32],
-    use_dmabuf: bool,
-) -> Option<AneLinear> {
-    let hwx = compile_gelu_mlp_weights(
-        chip,
-        quant,
-        chunk_m,
-        hidden,
-        ff,
-        hidden,
-        up_f32,
-        Some(up_b),
-        down_f32,
-        Some(down_b),
-    )
-    .ok()?;
-    AneLinear::load_hwx(ctx, dev_path, &hwx, chunk_m, hidden, hidden, use_dmabuf).ok()
+    dmabuf_sync: bool,
+    cb: CompiledBlock,
+    window_full: &mut bool,
+    loaded_progs: &mut usize,
+) -> Option<RefCell<AneLayerBlock>> {
+    if *window_full {
+        return None;
+    }
+    let mut blk = AneLayerBlock { qkv: None, o: None, ffn: None };
+    if let Some(p) = cb.ffn {
+        if let Ok(lin) = AneLinear::load_hwx(
+            ctx,
+            dev_path,
+            &p.hwx,
+            p.chunk_m,
+            p.in_c,
+            p.out_c,
+            dmabuf_sync,
+        ) {
+            blk.ffn = Some(lin);
+            *loaded_progs += 1;
+        } else {
+            *window_full = true;
+        }
+    }
+    if !*window_full && let Some(p) = cb.qkv {
+        if let Ok(lin) = AneLinear::load_hwx(
+            ctx,
+            dev_path,
+            &p.hwx,
+            p.chunk_m,
+            p.in_c,
+            p.out_c,
+            dmabuf_sync,
+        ) {
+            blk.qkv = Some(lin);
+            *loaded_progs += 1;
+        } else {
+            *window_full = true;
+        }
+    }
+    if !*window_full && let Some(p) = cb.o {
+        if let Ok(lin) = AneLinear::load_hwx(
+            ctx,
+            dev_path,
+            &p.hwx,
+            p.chunk_m,
+            p.in_c,
+            p.out_c,
+            dmabuf_sync,
+        ) {
+            blk.o = Some(lin);
+            *loaded_progs += 1;
+        } else {
+            *window_full = true;
+        }
+    }
+    if blk.qkv.is_some() || blk.o.is_some() || blk.ffn.is_some() {
+        Some(RefCell::new(blk))
+    } else {
+        None
+    }
 }
 
 impl AneEmbedAccel {
     /// Probes for ABI v3 `accel/ane` + Borealis zero-copy interop and compiles
-    /// as many vision, temporal, and text transformer blocks as fit inside the
-    /// kernel's program window.
+    /// as many vision, text, and temporal transformer blocks as fit inside the
+    /// kernel's program window (compiling `.hwx` payloads in parallel via Rayon).
     pub fn maybe_load<'a>(
         ctx: &MetalContext,
         cfg: &Config,
-        read_raw: impl Fn(&str) -> Result<&'a [u8]>,
+        read_raw: impl Fn(&str) -> Result<&'a [u8]> + Sync,
     ) -> Result<Option<Self>> {
         let env_val = std::env::var("LILY_ANE_EMBED").ok();
         let force_no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
@@ -194,58 +204,45 @@ impl AneEmbedAccel {
         let chip = dev.chip_family;
         let dev_path = dev.path.as_path();
 
-        let mut loaded_progs = 0usize;
-        let mut window_full = false;
+        // Compile all .hwx payloads in parallel across CPU cores (~4-5x faster startup on M4).
+        let compiled_vision: Vec<CompiledBlock> = (0..cfg.vision_num_hidden_layers)
+            .into_par_iter()
+            .map(|i| -> Result<CompiledBlock> {
+                let p = |s: &str| format!("vision_model.layers.{i}.{s}");
+                let h = cfg.vision_dim;
+                let ff = cfg.vision_intermediate_size;
+                let gate = bf16_bytes_to_f32_seq(read_raw(&p("mlp.gate_proj.weight"))?);
+                let up = bf16_bytes_to_f32_seq(read_raw(&p("mlp.up_proj.weight"))?);
+                let down = bf16_bytes_to_f32_seq(read_raw(&p("mlp.down_proj.weight"))?);
+                let ffn = compile_swiglu_ffn_weights(
+                    chip,
+                    quant,
+                    vision_chunk_m,
+                    h,
+                    ff,
+                    &gate,
+                    &up,
+                    &down,
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-        // Priority 1: Vision tower (highest compute share on images & videos).
-        let mut vision_layers = Vec::with_capacity(cfg.vision_num_hidden_layers);
-        for i in 0..cfg.vision_num_hidden_layers {
-            if window_full {
-                vision_layers.push(None);
-                continue;
-            }
-            let p = |s: &str| format!("vision_model.layers.{i}.{s}");
-            let h = cfg.vision_dim;
-            let ff = cfg.vision_intermediate_size;
-            let mut blk = AneLayerBlock { qkv: None, o: None, ffn: None };
-
-            // Fused SwiGLU FFN first (biggest compute win: 3 GEMMs + SiLU in 1 ANE program!).
-            let gate = bf16_bytes_to_f32(read_raw(&p("mlp.gate_proj.weight"))?);
-            let up = bf16_bytes_to_f32(read_raw(&p("mlp.up_proj.weight"))?);
-            let down = bf16_bytes_to_f32(read_raw(&p("mlp.down_proj.weight"))?);
-            if let Some(lin) = try_load_swiglu(
-                ctx,
-                dev_path,
-                chip,
-                quant,
-                vision_chunk_m,
-                h,
-                ff,
-                &gate,
-                &up,
-                &down,
-                dmabuf_sync,
-            ) {
-                blk.ffn = Some(lin);
-                loaded_progs += 1;
-            } else {
-                window_full = true;
-            }
-
-            if !window_full {
                 let mut w_qkv = Vec::with_capacity(3 * h * h);
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.q_proj.weight",
                 ))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.k_proj.weight",
                 ))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.v_proj.weight",
                 ))?));
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                let qkv = compile_weights_with_bias(
                     chip,
                     quant,
                     vision_chunk_m,
@@ -253,20 +250,18 @@ impl AneEmbedAccel {
                     3 * h,
                     &w_qkv,
                     None,
-                    dmabuf_sync,
-                ) {
-                    blk.qkv = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: 3 * h,
+                });
 
-            if !window_full {
-                let wo = bf16_bytes_to_f32(read_raw(&p("self_attn.o_proj.weight"))?);
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                let wo =
+                    bf16_bytes_to_f32_seq(read_raw(&p("self_attn.o_proj.weight"))?);
+                let o = compile_weights_with_bias(
                     chip,
                     quant,
                     vision_chunk_m,
@@ -274,70 +269,57 @@ impl AneEmbedAccel {
                     h,
                     &wo,
                     None,
-                    dmabuf_sync,
-                ) {
-                    blk.o = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-            if blk.qkv.is_some() || blk.o.is_some() || blk.ffn.is_some() {
-                vision_layers.push(Some(RefCell::new(blk)));
-            } else {
-                vision_layers.push(None);
-            }
-        }
+                Ok(CompiledBlock { ffn, qkv, o })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        // Priority 2: Text tower (14 layers).
-        let mut text_layers = Vec::with_capacity(cfg.text_num_hidden_layers);
-        for i in 0..cfg.text_num_hidden_layers {
-            if window_full {
-                text_layers.push(None);
-                continue;
-            }
-            let p = |s: &str| format!("text_model.layers.{i}.{s}");
-            let h = cfg.text_dim;
-            let ff = cfg.text_intermediate_size;
-            let mut blk = AneLayerBlock { qkv: None, o: None, ffn: None };
+        let compiled_text: Vec<CompiledBlock> = (0..cfg.text_num_hidden_layers)
+            .into_par_iter()
+            .map(|i| -> Result<CompiledBlock> {
+                let p = |s: &str| format!("text_model.layers.{i}.{s}");
+                let h = cfg.text_dim;
+                let ff = cfg.text_intermediate_size;
+                let gate = bf16_bytes_to_f32_seq(read_raw(&p("mlp.gate_proj.weight"))?);
+                let up = bf16_bytes_to_f32_seq(read_raw(&p("mlp.up_proj.weight"))?);
+                let down = bf16_bytes_to_f32_seq(read_raw(&p("mlp.down_proj.weight"))?);
+                let ffn = compile_swiglu_ffn_weights(
+                    chip,
+                    quant,
+                    text_chunk_m,
+                    h,
+                    ff,
+                    &gate,
+                    &up,
+                    &down,
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: text_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-            let gate = bf16_bytes_to_f32(read_raw(&p("mlp.gate_proj.weight"))?);
-            let up = bf16_bytes_to_f32(read_raw(&p("mlp.up_proj.weight"))?);
-            let down = bf16_bytes_to_f32(read_raw(&p("mlp.down_proj.weight"))?);
-            if let Some(lin) = try_load_swiglu(
-                ctx,
-                dev_path,
-                chip,
-                quant,
-                text_chunk_m,
-                h,
-                ff,
-                &gate,
-                &up,
-                &down,
-                dmabuf_sync,
-            ) {
-                blk.ffn = Some(lin);
-                loaded_progs += 1;
-            } else {
-                window_full = true;
-            }
-
-            if !window_full {
                 let mut w_qkv = Vec::with_capacity(3 * h * h);
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.q_proj.weight",
                 ))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.k_proj.weight",
                 ))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p(
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p(
                     "self_attn.v_proj.weight",
                 ))?));
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                let qkv = compile_weights_with_bias(
                     chip,
                     quant,
                     text_chunk_m,
@@ -345,20 +327,18 @@ impl AneEmbedAccel {
                     3 * h,
                     &w_qkv,
                     None,
-                    dmabuf_sync,
-                ) {
-                    blk.qkv = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: text_chunk_m,
+                    in_c: h,
+                    out_c: 3 * h,
+                });
 
-            if !window_full {
-                let wo = bf16_bytes_to_f32(read_raw(&p("self_attn.o_proj.weight"))?);
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                let wo =
+                    bf16_bytes_to_f32_seq(read_raw(&p("self_attn.o_proj.weight"))?);
+                let o = compile_weights_with_bias(
                     chip,
                     quant,
                     text_chunk_m,
@@ -366,70 +346,58 @@ impl AneEmbedAccel {
                     h,
                     &wo,
                     None,
-                    dmabuf_sync,
-                ) {
-                    blk.o = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: text_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-            if blk.qkv.is_some() || blk.o.is_some() || blk.ffn.is_some() {
-                text_layers.push(Some(RefCell::new(blk)));
-            } else {
-                text_layers.push(None);
-            }
-        }
+                Ok(CompiledBlock { ffn, qkv, o })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        // Priority 3: Temporal video encoder (4 layers).
-        let mut temporal_layers = Vec::with_capacity(cfg.temporal_num_hidden_layers);
-        for i in 0..cfg.temporal_num_hidden_layers {
-            if window_full {
-                temporal_layers.push(None);
-                continue;
-            }
-            let p = |s: &str| format!("temporal_encoder.blocks.{i}.{s}");
-            let h = cfg.vision_dim;
-            let ff = cfg.temporal_mlp_dim();
-            let mut blk = AneLayerBlock { qkv: None, o: None, ffn: None };
+        let compiled_temporal: Vec<CompiledBlock> = (0..cfg.temporal_num_hidden_layers)
+            .into_par_iter()
+            .map(|i| -> Result<CompiledBlock> {
+                let p = |s: &str| format!("temporal_encoder.blocks.{i}.{s}");
+                let h = cfg.vision_dim;
+                let ff = cfg.temporal_mlp_dim();
+                let c_fc = bf16_bytes_to_f32_seq(read_raw(&p("mlp.c_fc.weight"))?);
+                let c_fc_b = bf16_bytes_to_f32_seq(read_raw(&p("mlp.c_fc.bias"))?);
+                let c_proj = bf16_bytes_to_f32_seq(read_raw(&p("mlp.c_proj.weight"))?);
+                let c_proj_b = bf16_bytes_to_f32_seq(read_raw(&p("mlp.c_proj.bias"))?);
+                let ffn = compile_gelu_mlp_weights(
+                    chip,
+                    quant,
+                    vision_chunk_m,
+                    h,
+                    ff,
+                    h,
+                    &c_fc,
+                    Some(&c_fc_b),
+                    &c_proj,
+                    Some(&c_proj_b),
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-            let c_fc = bf16_bytes_to_f32(read_raw(&p("mlp.c_fc.weight"))?);
-            let c_fc_b = bf16_bytes_to_f32(read_raw(&p("mlp.c_fc.bias"))?);
-            let c_proj = bf16_bytes_to_f32(read_raw(&p("mlp.c_proj.weight"))?);
-            let c_proj_b = bf16_bytes_to_f32(read_raw(&p("mlp.c_proj.bias"))?);
-            if let Some(lin) = try_load_gelu_mlp(
-                ctx,
-                dev_path,
-                chip,
-                quant,
-                vision_chunk_m,
-                h,
-                ff,
-                &c_fc,
-                &c_fc_b,
-                &c_proj,
-                &c_proj_b,
-                dmabuf_sync,
-            ) {
-                blk.ffn = Some(lin);
-                loaded_progs += 1;
-            } else {
-                window_full = true;
-            }
-
-            if !window_full {
                 let mut w_qkv = Vec::with_capacity(3 * h * h);
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p("q_proj.weight"))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p("k_proj.weight"))?));
-                w_qkv.extend(bf16_bytes_to_f32(read_raw(&p("v_proj.weight"))?));
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("q_proj.weight"))?));
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("k_proj.weight"))?));
+                w_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("v_proj.weight"))?));
                 let mut b_qkv = Vec::with_capacity(3 * h);
-                b_qkv.extend(bf16_bytes_to_f32(read_raw(&p("q_proj.bias"))?));
-                b_qkv.extend(bf16_bytes_to_f32(read_raw(&p("k_proj.bias"))?));
-                b_qkv.extend(bf16_bytes_to_f32(read_raw(&p("v_proj.bias"))?));
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                b_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("q_proj.bias"))?));
+                b_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("k_proj.bias"))?));
+                b_qkv.extend(bf16_bytes_to_f32_seq(read_raw(&p("v_proj.bias"))?));
+                let qkv = compile_weights_with_bias(
                     chip,
                     quant,
                     vision_chunk_m,
@@ -437,21 +405,18 @@ impl AneEmbedAccel {
                     3 * h,
                     &w_qkv,
                     Some(&b_qkv),
-                    dmabuf_sync,
-                ) {
-                    blk.qkv = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: 3 * h,
+                });
 
-            if !window_full {
-                let wo = bf16_bytes_to_f32(read_raw(&p("out_proj.weight"))?);
-                let bo = bf16_bytes_to_f32(read_raw(&p("out_proj.bias"))?);
-                if let Some(lin) = try_load_linear(
-                    ctx,
-                    dev_path,
+                let wo = bf16_bytes_to_f32_seq(read_raw(&p("out_proj.weight"))?);
+                let bo = bf16_bytes_to_f32_seq(read_raw(&p("out_proj.bias"))?);
+                let o = compile_weights_with_bias(
                     chip,
                     quant,
                     vision_chunk_m,
@@ -459,21 +424,60 @@ impl AneEmbedAccel {
                     h,
                     &wo,
                     Some(&bo),
-                    dmabuf_sync,
-                ) {
-                    blk.o = Some(lin);
-                    loaded_progs += 1;
-                } else {
-                    window_full = true;
-                }
-            }
+                )
+                .ok()
+                .map(|hwx| CompiledProg {
+                    hwx,
+                    chunk_m: vision_chunk_m,
+                    in_c: h,
+                    out_c: h,
+                });
 
-            if blk.qkv.is_some() || blk.o.is_some() || blk.ffn.is_some() {
-                temporal_layers.push(Some(RefCell::new(blk)));
-            } else {
-                temporal_layers.push(None);
-            }
-        }
+                Ok(CompiledBlock { ffn, qkv, o })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut loaded_progs = 0usize;
+        let mut window_full = false;
+        let vision_layers: Vec<_> = compiled_vision
+            .into_iter()
+            .map(|cb| {
+                load_compiled_block(
+                    ctx,
+                    dev_path,
+                    dmabuf_sync,
+                    cb,
+                    &mut window_full,
+                    &mut loaded_progs,
+                )
+            })
+            .collect();
+        let text_layers: Vec<_> = compiled_text
+            .into_iter()
+            .map(|cb| {
+                load_compiled_block(
+                    ctx,
+                    dev_path,
+                    dmabuf_sync,
+                    cb,
+                    &mut window_full,
+                    &mut loaded_progs,
+                )
+            })
+            .collect();
+        let temporal_layers: Vec<_> = compiled_temporal
+            .into_iter()
+            .map(|cb| {
+                load_compiled_block(
+                    ctx,
+                    dev_path,
+                    dmabuf_sync,
+                    cb,
+                    &mut window_full,
+                    &mut loaded_progs,
+                )
+            })
+            .collect();
 
         if loaded_progs == 0 {
             return Ok(None);

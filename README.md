@@ -3,7 +3,7 @@
 Fast local inference of mixture-of-experts, hybrid language models, and
 multimodal embedding models on Apple Silicon running Linux. lily is a compact
 inference server with hand-written GPU kernels; this fork runs it on Linux
-through Vulkan (Mesa's Borealis driver) and serves ten model families, from a 16 GB laptop to a
+through Vulkan (Mesa's Borealis driver) and serves ten model families, from a
 16 GB laptop to a 128 GB workstation. The server is OpenAI-compatible
 (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`,
 tools, `reasoning_content`, streaming) and is used daily as a coding-agent
@@ -63,7 +63,12 @@ leaves the GPU, and fits the longest context that budget allows.
 
 ## Speed
 
-### Linux, M5 Max (128 GB)
+Benchmarks are organized by Apple Silicon machine (M5 Max, M4 Air, M1), with
+language models and multimodal embeddings separated under each machine.
+
+### M5 Max (128 GB)
+
+#### Chat / language models
 
 The server as each configuration runs it (the commands below), on five chat requests, greedy, 400
 generated tokens each: four short coding-agent questions (40–90 prompt tokens) and one long-context
@@ -101,7 +106,23 @@ is set up in [docs/agnes3.md](docs/agnes3.md):
 - On the 140 W adapter, minutes of continuous GPU load can exceed what the adapter and battery supply,
   and the GPU then clocks down. These are short runs; long batch jobs may see lower numbers.
 
-### Compared with macOS
+#### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
+
+Measured 2026-12-01 with `lily-mistral-embed bench --iters 7 --warmup 2` on Linux 7.3.0 and Mesa
+Borealis (`M5Hybrid` default: `2.60 GB` GPU RAM, `0.32 s` load, sustaining `~42–44 TFLOPS`
+end-to-end on batched images and video; [docs/mistral-embed.md](docs/mistral-embed.md)):
+
+| Workload | Latency (median) | Throughput |
+|---|---:|---:|
+| Text 1× (6 tok) | 2.05 ms | 487.1 req/s |
+| Text 32× (726 tok) | 19.01 ms | 1 684 text/s (38.2k tok/s) |
+| Text long 1× (515 tok) | 16.17 ms | 61.8 req/s (31.8k tok/s) |
+| Image 1× (448×448) | 28.82 ms | 34.7 img/s |
+| Image 8× (448×448) | 177.20 ms | 45.1 img/s |
+| Image 1× / 8× (1036×1036) | 205.5 / 1 540 ms | 4.87 / 5.19 img/s |
+| Video 1× (16f 224×224) | 84.14 ms | 11.9 clip/s (190 frames/s) |
+
+#### Compared with macOS
 
 The same M5 Max under macOS, as published by the projects lily on Linux follows:
 
@@ -117,7 +138,9 @@ The same M5 Max under macOS, as published by the projects lily on Linux follows:
 Drafted decode on Linux matches or beats macOS (plain decode is still a little behind); Qwen3.8-Flash-Next's prefill is still about 35% behind lily on Metal.
 Neither project publishes M5 Max numbers for the other models.
 
-### Linux, M4 (16 GB)
+### M4 Air (16 GB)
+
+#### Chat / language models
 
 Measured 2026-11-24 on a 16 GB M4 MacBook Air (J713, 10-core CPU, 8-core GPU, fanless, on AC) at
 `main` (`5a447c6`) with Linux 7.3.0 and Mesa Borealis, cool start below 54 °C. Rates are tokens per
@@ -142,6 +165,49 @@ second from the model `bench`, `spec`, and `profile` commands (64 greedy output 
   overhead on short prompts; see [docs/gemma4.md](docs/gemma4.md) and
   [docs/inkling2.md](docs/inkling2.md) for per-model notes and memory flags.
 
+#### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
+
+Measured 2026-12-01 with `lily-mistral-embed bench --iters 7 --warmup 2` on Linux 7.3.0 and Mesa
+Borealis (`Q8_32` + fused zero-copy H16 ANE FP16 offload: `1.75 GB` GPU RAM, `5.37 s` load;
+GPU-only uses `1.07 GB` RAM and `0.56 s` load; [docs/mistral-embed.md](docs/mistral-embed.md)):
+
+| Workload | GPU + H16 ANE (default) | Throughput | GPU-only (`Q8_32`) |
+|---|---:|---:|---:|
+| Text 1× (6 tok) | 9.84 ms | 101.6 req/s | 10.38 ms (96.3 req/s) |
+| Text 32× (726 tok) | 203.5 ms (min 176.2 ms) | 157–182 text/s | 444.6 ms (72.0 text/s) |
+| Text long 1× (515 tok) | 180.8 ms | 5.53 req/s (2 848 tok/s) | 338.7 ms (1 521 tok/s) |
+| Image 1× (448×448) | 351.4 ms (cool 279.6 ms) | 2.85–3.58 img/s | 555.6 ms (1.80 img/s) |
+| Image 8× (448×448) | 2 791 ms (warm) | 2.87 img/s | 4 445 ms (1.80 img/s) |
+| Video 1× (16f 224×224) | 706.6 ms (min 639.0 ms) | 1.42–1.56 clip/s (23–25 frames/s) | 1 991 ms (0.50 clip/s) |
+
+Fused H16 ANE offload delivers **1.9–2.8× higher throughput** than pure GPU across batched text,
+long text, images, and 16-frame video (`5.2–5.8 TFLOPS` sustained on a fanless M4 Air).
+
+### M1 (Air 16 GB & Max 64 GB)
+
+#### Chat / language models
+
+Measured on a 16-inch M1 Max (64 GB, Linux, Mesa Borealis,
+[#38](https://github.com/aurora-silicon/aurora-lily/issues/38)):
+
+| Model | Weights | Prefill | Decode | Notes |
+|---|---|---:|---:|---|
+| Gemma 4 26B-A4B | UD-IQ2_M | ~300 tok/s | ~42 tok/s | 4 452-token prompt, loaded in 4.9 s |
+
+#### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
+
+Measured 2026-12-01 on a 16 GB M1 MacBook Air (J313, 7-core fanless GPU, `Q8_32` default,
+`1.07 GB` GPU RAM, `0.84 s` load, Linux 7.3.0 / Mesa Borealis):
+
+| Workload | Latency (median) | Throughput |
+|---|---:|---:|
+| Text 1× (6 tok) | 20.55 ms | 48.7 req/s |
+| Text 32× (726 tok) | 811.9 ms | 39.4 text/s |
+| Text long 1× (515 tok) | 641.4 ms | 1.56 req/s (803 tok/s) |
+| Image 1× (448×448) | 1 095 ms | 0.91 img/s |
+| Image 8× (448×448) | 8 760 ms | 0.91 img/s |
+| Video 1× (16f 224×224) | 3 752 ms | 0.27 clip/s (4.3 frames/s) |
+
 ### Quality
 
 Against ds4's 100 official continuations, on the same GGUF files ds4 runs:
@@ -165,6 +231,12 @@ Against llama.cpp on the same file:
     (Q4_K_M) and 0.003 (Q8_0).
 
 Speculative output equals plain greedy decoding up to rounding ties.
+
+For `Mistral-Multimodal-Embed-1B` against the PyTorch `bf16` reference
+([docs/mistral-embed.md](docs/mistral-embed.md)): minimum cosine similarity across M5 Max, M4 Air
+(with H16 ANE), and M1 Air is `0.99991–0.99995` on text, `0.9997` on lossless PNG (`0.9950–0.9969`
+on JPEG due to `zune-jpeg` vs `libjpeg-turbo` chroma upsampling), and `0.9967–0.9981` on 16-frame
+video.
 
 ### Memory
 
@@ -215,6 +287,9 @@ Then one of (a `.gguf` path selects the model from its metadata; draft
 models and support files are found beside the model):
 
 ```sh
+# 16 GB: Mistral-Multimodal-Embed-1B (text, image, video over /v1/embeddings; docs/mistral-embed.md)
+./target/release/lily --model ~/models/Mistral-Multimodal-Embed-1B
+
 # 16 GB: Qwen3.5-4B (or 9B), quantized with the recipe below
 ./target/release/lily --model ~/models/Qwen3.5-4B-Q4_K.gguf \
   --max-seq 16384 --memory-limit-gb 9 --mtp-drafts 2

@@ -1,16 +1,18 @@
 # lily on Linux
 
-Fast local inference of mixture-of-experts and hybrid language models on
-Apple Silicon running Linux. lily is a compact inference server with
-hand-written GPU kernels; this fork runs it on Linux through Vulkan (Mesa's
-Borealis driver) and serves eight model families, from a 16 GB laptop to a
-128 GB workstation. The server is OpenAI-compatible (`/v1/chat/completions`,
-`/v1/completions`, `/v1/models`, tools, `reasoning_content`, streaming) and
-is used daily as a coding-agent backend.
+Fast local inference of mixture-of-experts, hybrid language models, and
+multimodal embedding models on Apple Silicon running Linux. lily is a compact
+inference server with hand-written GPU kernels; this fork runs it on Linux
+through Vulkan (Mesa's Borealis driver) and serves ten model families, from a 16 GB laptop to a
+16 GB laptop to a 128 GB workstation. The server is OpenAI-compatible
+(`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`,
+tools, `reasoning_content`, streaming) and is used daily as a coding-agent
+backend.
 
-| Memory | Model              | Weights                              | Speculative drafts            |
-|--------|--------------------|--------------------------------------|-------------------------------|
-| 16 GB  | Qwen3.5-4B / 9B    | Q4_K conversion below                | embedded MTP head             |
+| Memory | Model                        | Weights                              | Speculative drafts            |
+|--------|------------------------------|--------------------------------------|-------------------------------|
+| 16 GB  | Mistral-Multimodal-Embed-1B  | HF BF16 safetensors (2.0 GB GPU)     | – (embeddings: text/img/vid)  |
+| 16 GB  | Qwen3.5-4B / 9B              | Q4_K conversion below                | embedded MTP head             |
 | 16 GB  | Gemma 4 26B-A4B    | unsloth's UD-IQ2_M GGUF              | optional: Gemma's draft model |
 | 16 GB  | Inkling 2 Mini     | unsloth's UD-Q2_K_XL / UD-IQ2_XXS    | optional: DSpark (Q8_0)       |
 | 32 GB  | Qwen3.6-35B-A3B    | ggml-org's Q4_K_M GGUF               | its MTP head                  |
@@ -41,7 +43,9 @@ leaves the GPU, and fits the longest context that budget allows.
 - **M4 family** (no matrix units): Qwen3.5-4B and 9B run with embedded MTP
   heads. Gemma 4 and Inkling 2 Mini run with tiled GEMMs and decode kernels
   tuned for the M4's GPU (Inkling 2 Mini also runs its DSpark speculative
-  drafter on the GPU, [docs/inkling2.md](docs/inkling2.md)). Agnes 3.0 Flash
+  drafter on the GPU, [docs/inkling2.md](docs/inkling2.md)).
+  Mistral-Multimodal-Embed-1B runs with universal GPU kernels plus automatic
+  H16 ANE offload ([docs/mistral-embed.md](docs/mistral-embed.md)). Agnes 3.0 Flash
   has a path without matrix units too, verified on another GPU without them
   but not yet measured on an M4 ([docs/agnes3.md](docs/agnes3.md)). The
   other models' kernels need matrix units and are refused on these GPUs.
@@ -50,10 +54,11 @@ leaves the GPU, and fits the longest context that budget allows.
   keeps the tiled GEMM path.
 - **M1 to M3 families** (no matrix units either): these take the same path
   as the M4, selected the same way, so the same models are offered and the others
-  are refused. Measured once on a 16-inch M1 Max (64 GB, Linux, Mesa
-  Borealis) with Gemma 4 UD-IQ2_M: about 42 tokens/s decode and about
-  300 tokens/s prefill on a 4 452-token prompt, loaded in 4.9 s
-  ([#38](https://github.com/aurora-silicon/aurora-lily/issues/38)). Other
+  are refused. Measured on a 16-inch M1 Max (64 GB, Linux, Mesa
+  Borealis) with Gemma 4 UD-IQ2_M (about 42 tokens/s decode and about
+  300 tokens/s prefill on a 4 452-token prompt, loaded in 4.9 s,
+  [#38](https://github.com/aurora-silicon/aurora-lily/issues/38)) and on a
+  16 GB M1 Air with Mistral-Multimodal-Embed-1B ([docs/mistral-embed.md](docs/mistral-embed.md)). Other
   models and flags on these GPUs are untested.
 
 ## Speed
@@ -270,6 +275,13 @@ llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0 \
 
 ## The models
 
+- **[Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B)**:
+  Mistral's 1B contrastive embedding model (`mistral_contrastive`) encoding
+  text, native-resolution images, and multi-frame videos into a shared
+  1024-dimensional space over `POST /v1/embeddings`. Loads the published BF16
+  safetensors directly on M5 (16×16 NAX cooperative matrices), M4 (GPU plus
+  automatic zero-copy H16 ANE FP16 offload, 2.0–2.3× faster on batches, images
+  and video), and M1–M3 ([docs/mistral-embed.md](docs/mistral-embed.md)).
 - **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**: Qwen's `qwen4_exp` preview: 48 layers (36 Gated
   DeltaNet, 12 sparse attention with an indexer), 512 experts with 10
   active, a four-stream gated residual, a 32 GB hashed n-gram embedding and

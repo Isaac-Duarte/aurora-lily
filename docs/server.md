@@ -6,10 +6,12 @@ operators. `lily --help` lists every flag; how the engine works inside is in
 
 ## The API
 
-A `gemma-embedding2` checkpoint serves `POST /v1/embeddings` (with
-`--mmproj` for images, audio and video) in place of the chat routes; its
-parameters and limits are in [embeddinggemma2.md](embeddinggemma2.md). The
-rest of this section is about the chat models, which ignore `--mmproj`.
+A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
+[embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint
+(Mistral-Multimodal-Embed-1B for text, images and video;
+[mistral-embed.md](mistral-embed.md)) serves `POST /v1/embeddings` in place of
+the chat routes. The rest of this section is about the chat models, which
+ignore `--mmproj`.
 
 `POST /v1/chat/completions` (streaming or not), `POST /v1/completions`,
 `GET /v1/models` and `GET /health`, with tools, `reasoning_content` and

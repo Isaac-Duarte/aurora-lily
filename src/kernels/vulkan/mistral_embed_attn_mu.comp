@@ -1,0 +1,236 @@
+#version 460
+// Cooperative-matrix FlashAttention (head_dim = 128) for Mistral Multimodal Embed
+// on M5 matrix-unit GPUs (VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16).
+//
+// Reads directly from fused QKV [N, 3*H] BF16 (row stride 3*H), writes [N, H] BF16.
+// Supports packed variable-length segments via `tiles [num_tiles]` uvec4:
+//   (q_start, q_end, seg_start, seg_end)
+// and `is_causal` (0 = bidirectional for vision/temporal, 1 = causal for text).
+//
+// Grid::Threadgroups (num_tiles, heads, 1), 128 threads (4 subgroups).
+// Buffers: 0 qkv [N, 3*H] bf16, 1 out [N, H] bf16, 2 tiles [num_tiles] uvec4.
+// Params:  3 H, 4 scale, 5 is_causal.
+#include "common.glsl"
+#include "matmul.glsl"
+
+#ifdef KERNEL_mistral_embed_attn_mu_d128
+#define AD 128u
+#define BQ 32u
+#define BK 64u
+#define SG 4u
+#define LANES ((32u * SG) / BQ)
+#define NEG_INF (-1.0 / 0.0)
+
+// Q tile pre-packed in MAT_K64 operand order: [2 row blocks][8 multiplies][32 lanes] = 8 KB.
+shared uvec4 q_tile[2u * 8u * 32u];
+shared float s_tile[BQ * BK];
+shared bfloat16_t p_tile[BQ * BK];
+shared float row_max[BQ], row_sum[BQ], row_alpha[BQ];
+
+void main() {
+    const uint64_t qkv_base = arg(0), out_base = arg(1), tiles_base = arg(2);
+    const uint H = arg_u32(3);
+    const float scale = arg_f32(4);
+    const uint is_causal = arg_u32(5);
+
+    const uint tile_id = threadgroup_position_in_grid.x;
+    const uint head = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const uint s = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uvec4 tinfo = U32x4(tiles_base).v[tile_id];
+    const uint q_start = tinfo.x;
+    const uint q_end = tinfo.y;
+    const uint seg_start = tinfo.z;
+    const uint seg_end = tinfo.w;
+
+    const uint stride = 3u * H;
+    const uint stride8 = stride >> 3u;
+    const uint stride4 = stride >> 2u;
+    const uint64_t q_head = qkv_base + 2u * uint64_t(head * AD);
+    const uint64_t k_head = qkv_base + 2u * uint64_t(H + head * AD);
+    const uint64_t v_head = qkv_base + 2u * uint64_t(2u * H + head * AD);
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint a_vec = 4u * mat_a_half();
+
+    // Pre-build Q's MAT_K64 operands into q_tile:
+    // 4 subgroups build (r = s >> 1, g = s & 1) in parallel!
+    {
+        const uint r = s >> 1u;
+        const uint g = s & 1u;
+        const uint r0 = min(q_start + 16u * r + lane_row, q_end - 1u);
+        const uint r1 = min(q_start + 16u * r + lane_row + 1u, q_end - 1u);
+        U32x4 qw = U32x4(q_head);
+        const uint base0 = r0 * stride8 + 8u * g + a_vec;
+        const uint base1 = r1 * stride8 + 8u * g + a_vec;
+        const uvec4 v00 = qw.v[base0 + 0u], v01 = qw.v[base0 + 1u], v02 = qw.v[base0 + 2u], v03 = qw.v[base0 + 3u];
+        const uvec4 v10 = qw.v[base1 + 0u], v11 = qw.v[base1 + 1u], v12 = qw.v[base1 + 2u], v13 = qw.v[base1 + 3u];
+        const uint dst0 = ((r * 8u + 4u * g + 0u) << 5u) + lane;
+        const uint dst1 = ((r * 8u + 4u * g + 1u) << 5u) + lane;
+        const uint dst2 = ((r * 8u + 4u * g + 2u) << 5u) + lane;
+        const uint dst3 = ((r * 8u + 4u * g + 3u) << 5u) + lane;
+#define PACK_Q_STEP(t) uvec4( \
+    ((v00[t] >> odd16) & 0xffffu) | (((v01[t] >> odd16) & 0xffffu) << 16u), \
+    ((v02[t] >> odd16) & 0xffffu) | (((v03[t] >> odd16) & 0xffffu) << 16u), \
+    ((v10[t] >> odd16) & 0xffffu) | (((v11[t] >> odd16) & 0xffffu) << 16u), \
+    ((v12[t] >> odd16) & 0xffffu) | (((v13[t] >> odd16) & 0xffffu) << 16u))
+        q_tile[dst0] = PACK_Q_STEP(0u);
+        q_tile[dst1] = PACK_Q_STEP(1u);
+        q_tile[dst2] = PACK_Q_STEP(2u);
+        q_tile[dst3] = PACK_Q_STEP(3u);
+#undef PACK_Q_STEP
+    }
+
+    if (tid < BQ) {
+        row_max[tid] = NEG_INF;
+        row_sum[tid] = 0.0;
+    }
+    barrier();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0);
+
+    const uint row = tid / LANES;
+    const uint s_lane = tid % LANES;
+    const uint cols = BK / LANES;
+    const uint j0 = s_lane * cols;
+    const uint q_abs_row = q_start + row;
+
+    const uint k_limit = (is_causal != 0u) ? min(seg_end, q_end) : seg_end;
+    U32x4 kw = U32x4(k_head);
+    U32x2 vw = U32x2(v_head);
+    const uint b_vec = lane_row >> 1u;
+
+    for (uint k0 = seg_start; k0 < k_limit; k0 += BK) {
+        // 1. S = Q K^T: subgroup s computes key columns 16*s .. 16*s+15 for both query row blocks.
+        {
+            const uint kb = k0 + 16u * s;
+            MatC sacc0 = MatC(0.0);
+            MatC sacc1 = MatC(0.0);
+            if (kb < k_limit) {
+                const uint kc0 = min(kb + lane_col + 0u, k_limit - 1u);
+                const uint kc1 = min(kb + lane_col + 1u, k_limit - 1u);
+                const uint kc2 = min(kb + lane_col + 2u, k_limit - 1u);
+                const uint kc3 = min(kb + lane_col + 3u, k_limit - 1u);
+                [[unroll]] for (uint g = 0u; g < 2u; ++g) {
+                    const uint goff = 8u * g + b_vec;
+                    const uvec4 w0 = kw.v[kc0 * stride8 + goff];
+                    const uvec4 w1 = kw.v[kc1 * stride8 + goff];
+                    const uvec4 w2 = kw.v[kc2 * stride8 + goff];
+                    const uvec4 w3 = kw.v[kc3 * stride8 + goff];
+                    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                        MatA ma0, ma1;
+                        MAT_OF_WORDS(ma0, q_tile[((0u * 8u + 4u * g + t) << 5u) + lane]);
+                        MAT_OF_WORDS(ma1, q_tile[((1u * 8u + 4u * g + t) << 5u) + lane]);
+                        MatB mb;
+                        MAT_K64_B(mb, t, w0, w1, w2, w3)
+                        sacc0 = coopMatMulAdd(ma0, mb, sacc0);
+                        sacc1 = coopMatMulAdd(ma1, mb, sacc1);
+                    }
+                }
+            }
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                s_tile[mat_row(e) * BK + 16u * s + mat_col(e)] = sacc0[e];
+                s_tile[(16u + mat_row(e)) * BK + 16u * s + mat_col(e)] = sacc1[e];
+            }
+        }
+        barrier();
+
+        // 2. Online softmax in F32 (4 threads per row, 16 keys per thread).
+        {
+            const float prev_max = row_max[row];
+            float local_m = prev_max;
+            for (uint j = j0; j < j0 + cols; ++j) {
+                const uint k_abs = k0 + j;
+                const bool valid = (k_abs < k_limit) && (is_causal == 0u || k_abs <= q_abs_row);
+                if (valid) local_m = max(local_m, s_tile[row * BK + j] * scale);
+            }
+            for (uint off = 1u; off < LANES; off <<= 1u) {
+                local_m = max(local_m, subgroupShuffleXor(local_m, off));
+            }
+            const float mx = local_m;
+            const float alpha = (prev_max == NEG_INF || mx == NEG_INF) ? 0.0 : exp(prev_max - mx);
+            float psum = 0.0;
+            for (uint j = j0; j < j0 + cols; ++j) {
+                const uint k_abs = k0 + j;
+                const bool valid = (k_abs < k_limit) && (is_causal == 0u || k_abs <= q_abs_row);
+                float p = 0.0;
+                if (valid && mx != NEG_INF) {
+                    p = exp(s_tile[row * BK + j] * scale - mx);
+                }
+                p_tile[row * BK + j] = bfloat16_t(p);
+                psum += p;
+            }
+            for (uint off = 1u; off < LANES; off <<= 1u) {
+                psum += subgroupShuffleXor(psum, off);
+            }
+            if (s_lane == 0u) {
+                row_sum[row] = row_sum[row] * alpha + psum;
+                row_max[row] = mx;
+                row_alpha[row] = alpha;
+            }
+        }
+        barrier();
+
+        // 3. O = O * alpha + P V: subgroup s owns head-dim cols 32*s .. 32*s+31 (2 x 16 blocks).
+        {
+            const float a00 = row_alpha[lane_row], a01 = row_alpha[lane_row + 1u];
+            const float a10 = row_alpha[16u + lane_row], a11 = row_alpha[16u + lane_row + 1u];
+            [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                acc00[e] *= a00; acc01[e] *= a00;
+                acc10[e] *= a10; acc11[e] *= a10;
+            }
+            [[unroll]] for (uint e = 4u; e < 8u; ++e) {
+                acc00[e] *= a01; acc01[e] *= a01;
+                acc10[e] *= a11; acc11[e] *= a11;
+            }
+        }
+        const uint dcol0 = (32u * s + lane_col) >> 2u;
+        const uint dcol1 = (32u * s + 16u + lane_col) >> 2u;
+        for (uint kk = 0u; kk < BK / 16u; ++kk) {
+            const uint kb = k0 + 16u * kk;
+            if (kb >= k_limit) break;
+            MatA pa0, pa1;
+            coopMatLoad(pa0, p_tile, 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(pa1, p_tile, 16u * BK + 16u * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+            const uint vr0 = min(kb + lane_row, k_limit - 1u);
+            const uint vr1 = min(kb + lane_row + 1u, k_limit - 1u);
+            const uvec2 h00 = vw.v[vr0 * stride4 + dcol0];
+            const uvec2 h01 = vw.v[vr1 * stride4 + dcol0];
+            const uvec2 h10 = vw.v[vr0 * stride4 + dcol1];
+            const uvec2 h11 = vw.v[vr1 * stride4 + dcol1];
+            MatB vb0, vb1;
+            MAT_B_OF_ROWS(vb0, h00, h01);
+            MAT_B_OF_ROWS(vb1, h10, h11);
+            acc00 = coopMatMulAdd(pa0, vb0, acc00);
+            acc01 = coopMatMulAdd(pa0, vb1, acc01);
+            acc10 = coopMatMulAdd(pa1, vb0, acc10);
+            acc11 = coopMatMulAdd(pa1, vb1, acc11);
+        }
+        barrier();
+    }
+
+    // 4. Normalize and store O [q_start..q_end, head*128 + 32*s .. +31].
+#define STORE_OUT(acc, r_blk, c_blk)                                                         \
+    for (uint h = 0u; h < 2u; ++h) {                                                         \
+        const uint r_loc = 16u * (r_blk) + lane_row + h;                                     \
+        const uint q_abs = q_start + r_loc;                                                  \
+        if (q_abs >= q_end) continue;                                                        \
+        const float rs = row_sum[r_loc];                                                     \
+        const float inv_s = rs > 0.0 ? (1.0 / rs) : 0.0;                                     \
+        const vec4 v = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]) * inv_s; \
+        const uint64_t out_row = out_base + 2u * uint64_t(q_abs) * uint64_t(H);              \
+        const uint col = head * AD + 32u * s + 16u * (c_blk) + lane_col;                     \
+        MAT_STORE_HALF(out_row, col, v);                                                     \
+    }
+    STORE_OUT(acc00, 0u, 0u)
+    STORE_OUT(acc01, 0u, 1u)
+    STORE_OUT(acc10, 1u, 0u)
+    STORE_OUT(acc11, 1u, 1u)
+#undef STORE_OUT
+}
+#endif

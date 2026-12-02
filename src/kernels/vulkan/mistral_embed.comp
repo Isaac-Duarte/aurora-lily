@@ -1,0 +1,1078 @@
+#version 460
+// Universal BF16 kernels for Mistral Multimodal Embed (Clipstral).
+//
+// Uses `LILY_BF16_BITS` (16-bit integer loads/stores with exact round-to-nearest-even
+// `bf16_bits` / `bf16_value`) so every kernel in this file compiles without
+// `VK_KHR_shader_bfloat16` and runs bit-identically on M5 (matrix units), M4 (G16),
+// and M1 (G13).
+#define LILY_BF16_BITS
+#define LILY_PRECISE_ISOLATED
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#include "common.glsl"
+
+// Vectorized 4-bf16 load/store helpers using U32x2 (8 bytes = 4 bf16).
+vec4 load_bf16x4(uint64_t addr, uint vec_idx) {
+    const uvec2 p = U32x2(addr).v[vec_idx];
+    return vec4(
+        uintBitsToFloat((p.x & 0xffffu) << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat((p.y & 0xffffu) << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+void store_bf16x4(uint64_t addr, uint vec_idx, vec4 f) {
+    uvec4 u = floatBitsToUint(f);
+    uvec4 r = u + 0x7FFFu + ((u >> 16u) & 1u);
+    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
+    U32x2(addr).v[vec_idx] = uvec2(
+        (r.x >> 16u) | (r.y & 0xFFFF0000u),
+        (r.z >> 16u) | (r.w & 0xFFFF0000u)
+    );
+}
+
+vec4 round_bf16x4(vec4 f) {
+    uvec4 u = floatBitsToUint(f);
+    uvec4 r = u + 0x7FFFu + ((u >> 16u) & 1u);
+    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
+    return uintBitsToFloat(r & 0xFFFF0000u);
+}
+
+// ===========================================================================
+// 1. RMSNorm and fused Add+RMSNorm (arbitrary H, multiple of 4, BF16 bits)
+//    Matches PyTorch: `F.rms_norm(x.float(), ..., eps).type_as(x) * weight`
+// ===========================================================================
+#if defined(KERNEL_mistral_embed_rmsnorm_bf16) || defined(KERNEL_mistral_embed_add_rmsnorm_bf16)
+#define RN_TG 256u
+shared float rn_partial[RN_TG / 32u];
+shared float rn_inv_rms;
+
+void main() {
+#ifdef KERNEL_mistral_embed_add_rmsnorm_bf16
+    const uint64_t x_base = arg(0), b_base = arg(1), w_base = arg(2), dst_base = arg(3);
+    const uint H = arg_u32(4);
+    const float eps = arg_f32(5);
+#else
+    const uint64_t x_base = arg(0), w_base = arg(1), dst_base = arg(2);
+    const uint H = arg_u32(3);
+    const float eps = arg_f32(4);
+#endif
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint H4 = H >> 2u;
+
+    const uint64_t x_row = x_base + 2u * uint64_t(row) * uint64_t(H);
+    const uint64_t dst_row = dst_base + 2u * uint64_t(row) * uint64_t(H);
+#ifdef KERNEL_mistral_embed_add_rmsnorm_bf16
+    const uint64_t b_row = b_base + 2u * uint64_t(row) * uint64_t(H);
+#endif
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += RN_TG) {
+        vec4 v = load_bf16x4(x_row, i);
+#ifdef KERNEL_mistral_embed_add_rmsnorm_bf16
+        v = round_bf16x4(v + load_bf16x4(b_row, i));
+        store_bf16x4(x_row, i, v);
+#endif
+        acc += dot(v, v);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) rn_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < RN_TG / 32u; ++i) total += rn_partial[i];
+        rn_inv_rms = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    const float inv_r = rn_inv_rms;
+    for (uint i = tid; i < H4; i += RN_TG) {
+        vec4 v = load_bf16x4(x_row, i);
+        vec4 normed = round_bf16x4(v * inv_r);
+        vec4 w = load_bf16x4(w_base, i);
+        store_bf16x4(dst_row, i, normed * w);
+    }
+}
+#endif
+
+// ===========================================================================
+// 2. LayerNorm and fused Add+LayerNorm (arbitrary H, multiple of 4, BF16 bits)
+// ===========================================================================
+#if defined(KERNEL_mistral_embed_layernorm_bf16) || defined(KERNEL_mistral_embed_add_layernorm_bf16)
+#define LN_TG 256u
+shared float ln_partial[LN_TG / 32u];
+shared float ln_stat;
+
+void main() {
+#ifdef KERNEL_mistral_embed_add_layernorm_bf16
+    const uint64_t x_base = arg(0), res_base = arg(1), w_base = arg(2), b_base = arg(3), dst_base = arg(4);
+    const uint H = arg_u32(5);
+    const float eps = arg_f32(6);
+#else
+    const uint64_t x_base = arg(0), w_base = arg(1), b_base = arg(2), dst_base = arg(3);
+    const uint H = arg_u32(4);
+    const float eps = arg_f32(5);
+#endif
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint H4 = H >> 2u;
+
+    const uint64_t x_row = x_base + 2u * uint64_t(row) * uint64_t(H);
+    const uint64_t dst_row = dst_base + 2u * uint64_t(row) * uint64_t(H);
+#ifdef KERNEL_mistral_embed_add_layernorm_bf16
+    const uint64_t res_row = res_base + 2u * uint64_t(row) * uint64_t(H);
+#endif
+
+    float sum = 0.0;
+    for (uint i = tid; i < H4; i += LN_TG) {
+        vec4 v = load_bf16x4(x_row, i);
+#ifdef KERNEL_mistral_embed_add_layernorm_bf16
+        v = round_bf16x4(v + load_bf16x4(res_row, i));
+        store_bf16x4(x_row, i, v);
+#endif
+        sum += (v.x + v.y) + (v.z + v.w);
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0u) ln_partial[sg] = sum;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < LN_TG / 32u; ++i) total += ln_partial[i];
+        ln_stat = total / float(H);
+    }
+    barrier();
+    const float mean = ln_stat;
+
+    float sq = 0.0;
+    for (uint i = tid; i < H4; i += LN_TG) {
+        vec4 d = load_bf16x4(x_row, i) - vec4(mean);
+        sq += dot(d, d);
+    }
+    sq = subgroupAdd(sq);
+    barrier();
+    if (lane == 0u) ln_partial[sg] = sq;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < LN_TG / 32u; ++i) total += ln_partial[i];
+        ln_stat = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    const float inv_std = ln_stat;
+
+    for (uint i = tid; i < H4; i += LN_TG) {
+        vec4 v = (load_bf16x4(x_row, i) - vec4(mean)) * inv_std;
+        vec4 w = load_bf16x4(w_base, i);
+        vec4 b = load_bf16x4(b_base, i);
+        store_bf16x4(dst_row, i, v * w + b);
+    }
+}
+#endif
+
+// ===========================================================================
+// 3. Elementwise BF16 ops (add, silu*mul on stacked [M, 2*FF], exact erf GELU)
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_add_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = thread_position_in_grid.x;
+    const uint64_t a = arg(0), b = arg(1);
+    const vec4 va = load_bf16x4(a, idx);
+    const vec4 vb = load_bf16x4(b, idx);
+    store_bf16x4(a, idx, va + vb);
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_silu_mul_gu_bf16
+// Reads stacked gate_up [M, 2*FF] (gate in [0..FF), up in [FF..2*FF)),
+// writes dst [M, FF]: bf16(bf16(silu(gate)) * up).
+// Grid::Threads (FF/4, M, 1).
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t gu_base = arg(0), dst_base = arg(1);
+    const uint FF = arg_u32(2);
+    const uint c4 = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint FF4 = FF >> 2u;
+    const uint64_t gu_row = gu_base + 2u * uint64_t(r) * uint64_t(2u * FF);
+    const uint64_t dst_row = dst_base + 2u * uint64_t(r) * uint64_t(FF);
+    const vec4 g = load_bf16x4(gu_row, c4);
+    const vec4 u = load_bf16x4(gu_row, FF4 + c4);
+    const vec4 sg = round_bf16x4(g / (vec4(1.0) + exp(-g)));
+    store_bf16x4(dst_row, c4, sg * u);
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_gelu_erf_bf16
+// Exact erf GELU in-place on BF16 (Abramowitz & Stegun 7.1.26, max err 1.5e-7).
+// Grid::Threads (N/4, 1, 1).
+float approx_erf(float z) {
+    float az = abs(z);
+    float t = 1.0 / (1.0 + 0.3275911 * az);
+    float poly = ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592;
+    float e = 1.0 - poly * t * exp(-az * az);
+    return z < 0.0 ? -e : e;
+}
+
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = thread_position_in_grid.x;
+    const uint64_t x_base = arg(0);
+    vec4 v = load_bf16x4(x_base, idx);
+    const float inv_sqrt2 = 0.7071067811865475;
+    v.x = 0.5 * v.x * (1.0 + approx_erf(v.x * inv_sqrt2));
+    v.y = 0.5 * v.y * (1.0 + approx_erf(v.y * inv_sqrt2));
+    v.z = 0.5 * v.z * (1.0 + approx_erf(v.z * inv_sqrt2));
+    v.w = 0.5 * v.w * (1.0 + approx_erf(v.w * inv_sqrt2));
+    store_bf16x4(x_base, idx, v);
+}
+#endif
+
+// ===========================================================================
+// 4. RoPE kernels on fused QKV [N, 3*H] BF16 (in-place on Q and K)
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_rope_1d_qkv_bf16
+// Interleaved adjacent-pair 1D RoPE (matches torch.view_as_complex).
+// Grid::Threads (H, N, 1): H = 2 * (H/2) pairs covering Q and K.
+// Buffers: 0 qkv [N, 3*H] bf16, 1 pos [N] u32.
+// Params: 2 H, 3 D (head_dim), 4 theta.
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t qkv_base = arg(0), pos_base = arg(1);
+    const uint H = arg_u32(2), D = arg_u32(3);
+    const float theta = arg_f32(4);
+    const uint j = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint half_h = H >> 1u;
+    const uint which = j / half_h;     // 0 = Q, 1 = K
+    const uint within = j % half_h;
+    const uint half_d = D >> 1u;
+    const uint head = within / half_d;
+    const uint p = within % half_d;    // pair index 0..D/2
+
+    const float pos = float(U32(pos_base).v[r]);
+    const float inv_freq = 1.0 / pow(theta, float(2u * p) / float(D));
+    const float ang = pos * inv_freq;
+    const float c = cos(ang);
+    const float s = sin(ang);
+
+    const uint64_t row = qkv_base + 2u * uint64_t(r) * uint64_t(3u * H);
+    const uint col = which * H + head * D + 2u * p;
+    const uint packed = U32(row).v[col >> 1u];
+    const float x0 = uintBitsToFloat((packed & 0xffffu) << 16u);
+    const float x1 = uintBitsToFloat(packed & 0xffff0000u);
+    const float y0 = x0 * c - x1 * s;
+    const float y1 = x0 * s + x1 * c;
+    U32(row).v[col >> 1u] = uint(bf16_bits(y0)) | (uint(bf16_bits(y1)) << 16u);
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_rope_2d_qkv_bf16
+// Interleaved adjacent-pair 2D RoPE matching `precompute_freqs_cis_2d`:
+//   freqs = theta^(-2*k / D) for k = 0..D/2
+//   pair p < D/4: height * freqs[2*p]
+//   pair p >= D/4: width * freqs[2*(p - D/4) + 1]
+// Grid::Threads (H, N, 1).
+// Buffers: 0 qkv [N, 3*H] bf16, 1 pos_hw [2*N] u32 (interleaved h, w).
+// Params: 2 H, 3 D, 4 theta.
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t qkv_base = arg(0), pos_base = arg(1);
+    const uint H = arg_u32(2), D = arg_u32(3);
+    const float theta = arg_f32(4);
+    const uint j = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint half_h = H >> 1u;
+    const uint which = j / half_h;
+    const uint within = j % half_h;
+    const uint half_d = D >> 1u;
+    const uint quarter_d = D >> 2u;
+    const uint head = within / half_d;
+    const uint p = within % half_d;
+
+    const uvec2 hw = U32x2(pos_base).v[r];
+    float pos;
+    uint freq_idx;
+    if (p < quarter_d) {
+        pos = float(hw.x);
+        freq_idx = 2u * p;
+    } else {
+        pos = float(hw.y);
+        freq_idx = 2u * (p - quarter_d) + 1u;
+    }
+    const float inv_freq = 1.0 / pow(theta, float(2u * freq_idx) / float(D));
+    const float ang = pos * inv_freq;
+    const float c = cos(ang);
+    const float s = sin(ang);
+
+    const uint64_t row = qkv_base + 2u * uint64_t(r) * uint64_t(3u * H);
+    const uint col = which * H + head * D + 2u * p;
+    const uint packed = U32(row).v[col >> 1u];
+    const float x0 = uintBitsToFloat((packed & 0xffffu) << 16u);
+    const float x1 = uintBitsToFloat(packed & 0xffff0000u);
+    const float y0 = x0 * c - x1 * s;
+    const float y1 = x0 * s + x1 * c;
+    U32(row).v[col >> 1u] = uint(bf16_bits(y0)) | (uint(bf16_bits(y1)) << 16u);
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_rope_3d_qkv_bf16
+// Rotate-half 3D RoPE matching `precompute_temporal_rope3d` + `apply_temporal_rope`:
+//   half = D/2; n_h = half/3; n_w = half/3; n_t = half - n_h - n_w
+//   phases = cat([t * theta^(-i/n_t), h * theta^(-i/n_h), w * theta^(-i/n_w)])
+//   cos, sin rounded to bf16 before multiply, matching PyTorch `cos.to(x.dtype)`.
+// Grid::Threads (H, N, 1).
+// Buffers: 0 qkv [N, 3*H] bf16.
+// Params: 1 H, 2 D, 3 grid_h, 4 grid_w, 5 theta.
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t qkv_base = arg(0);
+    const uint H = arg_u32(1), D = arg_u32(2);
+    const uint grid_h = arg_u32(3), grid_w = arg_u32(4);
+    const float theta = arg_f32(5);
+    const uint j = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint half_h = H >> 1u;
+    const uint which = j / half_h;
+    const uint within = j % half_h;
+    const uint half_d = D >> 1u;
+    const uint head = within / half_d;
+    const uint i = within % half_d;
+
+    const uint n_patches = grid_h * grid_w;
+    const uint t_pos = r / n_patches;
+    const uint p_idx = r % n_patches;
+    const uint h_pos = p_idx / grid_w;
+    const uint w_pos = p_idx % grid_w;
+
+    const uint n_h = half_d / 3u;
+    const uint n_w = half_d / 3u;
+    const uint n_t = half_d - n_h - n_w;
+
+    float ang;
+    if (i < n_t) {
+        ang = float(t_pos) * pow(theta, -float(i) / float(n_t));
+    } else if (i < n_t + n_h) {
+        ang = float(h_pos) * pow(theta, -float(i - n_t) / float(n_h));
+    } else {
+        ang = float(w_pos) * pow(theta, -float(i - n_t - n_h) / float(n_w));
+    }
+    const float c = bf16_value(bf16_bits(cos(ang)));
+    const float s = bf16_value(bf16_bits(sin(ang)));
+
+    const uint64_t row = qkv_base + 2u * uint64_t(r) * uint64_t(3u * H);
+    const uint col0 = which * H + head * D + i;
+    const uint col1 = col0 + half_d;
+    const float x0 = BF16_LOAD(row, col0);
+    const float x1 = BF16_LOAD(row, col1);
+    BF16_STORE(row, col0, x0 * c - x1 * s);
+    BF16_STORE(row, col1, x0 * s + x1 * c);
+}
+#endif
+
+// ===========================================================================
+// 5. PatchMerger 2x2 unfold in PyTorch `F.unfold` (d, kh, kw) order
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_patch_merge_unfold_bf16
+// Unfolds packed images from src [total_patches, D] to dst [total_merged, 4*D].
+// `meta` has 4 u32 per merged token: (src_base, grid_w, mr, mc), or per-image
+// lookup — per-merged-token uvec4 is tiny (16 B/token, 16 KB for 1024 merged
+// tokens) and completely branch-free!
+// For merged token m, channel d:
+//   dst[m, 4*d + 0] = src[src_base + (2*mr + 0)*gw + (2*mc + 0), d]
+//   dst[m, 4*d + 1] = src[src_base + (2*mr + 0)*gw + (2*mc + 1), d]
+//   dst[m, 4*d + 2] = src[src_base + (2*mr + 1)*gw + (2*mc + 0), d]
+//   dst[m, 4*d + 3] = src[src_base + (2*mr + 1)*gw + (2*mc + 1), d]
+// Grid::Threads (D, total_merged, 1).
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t src_base_ptr = arg(0), dst_base_ptr = arg(1), meta_ptr = arg(2);
+    const uint D = arg_u32(3);
+    const uint d = thread_position_in_grid.x;
+    const uint m = thread_position_in_grid.y;
+    const uvec4 info = U32x4(meta_ptr).v[m];
+    const uint img_off = info.x;
+    const uint gw = info.y;
+    const uint r0 = 2u * info.z;
+    const uint c0 = 2u * info.w;
+
+    const uint p00 = img_off + r0 * gw + c0;
+    const uint p01 = p00 + 1u;
+    const uint p10 = p00 + gw;
+    const uint p11 = p10 + 1u;
+
+    const uint16_t v00 = U16(src_base_ptr + 2u * uint64_t(p00) * uint64_t(D)).v[d];
+    const uint16_t v01 = U16(src_base_ptr + 2u * uint64_t(p01) * uint64_t(D)).v[d];
+    const uint16_t v10 = U16(src_base_ptr + 2u * uint64_t(p10) * uint64_t(D)).v[d];
+    const uint16_t v11 = U16(src_base_ptr + 2u * uint64_t(p11) * uint64_t(D)).v[d];
+
+    const uint64_t dst_row = dst_base_ptr + 2u * uint64_t(m) * uint64_t(4u * D);
+    U32x2(dst_row).v[d] = uvec2(
+        uint(v00) | (uint(v01) << 16u),
+        uint(v10) | (uint(v11) << 16u)
+    );
+}
+#endif
+
+// ===========================================================================
+// 6. Pooling (EOS gather, segment amax) and L2 normalization (BF16 -> F32)
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_pool_eos_bf16
+// Gathers `B` EOS rows from src [N, H] BF16 -> dst [B, H] BF16.
+// Grid::Threads (H/4, B, 1).
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t src_base = arg(0), dst_base = arg(1), idx_base = arg(2);
+    const uint H = arg_u32(3);
+    const uint c4 = thread_position_in_grid.x;
+    const uint b = thread_position_in_grid.y;
+    const uint row = U32(idx_base).v[b];
+    const uint64_t src_row = src_base + 2u * uint64_t(row) * uint64_t(H);
+    const uint64_t dst_row = dst_base + 2u * uint64_t(b) * uint64_t(H);
+    U32x2(dst_row).v[c4] = U32x2(src_row).v[c4];
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_pool_amax_bf16
+// Per-segment amax over src [N, H] BF16 -> dst [B, H] BF16.
+// segs [B] uvec2: (start_row, end_row).
+// Grid::Threads (H/4, B, 1).
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint64_t src_base = arg(0), dst_base = arg(1), seg_base = arg(2);
+    const uint H = arg_u32(3);
+    const uint c4 = thread_position_in_grid.x;
+    const uint b = thread_position_in_grid.y;
+    const uvec2 seg = U32x2(seg_base).v[b];
+    vec4 mx = vec4(-3.4028235e38);
+    for (uint r = seg.x; r < seg.y; ++r) {
+        const uint64_t src_row = src_base + 2u * uint64_t(r) * uint64_t(H);
+        mx = max(mx, load_bf16x4(src_row, c4));
+    }
+    const uint64_t dst_row = dst_base + 2u * uint64_t(b) * uint64_t(H);
+    store_bf16x4(dst_row, c4, mx);
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_l2_norm_bf16_to_f32
+// Converts src [B, D] BF16 -> dst [B, D] F32, optionally L2-normalizing in F32.
+// Grid::Threadgroups (B, 1, 1), 256 threads.
+#define L2_TG 256u
+shared float l2_partial[L2_TG / 32u];
+shared float l2_inv;
+
+void main() {
+    const uint64_t src_base = arg(0), dst_base = arg(1);
+    const uint D = arg_u32(2);
+    const uint normalize = arg_u32(3);
+    const uint b = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint D4 = D >> 2u;
+
+    const uint64_t src_row = src_base + 2u * uint64_t(b) * uint64_t(D);
+    const uint64_t dst_row = dst_base + 4u * uint64_t(b) * uint64_t(D);
+
+    if (normalize == 0u) {
+        for (uint i = tid; i < D4; i += L2_TG) {
+            F32x4(dst_row).v[i] = load_bf16x4(src_row, i);
+        }
+        return;
+    }
+
+    float sq = 0.0;
+    for (uint i = tid; i < D4; i += L2_TG) {
+        vec4 v = load_bf16x4(src_row, i);
+        sq += dot(v, v);
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) l2_partial[sg] = sq;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < L2_TG / 32u; ++i) total += l2_partial[i];
+        // PyTorch F.normalize uses eps = 1e-12: v / max(norm, 1e-12).
+        l2_inv = 1.0 / max(sqrt(total), 1e-12);
+    }
+    barrier();
+    const float inv = l2_inv;
+    for (uint i = tid; i < D4; i += L2_TG) {
+        F32x4(dst_row).v[i] = load_bf16x4(src_row, i) * inv;
+    }
+}
+#endif
+
+// ===========================================================================
+// 7. Fast BF16 GEMV for small M (1..=8), universal (M5 + M4 + M1)
+//    Two weight rows per subgroup, 4 subgroups (128 threads) = 8 output rows/TG.
+//    Reads 8 bf16 (16 bytes) per lane per K step -> 512 bytes/subgroup/step.
+//    Buffers: 0 A [M, K] bf16, 1 B [N, K] bf16, 2 C [M, N] bf16, 3 bias [N] bf16 (ignored if has_bias==0)
+//    Params:  4 K, 5 N, 6 has_bias.
+// ===========================================================================
+#if defined(KERNEL_mistral_embed_gemv_bf16_m1) || defined(KERNEL_mistral_embed_gemv_bf16_m2) || \
+    defined(KERNEL_mistral_embed_gemv_bf16_m3) || defined(KERNEL_mistral_embed_gemv_bf16_m4) || \
+    defined(KERNEL_mistral_embed_gemv_bf16_m5) || defined(KERNEL_mistral_embed_gemv_bf16_m6) || \
+    defined(KERNEL_mistral_embed_gemv_bf16_m7) || defined(KERNEL_mistral_embed_gemv_bf16_m8)
+#if defined(KERNEL_mistral_embed_gemv_bf16_m1)
+#define GM 1u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m2)
+#define GM 2u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m3)
+#define GM 3u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m4)
+#define GM 4u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m5)
+#define GM 5u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m6)
+#define GM 6u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m7)
+#define GM 7u
+#elif defined(KERNEL_mistral_embed_gemv_bf16_m8)
+#define GM 8u
+#endif
+
+void main() {
+    const uint64_t a_base = arg(0), b_base = arg(1), c_base = arg(2), bias_base = arg(3);
+    const uint K = arg_u32(4), N = arg_u32(5), has_bias = arg_u32(6);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint row0 = threadgroup_position_in_grid.x * 8u + 2u * sg;
+    if (row0 >= N) return;
+    const bool has1 = (row0 + 1u) < N;
+
+    const uint64_t w0 = b_base + 2u * uint64_t(row0) * uint64_t(K);
+    const uint64_t w1 = has1 ? (w0 + 2u * uint64_t(K)) : w0;
+    const uint K8 = K >> 3u;
+
+    float acc0[GM];
+    float acc1[GM];
+    [[unroll]] for (uint m = 0u; m < GM; ++m) {
+        acc0[m] = 0.0;
+        acc1[m] = 0.0;
+    }
+
+    for (uint k8 = lane; k8 < K8; k8 += 32u) {
+        const uvec4 bw0 = U32x4(w0).v[k8];
+        const uvec4 bw1 = U32x4(w1).v[k8];
+        const vec4 w0_lo = vec4(
+            uintBitsToFloat((bw0.x & 0xffffu) << 16u), uintBitsToFloat(bw0.x & 0xffff0000u),
+            uintBitsToFloat((bw0.y & 0xffffu) << 16u), uintBitsToFloat(bw0.y & 0xffff0000u));
+        const vec4 w0_hi = vec4(
+            uintBitsToFloat((bw0.z & 0xffffu) << 16u), uintBitsToFloat(bw0.z & 0xffff0000u),
+            uintBitsToFloat((bw0.w & 0xffffu) << 16u), uintBitsToFloat(bw0.w & 0xffff0000u));
+        const vec4 w1_lo = vec4(
+            uintBitsToFloat((bw1.x & 0xffffu) << 16u), uintBitsToFloat(bw1.x & 0xffff0000u),
+            uintBitsToFloat((bw1.y & 0xffffu) << 16u), uintBitsToFloat(bw1.y & 0xffff0000u));
+        const vec4 w1_hi = vec4(
+            uintBitsToFloat((bw1.z & 0xffffu) << 16u), uintBitsToFloat(bw1.z & 0xffff0000u),
+            uintBitsToFloat((bw1.w & 0xffffu) << 16u), uintBitsToFloat(bw1.w & 0xffff0000u));
+
+        [[unroll]] for (uint m = 0u; m < GM; ++m) {
+            const uvec4 aw = U32x4(a_base + 2u * uint64_t(m) * uint64_t(K)).v[k8];
+            const vec4 a_lo = vec4(
+                uintBitsToFloat((aw.x & 0xffffu) << 16u), uintBitsToFloat(aw.x & 0xffff0000u),
+                uintBitsToFloat((aw.y & 0xffffu) << 16u), uintBitsToFloat(aw.y & 0xffff0000u));
+            const vec4 a_hi = vec4(
+                uintBitsToFloat((aw.z & 0xffffu) << 16u), uintBitsToFloat(aw.z & 0xffff0000u),
+                uintBitsToFloat((aw.w & 0xffffu) << 16u), uintBitsToFloat(aw.w & 0xffff0000u));
+            acc0[m] += dot(w0_lo, a_lo) + dot(w0_hi, a_hi);
+            acc1[m] += dot(w1_lo, a_lo) + dot(w1_hi, a_hi);
+        }
+    }
+
+    const float b0 = has_bias != 0u ? BF16_LOAD(bias_base, row0) : 0.0;
+    const float b1 = (has_bias != 0u && has1) ? BF16_LOAD(bias_base, row0 + 1u) : 0.0;
+    [[unroll]] for (uint m = 0u; m < GM; ++m) {
+        const float s0 = subgroupAdd(acc0[m]);
+        const float s1 = subgroupAdd(acc1[m]);
+        if (lane == 0u) {
+            const uint64_t c_row = c_base + 2u * uint64_t(m) * uint64_t(N);
+            BF16_STORE(c_row, row0, s0 + b0);
+            if (has1) BF16_STORE(c_row, row0 + 1u, s1 + b1);
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 8. Fast BF16 Tiled SGEMM for M4 (G16) & M1 (G13) without matrix units
+//    256 threads per workgroup:
+//      - Large (`sgemm_bf16`): 64 M-rows x 128 N-cols, K step 32 (FP16 FMA widened to F32)
+//      - Small (`sgemm_bf16_small`): 32 M-rows x 64 N-cols, K step 32 (for M in 9..=32)
+//    Buffers: 0 A [M, K] bf16, 1 B [N, K] bf16, 2 C [M, N] bf16, 3 bias [N] bf16
+//    Params:  4 K, 5 N, 6 M, 7 has_bias.
+// ===========================================================================
+#if defined(KERNEL_mistral_embed_sgemm_bf16) || defined(KERNEL_mistral_embed_sgemm_bf16_small)
+#ifdef KERNEL_mistral_embed_sgemm_bf16
+#define SG_TM 64u
+#define SG_TN 128u
+#define SG_MR 8u
+#else
+#define SG_TM 32u
+#define SG_TN 64u
+#define SG_MR 4u
+#endif
+#define SG_KS 32u
+// Padded shared strides to avoid bank conflicts.
+#define SG_W_STRIDE ((SG_TN / 4u) + 1u)
+#define SG_X_STRIDE ((SG_TM / 4u) + 1u)
+
+shared f16vec4 sg_w[SG_KS * SG_W_STRIDE];
+shared f16vec4 sg_x[SG_KS * SG_X_STRIDE];
+
+void main() {
+    const uint64_t a_base = arg(0), b_base = arg(1), c_base = arg(2), bias_base = arg(3);
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), has_bias = arg_u32(7);
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint m0 = threadgroup_position_in_grid.y * SG_TM;
+    const uint n0 = threadgroup_position_in_grid.x * SG_TN;
+    if (m0 >= M || n0 >= N) return;
+    const uint rows = min(SG_TM, M - m0);
+    const uint cols = min(SG_TN, N - n0);
+
+#ifdef KERNEL_mistral_embed_sgemm_bf16
+    // 8 subgroups arranged 8 (M) x 1 (N) -> each subgroup owns 8 rows x 128 cols
+    // (each of 32 lanes owns 4 cols x 8 rows).
+    const uint mg = sg;
+    const uint ng = 0u;
+    const uint m_lo = 8u * mg;
+    const uint col_off = 4u * lane;
+#else
+    // 8 subgroups arranged 8 (M) x 1 (N) -> 4 rows x 64 cols (each lane owns 2 cols x 4 rows?
+    // Even cleaner: 4 (M: 8 rows each? No, 32/4=8 -> 8 M-groups? No, 8 subgroups = 4 M x 2 N:
+    // each subgroup owns 8 rows x 32 cols? Wait: 32 lanes * 2 cols = 64 cols, or 4 cols * 16?
+    // Better: 8 subgroups = 8 M-groups (4 rows each) x 1 N-group? With 32 lanes, 2 cols per lane = 64 cols!
+    // Wait: let's keep 4 cols/lane (f16vec4 FMA!) by using 128 threads (4 subgroups = 4 M x 1 N -> 8 rows x 128?
+    // Or 256 threads = 8 subgroups = 8 M (4 rows each) x 1 N -> wait: 32 lanes * 4 cols = 128 cols!
+    // For SG_TN=64, 16 lanes * 4 cols = 64 cols -> 2 half-subgroups, OR simply SG_TN=128, SG_TM=32 with
+    // 128 threads (4 subgroups of 8 rows x 128 cols)! 128 threads = 4 subgroups = ZERO wasted lanes!
+#endif
+
+    vec4 acc[SG_MR];
+    [[unroll]] for (uint i = 0u; i < SG_MR; ++i) acc[i] = vec4(0.0);
+
+#ifdef KERNEL_mistral_embed_sgemm_bf16
+    // 256 threads load B[128, 32] = 4096 bf16 -> 16 bf16 (2 uvec4) per thread!
+    // dr = tid / 2 (0..127), dk = (tid & 1) * 16 (0 or 16).
+    const uint b_dr = tid >> 1u;
+    const uint b_dk = (tid & 1u) * 16u;
+    const uint64_t b_row = b_base + 2u * uint64_t(n0 + min(b_dr, cols - 1u)) * uint64_t(K);
+
+    // 256 threads load A[64, 32] = 2048 bf16 -> 8 bf16 (1 uvec4) per thread!
+    // xm = tid / 4 (0..63), xk = (tid & 3) * 8 (0, 8, 16, 24).
+    const uint a_xm = tid >> 2u;
+    const uint a_xk = (tid & 3u) * 8u;
+    const uint64_t a_row = a_base + 2u * uint64_t(m0 + min(a_xm, rows - 1u)) * uint64_t(K);
+
+    for (uint k0 = 0u; k0 < K; k0 += SG_KS) {
+        // Stage B tile as FP16 in sg_w[k][col/4]
+        const uvec4 bw0 = U32x4(b_row + 2u * uint64_t(k0 + b_dk)).v[0];
+        const uvec4 bw1 = U32x4(b_row + 2u * uint64_t(k0 + b_dk + 8u)).v[0];
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+            sg_w[(b_dk + 2u * p) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat((bw0[p] & 0xffffu) << 16u));
+            sg_w[(b_dk + 2u * p + 1u) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat(bw0[p] & 0xffff0000u));
+            sg_w[(b_dk + 8u + 2u * p) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat((bw1[p] & 0xffffu) << 16u));
+            sg_w[(b_dk + 8u + 2u * p + 1u) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat(bw1[p] & 0xffff0000u));
+        }
+        // Stage A tile as FP16 in sg_x[k][row/4]
+        const uvec4 aw = U32x4(a_row + 2u * uint64_t(k0 + a_xk)).v[0];
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+            float v0 = uintBitsToFloat((aw[p] & 0xffffu) << 16u);
+            float v1 = uintBitsToFloat(aw[p] & 0xffff0000u);
+            sg_x[(a_xk + 2u * p) * SG_X_STRIDE + (a_xm >> 2u)][a_xm & 3u] = float16_t(clamp(v0, -65504.0, 65504.0));
+            sg_x[(a_xk + 2u * p + 1u) * SG_X_STRIDE + (a_xm >> 2u)][a_xm & 3u] = float16_t(clamp(v1, -65504.0, 65504.0));
+        }
+        barrier();
+
+        if (m_lo < rows) {
+            f16vec4 a16[8];
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) a16[i] = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < SG_KS; ++k) {
+                const f16vec4 w = sg_w[k * SG_W_STRIDE + lane];
+                const f16vec4 xa = sg_x[k * SG_X_STRIDE + 2u * mg];
+                const f16vec4 xb = sg_x[k * SG_X_STRIDE + 2u * mg + 1u];
+                a16[0] = fma(f16vec4(xa.x), w, a16[0]);
+                a16[1] = fma(f16vec4(xa.y), w, a16[1]);
+                a16[2] = fma(f16vec4(xa.z), w, a16[2]);
+                a16[3] = fma(f16vec4(xa.w), w, a16[3]);
+                a16[4] = fma(f16vec4(xb.x), w, a16[4]);
+                a16[5] = fma(f16vec4(xb.y), w, a16[5]);
+                a16[6] = fma(f16vec4(xb.z), w, a16[6]);
+                a16[7] = fma(f16vec4(xb.w), w, a16[7]);
+            }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[i] += vec4(a16[i]);
+        }
+        barrier();
+    }
+    if (m_lo < rows) {
+        bool ovf = false;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            ovf = ovf || any(isinf(acc[i])) || any(isnan(acc[i]));
+        }
+        if (ovf) {
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint64_t cw = b_base + 2u * uint64_t(n0 + min(col_off + c, cols - 1u)) * uint64_t(K);
+                for (uint q = 0u; q < K / 4u; ++q) {
+                    const vec4 wv = load_bf16x4(cw, q);
+                    for (uint i = 0u; i < 8u; ++i) {
+                        const uint64_t xp = a_base + 2u * uint64_t(m0 + min(m_lo + i, rows - 1u)) * uint64_t(K);
+                        acc[i][c] += dot(wv, load_bf16x4(xp, q));
+                    }
+                }
+            }
+        }
+    }
+    const uint n = n0 + col_off;
+    if (n >= N) return;
+    vec4 bv = vec4(0.0);
+    if (has_bias != 0u) {
+        for (uint j = 0u; j < 4u && n + j < N; ++j) bv[j] = BF16_LOAD(bias_base, n + j);
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint r = m_lo + i;
+        if (r < rows) {
+            const uint64_t c_row = c_base + 2u * uint64_t(m0 + r) * uint64_t(N);
+            const vec4 out_v = acc[i] + bv;
+            if (n + 4u <= N) {
+                store_bf16x4(c_row, n >> 2u, out_v);
+            } else {
+                for (uint j = 0u; j < N - n; ++j) BF16_STORE(c_row, n + j, out_v[j]);
+            }
+        }
+    }
+#else
+    // Small tile: 32 M-rows x 64 N-cols, 128 threads (4 subgroups of 32 lanes).
+    // Each subgroup owns 4 rows x 64 cols? No: 128 threads = 4 subgroups:
+    // sg 0..3 -> mg = sg (8 rows each? Wait: 4 * 8 = 32 rows!), and within a
+    // subgroup 16 lanes cover 64 cols (4 cols/lane), so 2 halves of 16 lanes
+    // each cover 4 rows of the 8! That's 4 rows x 4 cols per thread = 16 f16 FMAs!
+    // Even simpler: 128 threads = 8 half-subgroups: hm = tid / 16 (0..7, 4 rows each = 32 rows),
+    // hl = tid & 15 (0..15, 4 cols each = 64 cols)!
+    const uint hm = tid >> 4u;      // 0..7 -> rows 4*hm .. 4*hm+3
+    const uint hl = tid & 15u;      // 0..15 -> cols 4*hl .. 4*hl+3
+    const uint m_lo = 4u * hm;
+    const uint col_off = 4u * hl;
+
+    // 128 threads load B[64, 32] = 2048 bf16 -> 16 bf16 (2 uvec4) per thread!
+    const uint b_dr = tid >> 1u;    // 0..63
+    const uint b_dk = (tid & 1u) * 16u;
+    const uint64_t b_row = b_base + 2u * uint64_t(n0 + min(b_dr, cols - 1u)) * uint64_t(K);
+
+    // 128 threads load A[32, 32] = 1024 bf16 -> 8 bf16 (1 uvec4) per thread!
+    const uint a_xm = tid >> 2u;    // 0..31
+    const uint a_xk = (tid & 3u) * 8u;
+    const uint64_t a_row = a_base + 2u * uint64_t(m0 + min(a_xm, rows - 1u)) * uint64_t(K);
+
+    for (uint k0 = 0u; k0 < K; k0 += SG_KS) {
+        const uvec4 bw0 = U32x4(b_row + 2u * uint64_t(k0 + b_dk)).v[0];
+        const uvec4 bw1 = U32x4(b_row + 2u * uint64_t(k0 + b_dk + 8u)).v[0];
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+            sg_w[(b_dk + 2u * p) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat((bw0[p] & 0xffffu) << 16u));
+            sg_w[(b_dk + 2u * p + 1u) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat(bw0[p] & 0xffff0000u));
+            sg_w[(b_dk + 8u + 2u * p) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat((bw1[p] & 0xffffu) << 16u));
+            sg_w[(b_dk + 8u + 2u * p + 1u) * SG_W_STRIDE + (b_dr >> 2u)][b_dr & 3u] = float16_t(uintBitsToFloat(bw1[p] & 0xffff0000u));
+        }
+        const uvec4 aw = U32x4(a_row + 2u * uint64_t(k0 + a_xk)).v[0];
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+            float v0 = uintBitsToFloat((aw[p] & 0xffffu) << 16u);
+            float v1 = uintBitsToFloat(aw[p] & 0xffff0000u);
+            sg_x[(a_xk + 2u * p) * SG_X_STRIDE + (a_xm >> 2u)][a_xm & 3u] = float16_t(clamp(v0, -65504.0, 65504.0));
+            sg_x[(a_xk + 2u * p + 1u) * SG_X_STRIDE + (a_xm >> 2u)][a_xm & 3u] = float16_t(clamp(v1, -65504.0, 65504.0));
+        }
+        barrier();
+
+        if (m_lo < rows) {
+            f16vec4 a16[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) a16[i] = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < SG_KS; ++k) {
+                const f16vec4 w = sg_w[k * SG_W_STRIDE + hl];
+                const f16vec4 xa = sg_x[k * SG_X_STRIDE + hm];
+                a16[0] = fma(f16vec4(xa.x), w, a16[0]);
+                a16[1] = fma(f16vec4(xa.y), w, a16[1]);
+                a16[2] = fma(f16vec4(xa.z), w, a16[2]);
+                a16[3] = fma(f16vec4(xa.w), w, a16[3]);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) acc[i] += vec4(a16[i]);
+        }
+        barrier();
+    }
+    if (m_lo < rows) {
+        bool ovf = false;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            ovf = ovf || any(isinf(acc[i])) || any(isnan(acc[i]));
+        }
+        if (ovf) {
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) acc[i] = vec4(0.0);
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint64_t cw = b_base + 2u * uint64_t(n0 + min(col_off + c, cols - 1u)) * uint64_t(K);
+                for (uint q = 0u; q < K / 4u; ++q) {
+                    const vec4 wv = load_bf16x4(cw, q);
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint64_t xp = a_base + 2u * uint64_t(m0 + min(m_lo + i, rows - 1u)) * uint64_t(K);
+                        acc[i][c] += dot(wv, load_bf16x4(xp, q));
+                    }
+                }
+            }
+        }
+    }
+    const uint n = n0 + col_off;
+    if (n >= N) return;
+    vec4 bv = vec4(0.0);
+    if (has_bias != 0u) {
+        for (uint j = 0u; j < 4u && n + j < N; ++j) bv[j] = BF16_LOAD(bias_base, n + j);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint r = m_lo + i;
+        if (r < rows) {
+            const uint64_t c_row = c_base + 2u * uint64_t(m0 + r) * uint64_t(N);
+            const vec4 out_v = acc[i] + bv;
+            if (n + 4u <= N) {
+                store_bf16x4(c_row, n >> 2u, out_v);
+            } else {
+                for (uint j = 0u; j < N - n; ++j) BF16_STORE(c_row, n + j, out_v[j]);
+            }
+        }
+    }
+#endif
+}
+#endif
+
+// ===========================================================================
+// 9. Fast Block-Tiled FlashAttention (head_dim = 128) for M4 (G16) & M1 (G13)
+//    4 subgroups (128 threads), BQ = 16 queries (4 queries/subgroup), BK = 32 keys.
+//    - QK^T: lane `l` (0..31) owns key `l` across its subgroup's 4 queries,
+//      walking D=128 via native FP16 f16vec4 FMAs with ZERO subgroup shuffles!
+//    - Online softmax: runs ONCE per 32-key tile directly in registers
+//      (subgroupMax + 1 exp/lane + subgroupAdd -> 32x fewer exp & O rescales!).
+//    - PV: lane `l` owns dims `4*l..4*l+3` of O, accumulating P * V via native
+//      FP16 f16vec4 FMAs widened to F32 once per 32-key tile!
+//    Total shared memory: 4.2 KB (Q) + 8.4 KB (K/V shared) + 1.0 KB (P) = 13.6 KB
+//    (keeps >=2 threadgroups/core occupancy on both M1 G13 and M4 G16!).
+//    Grid::Threadgroups (num_tiles, heads, 1), 128 threads.
+//    Buffers: 0 qkv [N, 3*H] bf16, 1 out [N, H] bf16, 2 tiles [num_tiles] uvec4.
+//    Params:  3 H, 4 scale, 5 is_causal.
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_attn_scalar_d128
+#define SA_BQ 16u
+#define SA_BK 32u
+#define SA_STRIDE 33u
+shared f16vec4 sa_q[SA_BQ * SA_STRIDE];
+shared f16vec4 sa_kv[SA_BK * SA_STRIDE];
+shared float16_t sa_p[SA_BQ * SA_BK];
+
+void main() {
+    const uint64_t qkv_base = arg(0), out_base = arg(1), tiles_base = arg(2);
+    const uint H = arg_u32(3);
+    const float scale = arg_f32(4);
+    const uint is_causal = arg_u32(5);
+
+    const uint tile_id = threadgroup_position_in_grid.x;
+    const uint head = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const uvec4 tinfo = U32x4(tiles_base).v[tile_id];
+    const uint q_start = tinfo.x;
+    const uint q_end = tinfo.y;
+    const uint seg_start = tinfo.z;
+    const uint seg_end = tinfo.w;
+
+    const uint stride = 3u * H;
+    const uint q_head_off = head * 128u;
+    const uint k_head_off = H + head * 128u;
+    const uint v_head_off = 2u * H + head * 128u;
+
+    // Stage all 16 pre-scaled Q rows into sa_q[16][33] as FP16.
+    const uint my_q0 = q_start + 4u * sg;
+    vec4 ov[4];
+    float rm[4];
+    float rs[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint qr = min(my_q0 + i, q_end - 1u);
+        const uint64_t q_ptr = qkv_base + 2u * (uint64_t(qr) * uint64_t(stride) + uint64_t(q_head_off));
+        const vec4 q_scaled = load_bf16x4(q_ptr, lane) * scale;
+        sa_q[(4u * sg + i) * SA_STRIDE + lane] = f16vec4(clamp(q_scaled, vec4(-65504.0), vec4(65504.0)));
+        ov[i] = vec4(0.0);
+        rm[i] = -3.4028235e38;
+        rs[i] = 0.0;
+    }
+
+    const uint k_limit = (is_causal != 0u) ? min(seg_end, q_end) : seg_end;
+    const uint q_row0 = 4u * sg;
+
+    for (uint k0 = seg_start; k0 < k_limit; k0 += SA_BK) {
+        const uint k_count = min(SA_BK, k_limit - k0);
+        // Load K tile into sa_kv[32][33].
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            const uint kr = 8u * sg + r;
+            const uint k_idx = k0 + min(kr, k_count - 1u);
+            const uint64_t k_ptr = qkv_base + 2u * (uint64_t(k_idx) * uint64_t(stride) + uint64_t(k_head_off));
+            sa_kv[kr * SA_STRIDE + lane] = f16vec4(clamp(load_bf16x4(k_ptr, lane), vec4(-65504.0), vec4(65504.0)));
+        }
+        barrier();
+
+        // Step 1: QK^T — lane `lane` computes scores for key `lane` across subgroup's 4 queries.
+        f16vec4 acc_s0 = f16vec4(0.0);
+        f16vec4 acc_s1 = f16vec4(0.0);
+        f16vec4 acc_s2 = f16vec4(0.0);
+        f16vec4 acc_s3 = f16vec4(0.0);
+        const uint k_base = lane * SA_STRIDE;
+        const uint qb0 = (q_row0 + 0u) * SA_STRIDE;
+        const uint qb1 = (q_row0 + 1u) * SA_STRIDE;
+        const uint qb2 = (q_row0 + 2u) * SA_STRIDE;
+        const uint qb3 = (q_row0 + 3u) * SA_STRIDE;
+        [[unroll]] for (uint d4 = 0u; d4 < 32u; ++d4) {
+            const f16vec4 kv = sa_kv[k_base + d4];
+            acc_s0 = fma(sa_q[qb0 + d4], kv, acc_s0);
+            acc_s1 = fma(sa_q[qb1 + d4], kv, acc_s1);
+            acc_s2 = fma(sa_q[qb2 + d4], kv, acc_s2);
+            acc_s3 = fma(sa_q[qb3 + d4], kv, acc_s3);
+        }
+        float sc[4];
+        {
+            const vec4 v0 = vec4(acc_s0);
+            const vec4 v1 = vec4(acc_s1);
+            const vec4 v2 = vec4(acc_s2);
+            const vec4 v3 = vec4(acc_s3);
+            sc[0] = (v0.x + v0.y) + (v0.z + v0.w);
+            sc[1] = (v1.x + v1.y) + (v1.z + v1.w);
+            sc[2] = (v2.x + v2.y) + (v2.z + v2.w);
+            sc[3] = (v3.x + v3.y) + (v3.z + v3.w);
+        }
+
+        // Step 2: Block-wise online softmax ONCE per 32-key tile directly in registers.
+        const uint k_abs = k0 + lane;
+        const bool k_in = lane < k_count;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint q_abs = my_q0 + i;
+            const bool valid = k_in && (is_causal == 0u || k_abs <= q_abs);
+            const float s_val = valid ? sc[i] : -3.4028235e38;
+            const float tile_m = subgroupMax(s_val);
+            const float new_m = max(rm[i], tile_m);
+            const bool any_valid = tile_m > -3.0e38;
+            const float alpha = (rs[i] == 0.0) ? 0.0 : (any_valid ? exp(rm[i] - new_m) : 1.0);
+            const float p = (valid && any_valid) ? exp(s_val - new_m) : 0.0;
+            const float tile_sum = subgroupAdd(p);
+            sa_p[(q_row0 + i) * SA_BK + lane] = float16_t(p);
+            ov[i] *= alpha;
+            if (any_valid) {
+                rs[i] = rs[i] * alpha + tile_sum;
+                rm[i] = new_m;
+            }
+        }
+        barrier();
+
+        // Load V tile into the same sa_kv[32][33] buffer (halves KV shared memory!).
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            const uint kr = 8u * sg + r;
+            const uint k_idx = k0 + min(kr, k_count - 1u);
+            const uint64_t v_ptr = qkv_base + 2u * (uint64_t(k_idx) * uint64_t(stride) + uint64_t(v_head_off));
+            sa_kv[kr * SA_STRIDE + lane] = f16vec4(clamp(load_bf16x4(v_ptr, lane), vec4(-65504.0), vec4(65504.0)));
+        }
+        barrier();
+
+        // Step 3: O += P * V using native FP16 FMAs (4x V reuse, widened once per 32-key tile).
+        f16vec4 o16[4];
+        o16[0] = f16vec4(0.0);
+        o16[1] = f16vec4(0.0);
+        o16[2] = f16vec4(0.0);
+        o16[3] = f16vec4(0.0);
+        const uint pb0 = (q_row0 + 0u) * SA_BK;
+        const uint pb1 = (q_row0 + 1u) * SA_BK;
+        const uint pb2 = (q_row0 + 2u) * SA_BK;
+        const uint pb3 = (q_row0 + 3u) * SA_BK;
+        for (uint kr = 0u; kr < k_count; ++kr) {
+            const f16vec4 vv = sa_kv[kr * SA_STRIDE + lane];
+            o16[0] = fma(f16vec4(sa_p[pb0 + kr]), vv, o16[0]);
+            o16[1] = fma(f16vec4(sa_p[pb1 + kr]), vv, o16[1]);
+            o16[2] = fma(f16vec4(sa_p[pb2 + kr]), vv, o16[2]);
+            o16[3] = fma(f16vec4(sa_p[pb3 + kr]), vv, o16[3]);
+        }
+        ov[0] += vec4(o16[0]);
+        ov[1] += vec4(o16[1]);
+        ov[2] += vec4(o16[2]);
+        ov[3] += vec4(o16[3]);
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint q_abs = my_q0 + i;
+        if (q_abs < q_end) {
+            const float inv_s = rs[i] > 0.0 ? (1.0 / rs[i]) : 0.0;
+            const uint64_t out_ptr = out_base + 2u * (uint64_t(q_abs) * uint64_t(H) + uint64_t(q_head_off));
+            store_bf16x4(out_ptr, lane, ov[i] * inv_s);
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 10. Zero-copy Borealis BF16 <-> ANE FP16 surface pack/unpack with row_offset
+//     Allows chunked ANE execution over arbitrary [N, C] BF16 tensors with zero
+//     extra host copies or F32 intermediates.
+// ===========================================================================
+#ifdef KERNEL_mistral_embed_ane_pack_bf16_to_f16
+shared float16_t pack_tile[16][17];
+
+void main() {
+    const uint m = arg_u32(2);
+    const uint C = arg_u32(3);
+    const uint row_stride_u16 = arg_u32(4);
+    const uint row_offset = arg_u32(5);
+    const uint lx = thread_position_in_threadgroup.x;
+    const uint ly = thread_position_in_threadgroup.y;
+    const uint bx = threadgroup_position_in_grid.x * 16u;
+    const uint by = threadgroup_position_in_grid.y * 16u;
+
+    const uint r = by + ly;
+    const uint c = bx + lx;
+    if (r < m && c < C) {
+        const float v = BF16_LOAD(arg(0) + 2u * uint64_t(row_offset + r) * uint64_t(C), c);
+        pack_tile[ly][lx] = float16_t(clamp(v, -65504.0, 65504.0));
+    }
+    barrier();
+
+    const uint c2 = bx + ly;
+    const uint r2 = by + lx;
+    if (c2 < C && r2 < m) {
+        F16(arg(1) + 2u * uint64_t(c2) * uint64_t(row_stride_u16)).v[r2] = pack_tile[lx][ly];
+    }
+}
+#endif
+
+#ifdef KERNEL_mistral_embed_ane_unpack_f16_to_bf16
+shared uint16_t unpack_tile[16][17];
+
+void main() {
+    const uint m = arg_u32(2);
+    const uint out_c = arg_u32(3);
+    const uint src_stride_u16 = arg_u32(4);
+    const uint row_offset = arg_u32(5);
+    const uint lx = thread_position_in_threadgroup.x;
+    const uint ly = thread_position_in_threadgroup.y;
+    const uint br = threadgroup_position_in_grid.x * 16u;
+    const uint bc = threadgroup_position_in_grid.y * 16u;
+
+    const uint r = br + lx;
+    const uint c = bc + ly;
+    if (c < out_c && r < m) {
+        const float v = float(F16(arg(0) + 2u * uint64_t(c) * uint64_t(src_stride_u16)).v[r]);
+        unpack_tile[ly][lx] = bf16_bits(v);
+    }
+    barrier();
+
+    const uint c2 = bc + lx;
+    const uint r2 = br + ly;
+    if (r2 < m && c2 < out_c) {
+        U16(arg(1) + 2u * uint64_t(row_offset + r2) * uint64_t(out_c)).v[c2] = unpack_tile[lx][ly];
+    }
+}
+#endif

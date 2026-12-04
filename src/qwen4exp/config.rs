@@ -802,7 +802,7 @@ impl Qwen4ExpConfig {
     /// the text hidden size, 2 x 2 merge over 2-frame patches, and the
     /// interleaved 3-axis RoPE VISION.md describes. Names the field that is
     /// off so a new checkpoint fails clearly.
-    fn validate_vision(&self) -> Result<()> {
+    pub(crate) fn validate_vision(&self) -> Result<()> {
         let Some(v) = &self.vision else {
             return Ok(());
         };

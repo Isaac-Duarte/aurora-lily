@@ -1067,6 +1067,7 @@ impl<M: LanguageModel> Engine<M> {
             &LoadOptions {
                 ngram_storage: options.ngram_storage,
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
+                mmproj: options.mmproj.clone(),
                 mtp_drafts: options.mtp_drafts,
                 vision: options.vision,
                 expert_slots: None,
@@ -1965,9 +1966,21 @@ fn effective_max_seq(requested: usize, declared: usize) -> usize {
 }
 
 /// Whether the checkpoint carries a vision tower lily can load: the
-/// converter's `lily.vision` block in `config.json` (the engine checks the
-/// same block against the weights when it loads).
-fn checkpoint_has_vision_tower(model_dir: &Path) -> Result<bool> {
+/// converter's `lily.vision` block in `config.json`, or a compatible
+/// `qwen3vl_merger` `mmproj` GGUF for a `qwen4exp` GGUF checkpoint.
+fn checkpoint_has_vision_tower(
+    model_dir: &Path,
+    mmproj: Option<&Path>,
+) -> Result<bool> {
+    if crate::qwen4exp::gguf::is_qwen_gguf(model_dir) {
+        let g = crate::gguf::Gguf::open(model_dir)?;
+        let hidden = g
+            .u64(&format!("{}.embedding_length", crate::qwen4exp::gguf::ARCH))?
+            as usize;
+        return Ok(
+            crate::qwen4exp::gguf::resolve_mmproj(model_dir, hidden, mmproj)?.is_some()
+        );
+    }
     let config = read_config(model_dir)?;
     Ok(config.get("lily").and_then(|l| l.get("vision")).is_some_and(Value::is_object))
 }
@@ -1978,8 +1991,12 @@ fn checkpoint_has_vision_tower(model_dir: &Path) -> Result<bool> {
 /// otherwise, and never reaches the engine.
 fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy> {
     let available = if options.vision == VisionMode::Off {
+        ensure!(
+            options.mmproj.is_none(),
+            "--mmproj cannot be combined with --vision off"
+        );
         Err("the vision tower is not loaded (--vision off)".to_owned())
-    } else if !checkpoint_has_vision_tower(model_dir)? {
+    } else if !checkpoint_has_vision_tower(model_dir, options.mmproj.as_deref())? {
         Err("this checkpoint carries no vision tower; images are not supported"
             .to_owned())
     } else {

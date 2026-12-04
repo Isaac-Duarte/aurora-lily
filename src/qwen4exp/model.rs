@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -1746,6 +1746,7 @@ impl Qwen4ExpModel {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1766,13 +1767,14 @@ impl Qwen4ExpModel {
         expert_usage_out: Option<std::path::PathBuf>,
         session_context: Option<weights::SessionContext>,
         ngram_checkpoint: Option<&Path>,
+        mmproj: Option<&Path>,
     ) -> Result<Self> {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
-        // A GGUF's n-gram table comes from a lily checkpoint, resolved
-        // before anything is mapped; its identity is part of the load's.
-        let (config, checkpoint_id, ngram_dir) = if gguf_file {
+        // A GGUF's n-gram table and optional vision tower (`mmproj`) are
+        // resolved before anything is mapped.
+        let (config, checkpoint_id, ngram_dir, mmproj_path) = if gguf_file {
             let g = crate::gguf::Gguf::open(dir.as_ref())?;
-            let config = super::gguf::config_from_gguf(&g)?;
+            let mut config = super::gguf::config_from_gguf(&g)?;
             let ngram_dir = match config.ple {
                 Some(_) => Some(super::gguf::resolve_ngram_source(
                     dir.as_ref(),
@@ -1781,11 +1783,30 @@ impl Qwen4ExpModel {
                 )?),
                 None => None,
             };
+            let mmproj_path = if vision == VisionMode::Off {
+                ensure!(
+                    mmproj.is_none(),
+                    "--mmproj cannot be combined with --vision off"
+                );
+                None
+            } else {
+                super::gguf::resolve_mmproj(dir.as_ref(), config.hidden_size, mmproj)?
+            };
+            if let Some(ref mp) = mmproj_path {
+                let mm = crate::gguf::Gguf::open(mp)
+                    .with_context(|| format!("opening mmproj {}", mp.display()))?;
+                config.vision = Some(super::gguf::vision_config_from_mmproj(
+                    &mm,
+                    &g,
+                    config.hidden_size,
+                )?);
+                config.validate_vision()?;
+            }
             let id = super::gguf::gguf_identity(&g, ngram_dir.as_deref())?;
-            (config, format!("gguf-{id}"), ngram_dir)
+            (config, format!("gguf-{id}"), ngram_dir, mmproj_path)
         } else {
             let config = Qwen4ExpConfig::from_model_dir(&dir)?;
-            (config, super::config::checkpoint_identity(dir.as_ref())?, None)
+            (config, super::config::checkpoint_identity(dir.as_ref())?, None, None)
         };
         ensure!(
             config.linear_key_head_dim == GDN_HEAD_DIM
@@ -1812,7 +1833,12 @@ impl Qwen4ExpModel {
                     }
                 })
                 .or_else(|| {
-                    let file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
+                    let mut file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
+                    if let Some(mp) = mmproj_path.as_deref()
+                        && let Ok(meta) = std::fs::metadata(mp)
+                    {
+                        file_bytes = file_bytes.saturating_add(meta.len());
+                    }
                     let ram = machine_memory.or_else(weights::physical_memory);
                     let avail = machine_memory
                         .is_none()
@@ -1840,6 +1866,7 @@ impl Qwen4ExpModel {
                 expert_slots,
                 expert_usage,
                 expert_usage_out,
+                mmproj_path.as_deref(),
                 effective_limit,
                 session_context,
             )?
@@ -5609,6 +5636,7 @@ impl LanguageModel for Qwen4ExpModel {
             expert_usage_out,
             session_context,
             options.ngram_checkpoint.as_deref(),
+            options.mmproj.as_deref(),
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);

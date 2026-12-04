@@ -132,15 +132,22 @@ pub fn attention_full_bf16(
         qkv.dtype() == DType::BF16 && out.dtype() == DType::BF16,
         "attention expects BF16"
     );
-    let pipeline = ctx.pipeline("vision_attn_nax_d72", SOURCE, MslVersion::V4_0)?;
+    let (pipeline, groups) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
+        (
+            ctx.pipeline("vision_attn_scalar_d72", SOURCE, MslVersion::V3_1)?,
+            (n, heads, 1),
+        )
+    } else {
+        (
+            ctx.pipeline("vision_attn_nax_d72", SOURCE, MslVersion::V4_0)?,
+            (n.div_ceil(ATTN_BQ), heads, 1),
+        )
+    };
     pass.dispatch_with(
         &pipeline,
         &[qkv.binding(), out.binding()],
         &[Param::U32(n as u32), Param::U32(h as u32), Param::F32(scale)],
-        Grid::Threadgroups {
-            groups: (n.div_ceil(ATTN_BQ), heads, 1),
-            threadgroup: (ATTN_THREADS, 1, 1),
-        },
+        Grid::Threadgroups { groups, threadgroup: (ATTN_THREADS, 1, 1) },
     )
 }
 

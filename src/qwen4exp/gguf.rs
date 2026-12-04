@@ -35,7 +35,7 @@ use rayon::prelude::*;
 
 use super::config::{
     EosTokenIds, GateAct, IndexerConfig, LayerType, MtpConfig, PleConfig,
-    QuantizationConfig, Qwen4ExpConfig, RopeParameters, StoragePolicy,
+    QuantizationConfig, Qwen4ExpConfig, RopeParameters, StoragePolicy, VisionConfig,
 };
 use super::expert_cache::ExpertCache;
 use super::expert_store::{
@@ -1505,10 +1505,224 @@ pub fn resolve_ngram_source(
 }
 
 pub fn ngram_table_dir(given: Option<&Path>) -> Result<PathBuf> {
-    given.map(Path::to_path_buf).or_else(|| std::env::var_os("LILY_NGRAM_TABLE").map(PathBuf::from)).context(
-        "pass --ngram-checkpoint (or set LILY_NGRAM_TABLE) to an engram GGUF file or \
+    given
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("LILY_NGRAM_TABLE").map(PathBuf::from))
+        .context(
+            "pass --ngram-checkpoint (or set LILY_NGRAM_TABLE) to an engram GGUF file or \
          a lily checkpoint directory",
-    )
+        )
+}
+
+/// Checks that `mmproj` is a `qwen3vl_merger` CLIP vision projector matching
+/// `text_hidden` and returns its parsed hyperparameters (without token ids).
+fn check_mmproj_header(mmproj: &Gguf, text_hidden: usize) -> Result<VisionConfig> {
+    let arch = mmproj.architecture()?;
+    ensure!(arch == "clip", "mmproj architecture is {arch:?}, expected \"clip\"");
+    if let Some(Value::Bool(has_v)) = mmproj.get("clip.has_vision_encoder") {
+        ensure!(*has_v, "mmproj declares clip.has_vision_encoder = false");
+    }
+    let proj_type = mmproj
+        .str("clip.projector_type")
+        .or_else(|_| mmproj.str("clip.vision.projector_type"))?;
+    ensure!(
+        proj_type == "qwen3vl_merger",
+        "mmproj projector_type is {proj_type:?}, expected \"qwen3vl_merger\""
+    );
+    let out_hidden_size = mmproj.u64("clip.vision.projection_dim")? as usize;
+    ensure!(
+        out_hidden_size == text_hidden,
+        "mmproj clip.vision.projection_dim {out_hidden_size} != text hidden_size {text_hidden}"
+    );
+    let depth = mmproj.u64("clip.vision.block_count")? as usize;
+    let hidden_size = mmproj.u64("clip.vision.embedding_length")? as usize;
+    let num_heads = mmproj.u64("clip.vision.attention.head_count")? as usize;
+    let intermediate_size = mmproj.u64("clip.vision.feed_forward_length")? as usize;
+    let patch_size = mmproj.u64("clip.vision.patch_size")? as usize;
+    let spatial_merge_size =
+        mmproj.u64("clip.vision.spatial_merge_size").unwrap_or(2) as usize;
+    ensure!(
+        num_heads > 0
+            && hidden_size.is_multiple_of(num_heads)
+            && hidden_size / num_heads == crate::kernels::vision::ATTN_D,
+        "mmproj head dim {} / {} != compiled attention head dim {}",
+        hidden_size,
+        num_heads,
+        crate::kernels::vision::ATTN_D
+    );
+    if let Some(Value::Array(flags)) = mmproj.get("clip.vision.is_deepstack_layers") {
+        ensure!(
+            !flags.iter().any(|v| matches!(v, Value::Bool(true))),
+            "mmproj enables deepstack vision layers, which lily does not support"
+        );
+    }
+    if let Ok(eps) = mmproj.f32("clip.vision.attention.layer_norm_epsilon") {
+        ensure!(
+            (eps - 1e-6).abs() <= 1e-7,
+            "mmproj layer_norm_epsilon {eps} != expected 1e-6"
+        );
+    }
+    for key in ["clip.vision.image_mean", "clip.vision.image_std"] {
+        if let Some(Value::Array(vals)) = mmproj.get(key) {
+            ensure!(
+                vals.len() == 3
+                    && vals
+                        .iter()
+                        .all(|v| v.as_f32().is_some_and(|x| (x - 0.5).abs() <= 1e-4)),
+                "mmproj {key} must be [0.5, 0.5, 0.5]"
+            );
+        }
+    }
+    let pos = mmproj.require("v.position_embd.weight")?;
+    ensure!(
+        pos.dims.len() == 2 && pos.dims[0] as usize == hidden_size,
+        "mmproj v.position_embd.weight dims {:?} do not match hidden_size {hidden_size}",
+        pos.dims
+    );
+    let num_position_embeddings = pos.dims[1] as usize;
+    let p0 = mmproj.require("v.patch_embd.weight")?;
+    let p1 = mmproj.require("v.patch_embd.weight.1")?;
+    ensure!(
+        p0.dims.len() == 4
+            && p0.dims[0] as usize == patch_size
+            && p0.dims[1] as usize == patch_size
+            && p0.dims[3] as usize == hidden_size
+            && p1.dims == p0.dims,
+        "mmproj v.patch_embd.weight dims {:?} / {:?} do not match patch_size {patch_size} and hidden_size {hidden_size}",
+        p0.dims,
+        p1.dims
+    );
+    let in_channels = p0.dims[2] as usize;
+    ensure!(in_channels == 3, "mmproj in_channels {in_channels} != 3");
+
+    let cfg = VisionConfig {
+        depth,
+        hidden_size,
+        num_heads,
+        intermediate_size,
+        patch_size,
+        temporal_patch_size: 2,
+        spatial_merge_size,
+        in_channels,
+        num_position_embeddings,
+        out_hidden_size,
+        hidden_act: "gelu_pytorch_tanh".to_owned(),
+        deepstack_visual_indexes: Vec::new(),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        vision_end_token_id: 0,
+        tensors: 3 + 12 * depth + 6,
+    };
+    Ok(cfg)
+}
+
+/// Parses a `VisionConfig` from a `qwen3vl_merger` `mmproj` GGUF and resolves
+/// its special vision token ids from the companion text GGUF's vocabulary.
+pub fn vision_config_from_mmproj(
+    mmproj: &Gguf,
+    text: &Gguf,
+    text_hidden: usize,
+) -> Result<VisionConfig> {
+    let mut cfg = check_mmproj_header(mmproj, text_hidden)?;
+    let Some(Value::Array(tokens)) = text.get("tokenizer.ggml.tokens") else {
+        bail!("text GGUF has no tokenizer.ggml.tokens array");
+    };
+    let (mut start, mut end, mut image, mut video) = (None, None, None, None);
+    for (idx, v) in tokens.iter().enumerate().rev() {
+        let Some(s) = v.as_str() else { continue };
+        match s {
+            "<|vision_start|>" if start.is_none() => start = Some(idx),
+            "<|vision_end|>" if end.is_none() => end = Some(idx),
+            "<|image_pad|>" if image.is_none() => image = Some(idx),
+            "<|video_pad|>" if video.is_none() => video = Some(idx),
+            _ => continue,
+        }
+        if start.is_some() && end.is_some() && image.is_some() && video.is_some() {
+            break;
+        }
+    }
+    let to_u32 = |id: Option<usize>, name: &str| -> Result<u32> {
+        let idx = id.with_context(|| format!("text GGUF vocabulary missing {name}"))?;
+        Ok(u32::try_from(idx)?)
+    };
+    cfg.vision_start_token_id = to_u32(start, "<|vision_start|>")?;
+    cfg.vision_end_token_id = to_u32(end, "<|vision_end|>")?;
+    cfg.image_token_id = to_u32(image, "<|image_pad|>")?;
+    cfg.video_token_id = to_u32(video, "<|video_pad|>")?;
+    Ok(cfg)
+}
+
+fn mmproj_precision_rank(path: &Path, g: &Gguf) -> u8 {
+    let ft = g.u64("general.file_type").ok();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ft == Some(32) || name.contains("bf16") {
+        0
+    } else if ft == Some(1) || name.contains("f16") {
+        1
+    } else if ft == Some(0) || name.contains("f32") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Resolves a compatible `qwen3vl_merger` `mmproj` GGUF for `model_path`:
+/// 1. explicit `--mmproj <PATH>` (validated immediately),
+/// 2. auto-discovered `mmproj*.gguf` in `model_path`'s directory,
+/// 3. auto-discovered `mmproj*.gguf` in `model_path`'s parent directory
+///    (matching Unsloth's repo layout where `mmproj-BF16.gguf` sits beside the
+///    per-quant folders such as `UD-Q6_K_XL/`).
+/// When several precisions exist in the same directory, prefers BF16 > F16 > F32.
+pub fn resolve_mmproj(
+    model_path: &Path,
+    text_hidden: usize,
+    given: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = given {
+        let g = Gguf::open(path)
+            .with_context(|| format!("opening mmproj {}", path.display()))?;
+        check_mmproj_header(&g, text_hidden)
+            .with_context(|| format!("invalid mmproj {}", path.display()))?;
+        return Ok(Some(path.to_path_buf()));
+    }
+    let dirs = [model_path.parent(), model_path.parent().and_then(Path::parent)];
+    for dir in dirs.into_iter().flatten() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut found: Vec<(u8, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == model_path || p.extension().and_then(|e| e.to_str()) != Some("gguf")
+            {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().contains("mmproj") {
+                continue;
+            }
+            let Ok(g) = Gguf::open(&p) else {
+                continue;
+            };
+            if check_mmproj_header(&g, text_hidden).is_ok() {
+                found.push((mmproj_precision_rank(&p, &g), name.to_owned(), p));
+            }
+        }
+        if !found.is_empty() {
+            found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            if let Some((_, _, best)) = found.into_iter().next() {
+                return Ok(Some(best));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Estimates GPU bytes of resident non-expert weights for a GGUF load
@@ -1704,7 +1918,8 @@ fn plan_gguf_expert_buckets(
 }
 
 /// Loads the model's weights from the GGUF at `path`, the draft head when
-/// `with_mtp`. Takes the machine's instance lock first.
+/// `with_mtp`, and the vision tower from `mmproj_path` when both it and
+/// `config.vision` are present. Takes the machine's instance lock first.
 #[allow(clippy::too_many_arguments)]
 pub fn load(
     ctx: &MetalContext,
@@ -1715,6 +1930,7 @@ pub fn load(
     expert_slots: Option<usize>,
     expert_usage: Option<PathBuf>,
     expert_usage_out: Option<PathBuf>,
+    mmproj_path: Option<&Path>,
     memory_limit: Option<u64>,
     session_context: Option<SessionContext>,
 ) -> Result<ModelWeights> {
@@ -1761,9 +1977,27 @@ pub fn load(
         .min(default_session.max(512 << 20)),
         None => default_session,
     };
+    let mmproj = match (&config.vision, mmproj_path) {
+        (Some(v), Some(mp)) => Some((
+            Gguf::open(mp)
+                .with_context(|| format!("opening mmproj {}", mp.display()))?,
+            v,
+        )),
+        _ => None,
+    };
+    let vision_bytes: u64 = mmproj
+        .as_ref()
+        .map(|(mm, _)| {
+            mm.tensors
+                .iter()
+                .map(|t| t.dims.iter().product::<u64>().saturating_mul(2))
+                .sum()
+        })
+        .unwrap_or(0);
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
     let resident_bytes =
-        gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp);
+        gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp)
+            .saturating_add(vision_bytes);
 
     let planned = if expert_slots.is_some() || memory_limit.is_some() {
         let store = GgufExpertStore::open(&g, config)?;
@@ -1786,6 +2020,10 @@ pub fn load(
     let before_map = ctx.current_allocated() as u64;
     let skip_trunk_experts = planned.as_ref().map(|_| config.num_hidden_layers);
     let mapped = Mapped::map(ctx, &g, path, first_unused, paged, skip_trunk_experts)?;
+    let vision = match mmproj {
+        Some((mm, v)) => Some(Box::new(super::vision_weights::load_gguf(ctx, &mm, v)?)),
+        None => None,
+    };
     let mapped_bytes = (ctx.current_allocated() as u64).saturating_sub(before_map);
     let remaining_resident = resident_bytes.saturating_sub(mapped_bytes);
 
@@ -1984,7 +2222,7 @@ pub fn load(
         final_mixer,
         layers,
         mtp,
-        vision: None,
+        vision,
         expert_cache,
         buffers,
         planned_memory: super::weights::physical_memory(),

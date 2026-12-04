@@ -270,9 +270,9 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     vision: VisionMode,
 
-    /// Multimodal projector GGUF (`mmproj`) for EmbeddingGemma 2 (`/v1/embeddings`
-    /// image, audio, and video). Auto-discovered beside the model when omitted
-    /// unless `--vision off`.
+    /// Multimodal projector GGUF (`mmproj`) for GGUF checkpoints whose vision
+    /// or audio tower lives in a companion file (Qwen4-35B-A3B, EmbeddingGemma 2).
+    /// Auto-discovered beside the model when omitted unless `--vision off`.
     #[arg(long)]
     mmproj: Option<PathBuf>,
 

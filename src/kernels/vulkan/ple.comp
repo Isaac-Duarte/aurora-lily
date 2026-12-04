@@ -8,6 +8,14 @@
 #define TG 256
 #define PLE_MAX_CONTEXT 16  // (kernel-1)*dilation entries the conv window holds
 
+uint16_t ple_bf16(float f) { return uint16_t(bf16_rne_bits(floatBitsToUint(f))); }
+uvec2 ple_bf16x4(vec4 v) {
+    uvec4 u = floatBitsToUint(v);
+    uint b0 = bf16_rne_bits(u.x), b1 = bf16_rne_bits(u.y);
+    uint b2 = bf16_rne_bits(u.z), b3 = bf16_rne_bits(u.w);
+    return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
 // out[r, j*K .. (j+1)*K] = table[ids[r, j]]: one thread per (code word, head,
 // row). The table is tens of GB: its row offsets are 64-bit addresses.
 #ifdef KERNEL_ple_gather_q4_bf16
@@ -20,16 +28,16 @@ void main() {
     uint64_t row = U32(arg(3)).v[r * NH + j];
     uint groups = K / GS;
     uint g = w / (GS / 8);
-    float s = float(BF16(arg(1) + 2 * row * groups).v[g]);
-    float b = float(BF16(arg(2) + 2 * row * groups).v[g]);
+    float s = bf16_value(U16(arg(1) + 2 * row * groups).v[g]);
+    float b = bf16_value(U16(arg(2) + 2 * row * groups).v[g]);
     uint word = U32(arg(0) + 4 * row * words).v[w];
     vec4 lo = vec4(float((word >> 0) & 0xFu), float((word >> 4) & 0xFu),
                    float((word >> 8) & 0xFu), float((word >> 12) & 0xFu));
     vec4 hi = vec4(float((word >> 16) & 0xFu), float((word >> 20) & 0xFu),
                    float((word >> 24) & 0xFu), float((word >> 28) & 0xFu));
-    BF16x4 dst = BF16x4(arg(4) + 2 * (uint64_t(r) * NH + j) * K);
-    dst.v[2 * w] = bf16_rne(lo * s + b);
-    dst.v[2 * w + 1] = bf16_rne(hi * s + b);
+    U32x2 dst = U32x2(arg(4) + 2 * (uint64_t(r) * NH + j) * K);
+    dst.v[2 * w] = ple_bf16x4(lo * s + b);
+    dst.v[2 * w + 1] = ple_bf16x4(hi * s + b);
 }
 #endif
 
@@ -43,10 +51,10 @@ void main() {
     float inv_sqrt_h = arg_f32(6);
     uint seg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    BF16 key = BF16(arg(0) + 2 * uint64_t(seg) * H), query = BF16(arg(1) + 2 * uint64_t(seg) * H);
-    BF16 value = BF16(arg(2) + 2 * uint64_t(seg / G) * H), gated = BF16(arg(3) + 2 * uint64_t(seg) * H);
+    U16 key = U16(arg(0) + 2 * uint64_t(seg) * H), query = U16(arg(1) + 2 * uint64_t(seg) * H);
+    U16 value = U16(arg(2) + 2 * uint64_t(seg / G) * H), gated = U16(arg(3) + 2 * uint64_t(seg) * H);
     float acc = 0.0;
-    for (uint i = tid; i < H; i += TG) acc += float(key.v[i]) * float(query.v[i]);
+    for (uint i = tid; i < H; i += TG) acc += bf16_value(key.v[i]) * bf16_value(query.v[i]);
     acc = subgroupAdd(acc);
     if (lane == 0) partial[sg] = acc;
     barrier();
@@ -60,7 +68,7 @@ void main() {
     }
     barrier();
     float s = gate_s;
-    for (uint i = tid; i < H; i += TG) gated.v[i] = bf16_rne(s * float(value.v[i]));
+    for (uint i = tid; i < H; i += TG) gated.v[i] = ple_bf16(s * bf16_value(value.v[i]));
 }
 #endif
 
@@ -72,24 +80,24 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint C = arg_u32(6), KD = arg_u32(7), DIL = arg_u32(8), M = arg_u32(9);
     uint c = thread_position_in_grid.x;
-    BF16 win_in = BF16(arg(0)), win_out = BF16(arg(1)), w = BF16(arg(3));
+    U16 win_in = U16(arg(0)), win_out = U16(arg(1)), w = U16(arg(3));
     uint S = (KD - 1) * DIL;
     float win[PLE_MAX_CONTEXT];
-    for (uint s = 0; s < S; ++s) win[s] = float(win_in.v[c * S + s]);
+    for (uint s = 0; s < S; ++s) win[s] = bf16_value(win_in.v[c * S + s]);
     for (uint m = 0; m < M; ++m) {
         uint64_t row = uint64_t(m) * C;
-        float xc = float(BF16(arg(2) + 2 * row).v[c]);
-        float acc = xc * float(w.v[(KD - 1) * C + c]);
+        float xc = bf16_value(U16(arg(2) + 2 * row).v[c]);
+        float acc = xc * bf16_value(w.v[(KD - 1) * C + c]);
         for (uint t = 0; t + 1 < KD; ++t) {
-            acc += win[S - (KD - 1 - t) * DIL] * float(w.v[t * C + c]);
+            acc += win[S - (KD - 1 - t) * DIL] * bf16_value(w.v[t * C + c]);
         }
         float conv = acc / (1.0 + exp(-acc));
-        BF16 hyper = BF16(arg(5) + 2 * row);
-        hyper.v[c] = bf16_rne(float(hyper.v[c]) + float(BF16(arg(4) + 2 * row).v[c]) + conv);
+        U16 hyper = U16(arg(5) + 2 * row);
+        hyper.v[c] = ple_bf16(bf16_value(hyper.v[c]) + bf16_value(U16(arg(4) + 2 * row).v[c]) + conv);
         for (uint s = 0; s + 1 < S; ++s) win[s] = win[s + 1];
         win[S - 1] = xc;
     }
-    for (uint s = 0; s < S; ++s) win_out.v[c * S + s] = bf16_rne(win[s]);
+    for (uint s = 0; s < S; ++s) win_out.v[c * S + s] = ple_bf16(win[s]);
 }
 #endif
 
@@ -99,16 +107,16 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint C = arg_u32(5), KD = arg_u32(6), DIL = arg_u32(7);
     uint c = thread_position_in_grid.x;
-    BF16 window = BF16(arg(0)), w = BF16(arg(2)), hyper = BF16(arg(4));
+    U16 window = U16(arg(0)), w = U16(arg(2)), hyper = U16(arg(4));
     uint S = (KD - 1) * DIL;
-    float xc = float(BF16(arg(1)).v[c]);
-    float acc = xc * float(w.v[(KD - 1) * C + c]);
+    float xc = bf16_value(U16(arg(1)).v[c]);
+    float acc = xc * bf16_value(w.v[(KD - 1) * C + c]);
     for (uint t = 0; t + 1 < KD; ++t) {
-        acc += float(window.v[c * S + S - (KD - 1 - t) * DIL]) * float(w.v[t * C + c]);
+        acc += bf16_value(window.v[c * S + S - (KD - 1 - t) * DIL]) * bf16_value(w.v[t * C + c]);
     }
     float conv = acc / (1.0 + exp(-acc));
-    hyper.v[c] = bf16_rne(float(hyper.v[c]) + float(BF16(arg(3)).v[c]) + conv);
+    hyper.v[c] = ple_bf16(bf16_value(hyper.v[c]) + bf16_value(U16(arg(3)).v[c]) + conv);
     for (uint s = 0; s + 1 < S; ++s) window.v[c * S + s] = window.v[c * S + s + 1];
-    window.v[c * S + S - 1] = bf16_rne(xc);
+    window.v[c * S + S - 1] = ple_bf16(xc);
 }
 #endif

@@ -31,7 +31,7 @@ void main() {
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint gid = thread_position_in_grid.x;
-    BF16(arg(2)).v[gid] = bfloat16_t(float(BF16(arg(0)).v[gid]) + float(BF16(arg(1)).v[gid]));
+    U16(arg(2)).v[gid] = bf16_bits(bf16_value(U16(arg(0)).v[gid]) + bf16_value(U16(arg(1)).v[gid]));
 }
 #endif
 
@@ -40,9 +40,9 @@ void main() {
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint gid = thread_position_in_grid.x;
-    float g = float(BF16(arg(0)).v[gid]);
+    float g = bf16_value(U16(arg(0)).v[gid]);
     float s = g / (1.0 + exp(-g));
-    BF16(arg(2)).v[gid] = bfloat16_t(s * float(BF16(arg(1)).v[gid]));
+    U16(arg(2)).v[gid] = bf16_bits(s * bf16_value(U16(arg(1)).v[gid]));
 }
 #endif
 
@@ -52,10 +52,10 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint N = arg_u32(2), c = thread_position_in_grid.x, r = thread_position_in_grid.y;
     if (c >= N) return;
-    BF16 gu = BF16(arg(0) + 2 * (uint64_t(r) * 2 * N));
-    float g = float(gu.v[c]);
+    U16 gu = U16(arg(0) + 2 * (uint64_t(r) * 2 * N));
+    float g = bf16_value(gu.v[c]);
     float s = g / (1.0 + exp(-g));
-    BF16(arg(1) + 2 * (uint64_t(r) * N)).v[c] = bfloat16_t(s * float(gu.v[N + c]));
+    U16(arg(1) + 2 * (uint64_t(r) * N)).v[c] = bf16_bits(s * bf16_value(gu.v[N + c]));
 }
 #endif
 
@@ -64,8 +64,8 @@ void main() {
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint gid = thread_position_in_grid.x;
-    float g = float(BF16(arg(0)).v[gid]);
-    BF16(arg(2)).v[gid] = bfloat16_t(float(BF16(arg(1)).v[gid]) / (1.0 + exp(-g)));
+    float g = bf16_value(U16(arg(0)).v[gid]);
+    U16(arg(2)).v[gid] = bf16_bits(bf16_value(U16(arg(1)).v[gid]) / (1.0 + exp(-g)));
 }
 #endif
 
@@ -76,10 +76,10 @@ void main() {
     uvec4 w = U32x4(arg(5)).v[0];
     uint n_total = arg_u32(6), col = thread_position_in_grid.x;
     uint64_t row = thread_position_in_grid.y;
-    bfloat16_t v = BF16(arg(0) + 2 * (row * n_total)).v[col];
+    uint16_t v = U16(arg(0) + 2 * (row * n_total)).v[col];
     for (uint d = 0; d < 4; ++d) {
         if (col < w[d]) {
-            BF16(arg(1 + d) + 2 * (row * w[d])).v[col] = v;
+            U16(arg(1 + d) + 2 * (row * w[d])).v[col] = v;
             return;
         }
         col -= w[d];
@@ -92,7 +92,7 @@ void main() {
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint row = arg_u32(2), H = arg_u32(3), gid = thread_position_in_grid.x;
-    BF16(arg(1)).v[gid] = BF16(arg(0) + 2 * (uint64_t(row) * H)).v[gid];
+    U16(arg(1)).v[gid] = U16(arg(0) + 2 * (uint64_t(row) * H)).v[gid];
 }
 #endif
 
@@ -102,7 +102,7 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint H = arg_u32(3), gid = thread_position_in_grid.x;
     uint i = gid / H, d = gid % H;
-    BF16(arg(2)).v[gid] = BF16(arg(0) + 2 * (uint64_t(U32(arg(1)).v[i]) * H)).v[d];
+    U16(arg(2)).v[gid] = U16(arg(0) + 2 * (uint64_t(U32(arg(1)).v[i]) * H)).v[d];
 }
 #endif
 
@@ -287,9 +287,9 @@ float erf_f32(float x) {
 // x = gelu(x) in place: erf_form 0 the tanh approximation, 1 the erf form.
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    BF16 x = BF16(arg(0));
+    U16 x = U16(arg(0));
     uint erf_form = arg_u32(1), gid = thread_position_in_grid.x;
-    float v = float(x.v[gid]);
+    float v = bf16_value(x.v[gid]);
     float g;
     if (erf_form != 0u) {
         g = 0.5 * v * (1.0 + erf_f32(v * 0.70710678118654752));
@@ -297,6 +297,6 @@ void main() {
         float u = 0.79788456080286536 * (v + 0.044715 * v * v * v);
         g = v / (1.0 + exp(-2.0 * u));
     }
-    x.v[gid] = bfloat16_t(g);
+    x.v[gid] = bf16_bits(g);
 }
 #endif

@@ -2,6 +2,7 @@
 // The kernels of src/kernels/metal/norm.metal: row-wise weighted RMSNorm and
 // LayerNorm with fp32 reduction. The comments there say why each is as it
 // is; this is the same arithmetic in the same order.
+#define LILY_BF16_BITS
 #include "common.glsl"
 
 #define TG 256
@@ -12,19 +13,19 @@ shared float partial[TG / 32];
 #ifdef KERNEL_add_rmsnorm_bf16
 shared float inv_rms;
 void main() {
-    BF16 x = BF16(arg(0)), b = BF16(arg(1)), w = BF16(arg(2)), dst = BF16(arg(3));
+    U16 x = U16(arg(0)), b = U16(arg(1)), w = U16(arg(2)), dst = U16(arg(3));
     float eps = arg_f32(4), w_bias = arg_f32(5);
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    bfloat16_t cached[8];
+    uint16_t cached[8];
 
     float acc = 0.0;
     for (uint j = 0; j < 8; ++j) {
         uint i = tid + j * TG;
-        bfloat16_t y = bfloat16_t(float(x.v[row * RESIDUAL_H + i]) + float(b.v[row * RESIDUAL_H + i]));
+        uint16_t y = bf16_bits(bf16_value(x.v[row * RESIDUAL_H + i]) + bf16_value(b.v[row * RESIDUAL_H + i]));
         cached[j] = y;
         x.v[row * RESIDUAL_H + i] = y;
-        float v = float(y);
+        float v = bf16_value(y);
         acc += v * v;
     }
     acc = subgroupAdd(acc);
@@ -38,8 +39,8 @@ void main() {
     barrier();
     for (uint j = 0; j < 8; ++j) {
         uint i = tid + j * TG;
-        float gain = w_bias + float(w.v[i]);
-        dst.v[row * RESIDUAL_H + i] = bfloat16_t(float(cached[j]) * inv_rms * gain);
+        float gain = w_bias + bf16_value(w.v[i]);
+        dst.v[row * RESIDUAL_H + i] = bf16_bits(bf16_value(cached[j]) * inv_rms * gain);
     }
 }
 #endif
@@ -47,7 +48,7 @@ void main() {
 #ifdef KERNEL_rmsnorm_bf16
 shared float inv_rms;
 void main() {
-    BF16 x = BF16(arg(0)), w = BF16(arg(1)), dst = BF16(arg(2));
+    U16 x = U16(arg(0)), w = U16(arg(1)), dst = U16(arg(2));
     uint H = arg_u32(3);
     float eps = arg_f32(4), w_bias = arg_f32(5);
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -55,7 +56,7 @@ void main() {
 
     float acc = 0.0;
     for (uint i = tid; i < H; i += TG) {
-        float v = float(x.v[row * H + i]);
+        float v = bf16_value(x.v[row * H + i]);
         acc += v * v;
     }
     acc = subgroupAdd(acc);
@@ -68,8 +69,8 @@ void main() {
     }
     barrier();
     for (uint i = tid; i < H; i += TG) {
-        float gain = w_bias + float(w.v[i]);
-        dst.v[row * H + i] = bfloat16_t(float(x.v[row * H + i]) * inv_rms * gain);
+        float gain = w_bias + bf16_value(w.v[i]);
+        dst.v[row * H + i] = bf16_bits(bf16_value(x.v[row * H + i]) * inv_rms * gain);
     }
 }
 #endif
@@ -77,7 +78,7 @@ void main() {
 #ifdef KERNEL_layernorm_bf16
 shared float stat;
 void main() {
-    BF16 x = BF16(arg(0)), w = BF16(arg(1)), b = BF16(arg(2)), dst = BF16(arg(3));
+    U16 x = U16(arg(0)), w = U16(arg(1)), b = U16(arg(2)), dst = U16(arg(3));
     uint H = arg_u32(4);
     float eps = arg_f32(5);
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -85,10 +86,10 @@ void main() {
 
     // The row's elements: a 64-bit offset goes into the address (an array
     // index is 32 bits).
-    x = BF16(arg(0) + 2 * uint64_t(row) * H);
-    dst = BF16(arg(3) + 2 * uint64_t(row) * H);
+    x = U16(arg(0) + 2 * uint64_t(row) * H);
+    dst = U16(arg(3) + 2 * uint64_t(row) * H);
     float acc = 0.0;
-    for (uint i = tid; i < H; i += TG) acc += float(x.v[i]);
+    for (uint i = tid; i < H; i += TG) acc += bf16_value(x.v[i]);
     acc = subgroupAdd(acc);
     if (lane == 0) partial[sg] = acc;
     barrier();
@@ -102,7 +103,7 @@ void main() {
 
     float sq = 0.0;
     for (uint i = tid; i < H; i += TG) {
-        float d = float(x.v[i]) - mean;
+        float d = bf16_value(x.v[i]) - mean;
         sq += d * d;
     }
     sq = subgroupAdd(sq);
@@ -118,8 +119,8 @@ void main() {
     float inv_std = stat;
 
     for (uint i = tid; i < H; i += TG) {
-        float v = (float(x.v[i]) - mean) * inv_std;
-        dst.v[i] = bfloat16_t(v * float(w.v[i]) + float(b.v[i]));
+        float v = (bf16_value(x.v[i]) - mean) * inv_std;
+        dst.v[i] = bf16_bits(v * bf16_value(w.v[i]) + bf16_value(b.v[i]));
     }
 }
 #endif

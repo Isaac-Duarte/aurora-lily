@@ -32,7 +32,9 @@ vec4 qsa_bf16x4(uvec2 w) {
     defined(KERNEL_qsa_block_keys_bf16) || defined(KERNEL_qsa_block_keys_mrope_bf16)
 shared float partial[TG / 32];
 shared float inv_rms;
-shared bfloat16_t normed[TG];
+shared uint16_t normed[TG];
+
+uint16_t qsa_bf16_u16(float f) { return uint16_t(qsa_bf16_bits(f) >> 16u); }
 
 float qsa_rope_position(uint seq_index, int rope_delta) {
     return float(int(seq_index) + rope_delta);
@@ -48,7 +50,7 @@ uint qsa_mrope_axis(uint j, uint sec_h_end, uint sec_w_end) {
 // RMSNorm(+1) of one D-wide row held in `value` per thread into `normed`.
 // The scalar and the M-RoPE kernels must agree bit for bit, so the
 // arithmetic is `precise` (one order, no contraction) in both.
-void qsa_norm_row(float value, BF16 w, uint D, float eps) {
+void qsa_norm_row(float value, U16 w, uint D, float eps) {
     uint tid = thread_index_in_threadgroup;
     precise float acc = subgroupAdd(value * value);
     if (thread_index_in_simdgroup == 0) partial[simdgroup_index_in_threadgroup] = acc;
@@ -60,28 +62,28 @@ void qsa_norm_row(float value, BF16 w, uint D, float eps) {
         inv_rms = rms;
     }
     barrier();
-    precise float n = value * inv_rms * (1.0 + float(w.v[tid]));
-    normed[tid] = qsa_bf16(n);
+    precise float n = value * inv_rms * (1.0 + bf16_value(w.v[tid]));
+    normed[tid] = qsa_bf16_u16(n);
     barrier();
 }
 
 // The row's partial NeoX RoPE at `position` from `normed` into `dst`: one
 // pair with the reference's bf16 arithmetic (cos/sin, both products and the
 // sum each rounded to bf16), the dims past `rot` copied.
-void qsa_rope_row(BF16 dst, uint rot, float position, float theta) {
+void qsa_rope_row(U16 dst, uint rot, float position, float theta) {
     uint tid = thread_index_in_threadgroup;
     uint half_rot = rot / 2;
     if (tid < half_rot) {
         precise float angle = position * pow(theta, -2.0 * float(tid) / float(rot));
         precise float c = qsa_round_bf16(cos(angle));
         precise float s = qsa_round_bf16(sin(angle));
-        precise float l = float(normed[tid]);
-        precise float h = float(normed[half_rot + tid]);
+        precise float l = bf16_value(normed[tid]);
+        precise float h = bf16_value(normed[half_rot + tid]);
         precise float lc = l * c, hs = h * s, hc = h * c, ls = l * s;
         precise float lo = qsa_round_bf16(lc) - qsa_round_bf16(hs);
         precise float hi = qsa_round_bf16(hc) + qsa_round_bf16(ls);
-        dst.v[tid] = qsa_bf16(lo);
-        dst.v[half_rot + tid] = qsa_bf16(hi);
+        dst.v[tid] = qsa_bf16_u16(lo);
+        dst.v[half_rot + tid] = qsa_bf16_u16(hi);
     } else if (tid >= rot) {
         dst.v[tid] = normed[tid];
     }
@@ -90,7 +92,7 @@ void qsa_rope_row(BF16 dst, uint rot, float position, float theta) {
 
 #if defined(KERNEL_qsa_prep_q_bf16) || defined(KERNEL_qsa_prep_q_mrope_bf16)
 void main() {
-    BF16 w = BF16(arg(1));
+    U16 w = U16(arg(1));
 #ifdef KERNEL_qsa_prep_q_mrope_bf16
     U32 positions = U32(arg(3));
     uint D = arg_u32(4), NH = arg_u32(5), rot = arg_u32(6), base_pos = arg_u32(7);
@@ -104,9 +106,9 @@ void main() {
     uint seg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint row = seg / NH;
     uint h = seg % NH;
-    BF16 src = BF16(arg(0) + 2 * (uint64_t(row) * (NH + 1) * D + uint64_t(h) * D));
-    BF16 dst = BF16(arg(2) + 2 * uint64_t(seg) * D);
-    qsa_norm_row(float(src.v[tid]), w, D, eps);
+    U16 src = U16(arg(0) + 2 * (uint64_t(row) * (NH + 1) * D + uint64_t(h) * D));
+    U16 dst = U16(arg(2) + 2 * uint64_t(seg) * D);
+    qsa_norm_row(bf16_value(src.v[tid]), w, D, eps);
     float position = 0.0;
     if (tid < rot / 2) {
 #ifdef KERNEL_qsa_prep_q_mrope_bf16
@@ -126,15 +128,15 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint D = arg_u32(2), NH = arg_u32(3), base_pos = arg_u32(4);
     uint d = thread_position_in_grid.x, m = thread_position_in_grid.y;
-    BF16(arg(1) + 2 * uint64_t(base_pos + m) * D).v[d] =
-        BF16(arg(0) + 2 * (uint64_t(m) * (NH + 1) * D + uint64_t(NH) * D)).v[d];
+    U16(arg(1) + 2 * uint64_t(base_pos + m) * D).v[d] =
+        U16(arg(0) + 2 * (uint64_t(m) * (NH + 1) * D + uint64_t(NH) * D)).v[d];
 }
 #endif
 
 #if defined(KERNEL_qsa_block_keys_bf16) || defined(KERNEL_qsa_block_keys_mrope_bf16)
 void main() {
     uint64_t cache = arg(0);
-    BF16 w = BF16(arg(1));
+    U16 w = U16(arg(1));
 #ifdef KERNEL_qsa_block_keys_mrope_bf16
     U32 positions = U32(arg(3));
     uint D = arg_u32(4), ratio = arg_u32(5), first_block = arg_u32(6), rot = arg_u32(7);
@@ -151,7 +153,7 @@ void main() {
     if (tg >= count) return;  // uniform per threadgroup
     uint b = first_block + tg;
     precise float pooled = 0.0;
-    for (uint i = 0; i < ratio; ++i) pooled += float(BF16(cache + 2 * uint64_t(b * ratio + i) * D).v[tid]);
+    for (uint i = 0; i < ratio; ++i) pooled += bf16_value(U16(cache + 2 * uint64_t(b * ratio + i) * D).v[tid]);
     precise float mean = pooled / float(ratio);
     float value = qsa_round_bf16(mean);
     qsa_norm_row(value, w, D, eps);
@@ -164,7 +166,7 @@ void main() {
         position = qsa_rope_position(b * ratio, rope_delta);
 #endif
     }
-    qsa_rope_row(BF16(arg(2) + 2 * uint64_t(b) * D), rot, position, theta);
+    qsa_rope_row(U16(arg(2) + 2 * uint64_t(b) * D), rot, position, theta);
 }
 #endif
 

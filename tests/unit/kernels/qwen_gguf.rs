@@ -41,18 +41,31 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
             GgmlType::F32 => {
                 blk.copy_from_slice(&rng.gen_range(-0.1f32..0.1).to_le_bytes())
             }
-            GgmlType::I32
-            | GgmlType::Q4_0
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Iq4Nl
+            GgmlType::Q5_1 => {
+                put_f16(blk, 0, rng.gen_range(0.001..0.02));
+                put_f16(blk, 2, rng.gen_range(-0.02..0.02));
+            }
+            GgmlType::Q5K => {
+                put_f16(blk, 0, rng.gen_range(0.001..0.01));
+                put_f16(blk, 2, rng.gen_range(0.001..0.01));
+            }
+            GgmlType::Q6K => put_f16(blk, 208, rng.gen_range(0.001..0.01)),
+            GgmlType::Iq4Nl
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq3Xxs
             | GgmlType::Iq2S
             | GgmlType::Iq2Xs
-            | GgmlType::Iq3Xxs
-            | GgmlType::Iq1S
-            | GgmlType::Iq4Xs
-            | GgmlType::Nvfp4
-            | GgmlType::Q2_0 => unreachable!(),
+            | GgmlType::Iq1S => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
+            GgmlType::Iq1M => {
+                let d_bits = f16::from_f32(rng.gen_range(0.001..0.01)).to_bits();
+                for s in 0..4 {
+                    let nib = ((d_bits >> (4 * s)) & 0xf) as u8;
+                    blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+                }
+            }
+            GgmlType::I32 | GgmlType::Q4_0 | GgmlType::Nvfp4 | GgmlType::Q2_0 => {
+                unreachable!()
+            }
         }
     }
     b
@@ -1308,5 +1321,481 @@ fn packed_down_rows_equal_one_row_calls_for_every_tail_and_type() {
                 }
             }
         }
+    }
+}
+
+/// Every Qwen4-35B-A3B tier quant type across GEMV (`Q5_K`, `Q6_K`, `IQ4_NL`),
+/// dequant (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`), quantized embeddings
+/// (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_NL`), MoE gate/up (all 13 types,
+/// both paired `K=512` and single `K=256`), and MoE down (all 13 types, both
+/// Qwen4 `F=512` `down2` packed and `F=256` generic, even & odd `used`,
+/// `m = 1..=4`) matches the CPU reference.
+#[test]
+fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4035);
+
+    // 1. New GEMV types (m = 1, 2, 4).
+    for ty in [GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl] {
+        let (rows, cols) = (37usize, 256usize);
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let cw = decode(ty, &raw);
+        let qw = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        for m in [1usize, 2, 4] {
+            let (xv, tx) = bf16_input(&ctx, &mut rng, m * cols);
+            let ty_out = Tensor::zeros(&ctx, &[m * rows], DType::F32).unwrap();
+            run(&ctx, |p| gemv(&ctx, p, &qw, &tx, &ty_out, m).unwrap());
+            let got = ty_out.to_f32().unwrap();
+            let mut want = vec![0.0f32; m * rows];
+            for i in 0..m {
+                for r in 0..rows {
+                    want[i * rows + r] =
+                        (0..cols).map(|c| cw[r * cols + c] * xv[i * cols + c]).sum();
+                }
+            }
+            assert_close(&got, &want, 1e-3, 1e-4);
+        }
+    }
+
+    // 2. New dequant types (bit-exact BF16 round-trip against CPU dequantize).
+    for ty in
+        [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl, GgmlType::Q5_1]
+    {
+        let (rows, cols) = (7usize, 256usize);
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let cw = decode(ty, &raw);
+        let qw = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let out = Tensor::zeros(&ctx, &[rows * cols], DType::BF16).unwrap();
+        run(&ctx, |p| dequant_bf16(&ctx, p, &qw, &out).unwrap());
+        let got: Vec<u16> = out
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        let want: Vec<u16> = cw.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        assert_eq!(got, want, "dequant {ty:?}");
+    }
+
+    // 3. Quantized embeddings: full, narrow, and verify draws.
+    for ty in
+        [GgmlType::Q8_0, GgmlType::Q6K, GgmlType::Q5K, GgmlType::Q4K, GgmlType::Iq4Nl]
+    {
+        let (h, low, spec, vocab) = (256usize, 6usize, 18usize, 22usize);
+        let n = low + (vocab - spec);
+        let raw = random_blocks(&mut rng, ty, n * h);
+        let cw: Vec<u16> =
+            decode(ty, &raw).iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let table = QWeight::from_bytes(&ctx, &raw, ty, h, n).unwrap();
+        let ids: Vec<u32> = vec![0, 5, 6, 17, 18, 21, 99];
+        let tids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            &[ids.len()],
+            DType::U32,
+        )
+        .unwrap();
+
+        // Full embed (clamps out-of-range id to n - 1).
+        let out = Tensor::zeros(&ctx, &[ids.len() * h], DType::BF16).unwrap();
+        run(&ctx, |p| embed_bf16(&ctx, p, &table, &tids, &out, ids.len()).unwrap());
+        let got: Vec<u16> = out
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        for (r, &id) in ids.iter().enumerate() {
+            let row = (id as usize).min(n - 1);
+            assert_eq!(
+                got[r * h..(r + 1) * h],
+                cw[row * h..(row + 1) * h],
+                "embed {ty:?} row {r}"
+            );
+        }
+
+        // Narrow embed (zeros between low and spec, and past vocab).
+        let out_n = Tensor::zeros(&ctx, &[ids.len() * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            embed_narrow_bf16(&ctx, p, &table, low, spec, &tids, &out_n, ids.len())
+                .unwrap()
+        });
+        let got_n: Vec<u16> = out_n
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        let narrow = |id: usize| -> Vec<u16> {
+            if id < low {
+                cw[id * h..(id + 1) * h].to_vec()
+            } else if id >= spec && id < vocab {
+                cw[(low + id - spec) * h..(low + id - spec + 1) * h].to_vec()
+            } else {
+                vec![0u16; h]
+            }
+        };
+        for (r, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                got_n[r * h..(r + 1) * h],
+                narrow(id as usize)[..],
+                "embed_narrow {ty:?} id {id}"
+            );
+        }
+
+        // Verify draws: accepted draft copies staged row, others read narrow table.
+        let inputs: Vec<u32> = vec![1, 12, 19, 4];
+        let draws: Vec<u32> = vec![12, 19, 3, 12];
+        let m = inputs.len();
+        let (staged_f, staged) = bf16_input(&ctx, &mut rng, m * h);
+        let staged_u16: Vec<u16> =
+            staged_f.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let tdraws =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&draws), &[m], DType::U32)
+                .unwrap();
+        let tinputs =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&inputs), &[m], DType::U32)
+                .unwrap();
+        let out_d = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            embed_draws_bf16(
+                &ctx, p, &table, low, spec, &tdraws, &tinputs, &staged, &out_d, m,
+            )
+            .unwrap()
+        });
+        let got_d: Vec<u16> = out_d
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        assert_eq!(got_d[0..h], staged_u16[h..2 * h], "draws {ty:?} row 0");
+        assert_eq!(got_d[h..2 * h], staged_u16[2 * h..3 * h], "draws {ty:?} row 1");
+        assert_eq!(got_d[2 * h..3 * h], narrow(3)[..], "draws {ty:?} row 2");
+        assert_eq!(got_d[3 * h..4 * h], narrow(12)[..], "draws {ty:?} row 3");
+    }
+
+    // 4. All 13 gate/up expert types (paired K=512 and single K=256).
+    for ty in [
+        GgmlType::Q8_0,
+        GgmlType::Q6K,
+        GgmlType::Q5K,
+        GgmlType::Q4K,
+        GgmlType::Iq4Xs,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq2S,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq1M,
+        GgmlType::Iq1S,
+        GgmlType::Bf16,
+    ] {
+        for k in [256usize, 512] {
+            let (experts, ff, m, used) = (4usize, 32usize, 2usize, 3usize);
+            let raw_g = random_blocks(&mut rng, ty, experts * ff * k);
+            let raw_u = random_blocks(&mut rng, ty, experts * ff * k);
+            let cg = decode(ty, &raw_g);
+            let cu = decode(ty, &raw_u);
+            let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, experts * ff).unwrap();
+            let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, experts * ff).unwrap();
+            let (xv, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let sel: Vec<u32> = (0..m * used).map(|s| (s % experts) as u32).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[m * used],
+                DType::U32,
+            )
+            .unwrap();
+            let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act, m, used).unwrap()
+            });
+            let got = act.to_f32().unwrap();
+            let mut want = vec![0.0f32; m * used * ff];
+            for slot in 0..m * used {
+                let i = slot / used;
+                let e = sel[slot] as usize;
+                for r in 0..ff {
+                    let row = (e * ff + r) * k;
+                    let g: f32 = (0..k).map(|c| cg[row + c] * xv[i * k + c]).sum();
+                    let u: f32 = (0..k).map(|c| cu[row + c] * xv[i * k + c]).sum();
+                    let g = bf16::from_f32(g).to_f32();
+                    let u = bf16::from_f32(u).to_f32();
+                    let sv = g / (1.0 + (-g).exp());
+                    want[slot * ff + r] = bf16::from_f32(sv * u).to_f32();
+                }
+            }
+            assert_close(&got, &want, 2e-2, 2e-3);
+        }
+    }
+
+    // 5. All 13 down expert types: Qwen4 F=512 (down2 packed) and F=256 (generic).
+    for ty in [
+        GgmlType::Q8_0,
+        GgmlType::Q6K,
+        GgmlType::Q5K,
+        GgmlType::Q4K,
+        GgmlType::Q2K,
+        GgmlType::Iq4Xs,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq2S,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2Xxs,
+        GgmlType::Mxfp4,
+        GgmlType::Bf16,
+    ] {
+        for (ff, used, m) in [(512usize, 8usize, 2usize), (512, 3, 3), (256, 3, 2)] {
+            let (experts, h) = (8usize, 64usize);
+            let raw = random_blocks(&mut rng, ty, experts * h * ff);
+            let cd = decode(ty, &raw);
+            let wd = QWeight::from_bytes(&ctx, &raw, ty, ff, experts * h).unwrap();
+            let (act_v, tact) = bf16_input(&ctx, &mut rng, m * used * ff);
+            let (sh_v, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> =
+                (0..m * used).map(|s| ((s * 3 + 1) % experts) as u32).collect();
+            let scores: Vec<f32> =
+                (0..m * used).map(|_| rng.gen_range(0.05..0.3)).collect();
+            let sg: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[m * used],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[m * used]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_down(
+                    &ctx,
+                    p,
+                    &wd,
+                    ff,
+                    h,
+                    &tact,
+                    &tsel,
+                    &tsc,
+                    Some(SharedAdd { out: &tsh, gate: &tsg }),
+                    &out,
+                    m,
+                    used,
+                )
+                .unwrap()
+            });
+            let got = out.to_f32().unwrap();
+            let mut want = vec![0.0f32; m * h];
+            for i in 0..m {
+                let gate = 1.0 / (1.0 + (-sg[i]).exp());
+                for r in 0..h {
+                    let mut c = 0.0f32;
+                    for s in 0..used {
+                        let slot = i * used + s;
+                        let e = sel[slot] as usize;
+                        let row = (e * h + r) * ff;
+                        let dot: f32 =
+                            (0..ff).map(|j| cd[row + j] * act_v[slot * ff + j]).sum();
+                        c += scores[slot] * bf16::from_f32(dot).to_f32();
+                    }
+                    c += gate * sh_v[i * h + r];
+                    want[i * h + r] = bf16::from_f32(c).to_f32();
+                }
+            }
+            assert_close(&got, &want, 2e-2, 2e-3);
+        }
+    }
+}
+
+/// On GPUs with matrix units (M5), grouped MoE prefill (`moe_grouped`) agrees
+/// with the decode gathers across every new Qwen4-35B-A3B tier type in both
+/// 64-row and 128-row tiles.
+#[test]
+fn qwen4_grouped_experts_match_gathers_for_all_tier_types() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4036);
+    let (k, ff, h, experts, used) = (256usize, 512usize, 128usize, 4usize, 2usize);
+    for (gu_ty, down_ty) in [
+        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
+        (GgmlType::Iq4Nl, GgmlType::Iq4Nl),
+        (GgmlType::Q6K, GgmlType::Q6K),
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Q5K, GgmlType::Q4K),
+        (GgmlType::Iq4Xs, GgmlType::Iq3Xxs),
+        (GgmlType::Iq2S, GgmlType::Iq2Xs),
+        (GgmlType::Iq1S, GgmlType::Mxfp4),
+        (GgmlType::Bf16, GgmlType::Bf16),
+    ] {
+        assert!(moe_grouped_supports(gu_ty, down_ty));
+        let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_d = random_blocks(&mut rng, down_ty, experts * h * ff);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
+
+        // Test both r64 (m=16, pairs=32 < 48*4) and r128 (m=120, pairs=240 >= 48*4).
+        for m in [16usize, 120] {
+            let pairs = m * used;
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> = (0..pairs).map(|p| (p % experts) as u32).collect();
+            let scores: Vec<f32> =
+                (0..pairs).map(|_| rng.gen_range(0.1..0.5)).collect();
+            let sg: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+            let act_ref = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+            let out_ref = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let out_grp = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+            run(&ctx, |p| {
+                moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act_ref, m, used)
+                    .unwrap();
+                p.memory_barrier().unwrap();
+                moe_down(
+                    &ctx,
+                    p,
+                    &wd,
+                    ff,
+                    h,
+                    &act_ref,
+                    &tsel,
+                    &tsc,
+                    Some(SharedAdd { out: &tsh, gate: &tsg }),
+                    &out_ref,
+                    m,
+                    used,
+                )
+                .unwrap();
+                moe_grouped(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_grp,
+                    &sc,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            assert_close(
+                &out_grp.to_f32().unwrap(),
+                &out_ref.to_f32().unwrap(),
+                3e-2,
+                5e-3,
+            );
+        }
+    }
+}
+
+/// Every Vulkan kernel dispatched by the non-matrix-unit (M4) Qwen4-35B-A3B
+/// forward path must avoid BFloat16/CooperativeMatrix SPIR-V capabilities.
+#[cfg(target_os = "linux")]
+#[test]
+fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
+    let kernels = [
+        "gemm_bf16_nt_scalar",
+        "gemm_bf16_nt_bias_scalar",
+        "qg_gemv_q8_0_m1",
+        "qg_gemv_q6_k_m1",
+        "qg_gemv_q5_k_m1",
+        "qg_gemv_q4_k_m1",
+        "qg_gemv_iq4_nl_m1",
+        "qg_gemv_bf16_m1",
+        "qg_gemv_f16_m1",
+        "qg_gemv_f32_m1",
+        "qg_dequant_q8_0",
+        "qg_dequant_q6_k",
+        "qg_dequant_q5_k",
+        "qg_dequant_q4_k",
+        "qg_dequant_iq4_nl",
+        "qg_dequant_q5_1",
+        "qg_embed_bf16",
+        "qg_embed_q4_k",
+        "qg_embed_iq4_nl",
+        "qg_embed_narrow_q4_k",
+        "qg_embed_draws_q4_k",
+        "qg_moe_gate_up2_iq1_m",
+        "qg_moe_gate_up2_iq4_nl",
+        "qg_moe_gate_up2_q6_k",
+        "qg_moe_gate_up2_q8_0",
+        "qg_moe_down2_iq2_xxs",
+        "qg_moe_down2_iq4_nl",
+        "qg_moe_down2_q6_k",
+        "qg_moe_down2_q8_0",
+        "qg_hc_read_down_f16",
+        "qg_hc_read_up_mix_f16",
+        "rmsnorm_bf16",
+        "rmsnorm_grouped_bf16",
+        "silu_scaled_bf16",
+        "hc_mix_bf16",
+        "hc_inject_bf16",
+        "hc_broadcast_bf16",
+        "add_bf16",
+        "silu_mul_bf16",
+        "sigmoid_mul_bf16",
+        "split_cols_bf16",
+        "ple_gate_value_bf16",
+        "ple_conv1d_prefill_bf16",
+        "ple_conv1d_step_bf16",
+        "gdn_step_gated",
+        "gdn_qk_l2norm",
+        "gdn_gates",
+        "gdn_prefill_regscan",
+        "conv1d_step_bf16",
+        "conv1d_prefill_bf16",
+        "conv_window_rollback_bf16",
+        "gated_rmsnorm_bf16",
+        "qsa_prep_q_bf16",
+        "qsa_scatter_keys_bf16",
+        "qsa_block_keys_bf16",
+        "qsa_scores_f32",
+        "qsa_select_blocks",
+        "qsa_attn_split_bf16",
+        "qsa_attn_split_q8",
+        "rope_neox_bf16",
+        "split_q_gate_bf16",
+        "scatter_kv_bf16_bits",
+        "scatter_kv_q8",
+        "q_norm_rope_split_decode_bf16",
+        "k_norm_rope_scatter_decode_bf16",
+        "k_norm_rope_scatter_decode_q8",
+        "sdpa_decode_split64_bf16_bits",
+        "sdpa_decode_split64_q8",
+        "sdpa_decode_combine_bits",
+        "sdpa_prefill_rows",
+        "moe_router_topk_e8",
+        "moe_router_topk_rows_e8",
+    ];
+    for name in kernels {
+        let bytes = crate::metal::kernel_spirv(name).unwrap_or_else(|| {
+            panic!("kernel {name} missing from Vulkan SPIR-V table")
+        });
+        assert!(
+            !crate::metal::spirv_needs_matrix_units(bytes).unwrap(),
+            "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
+        );
     }
 }

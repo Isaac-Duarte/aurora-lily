@@ -47,8 +47,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) buffer BF16x2 { bf1
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer BF16x4 { bf16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RO_U32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32x2 { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RO_U32x4 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };
@@ -109,7 +111,11 @@ layout(push_constant, scalar) uniform LilyDispatch {
     // dependent level of the Q8_0 GEMV ran 5.6% faster without it (M5 Max,
     // 2026-11-15).
     uint by_value;
-    uint64_t args[30];
+    // Device address of the context's static read-only IQ lookup-table buffer
+    // (built once in src/vulkan.rs), so IQ quant decoders read tables from GPU
+    // memory instead of Function-scope stack copies emitted by glslc -O.
+    uint64_t iq_luts;
+    uint64_t args[29];
 } lily_dispatch;
 
 uint64_t arg(uint index) { return lily_dispatch.args[index]; }

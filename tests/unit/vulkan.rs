@@ -173,3 +173,128 @@ fn matrix16_needs_every_16x16_product() {
     assert!(!matrix16(&[m5[0], m5[1], m5[2].scope(vk::ScopeKHR::WORKGROUP)]));
     assert!(!matrix16(&[m5[0], m5[1], m5[2].c_type(T::FLOAT32)]));
 }
+
+/// Static IQ lookup tables are packed at the exact byte offsets declared in
+/// `glm53_quant.glsl` and match `crate::gguf` / `crate::gguf_tables`.
+#[test]
+fn iq_lut_buffer_matches_gguf_tables() {
+    let bytes = build_iq_luts();
+    assert_eq!(bytes.len(), IQ_LUTS_BYTES);
+    let u32_at = |byte_off: usize, idx: usize| -> u32 {
+        let start = byte_off + idx * 4;
+        u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+    };
+    // IQ2_XXS raw grid (offset 0) and f16 grid (offset 2048).
+    for (g, &entry) in crate::gguf::IQ2XXS_GRID.iter().enumerate() {
+        let lo = u32_at(0, 2 * g);
+        let hi = u32_at(0, 2 * g + 1);
+        assert_eq!(u64::from(lo) | (u64::from(hi) << 32), entry);
+        let raw = entry.to_le_bytes();
+        for p in 0..4 {
+            let word = u32_at(2048, 4 * g + p);
+            let a = half::f16::from_bits((word & 0xffff) as u16).to_f32();
+            let b = half::f16::from_bits((word >> 16) as u16).to_f32();
+            assert_eq!(a, f32::from(raw[p]));
+            assert_eq!(b, f32::from(raw[p + 4]));
+        }
+    }
+    // IQ2_XXS sign masks (offset 6144).
+    for (s, &signs) in crate::gguf::KSIGNS_IQ2XS.iter().enumerate() {
+        for p in 0..4 {
+            let word = u32_at(6144, 4 * s + p);
+            let lo = if (signs >> p) & 1 != 0 { 0x8000 } else { 0 };
+            let hi = if (signs >> (p + 4)) & 1 != 0 { 0x8000 } else { 0 };
+            assert_eq!(word, lo | (hi << 16));
+        }
+    }
+    // IQ1_S packed 2-bit ternary grid (offset 37888).
+    for (idx, &entry) in crate::gguf_tables::IQ1S_GRID.iter().enumerate() {
+        let word = u32_at(37888, idx >> 1);
+        let p16 = (word >> (16 * (idx & 1))) & 0xffff;
+        let expected = entry.to_le_bytes();
+        for (k, &exp) in expected.iter().enumerate() {
+            let signed = ((p16 >> (2 * k)) & 3) as i8;
+            let val = if signed == 3 { -1i8 } else { signed };
+            assert_eq!(val, exp as i8);
+        }
+    }
+    // IQ2_S (offset 41984) and IQ2_XS (offset 44032) packed 2-bit grids.
+    for (off, grid) in [
+        (41984usize, crate::gguf::IQ2S_GRID.as_slice()),
+        (44032usize, crate::gguf_tables::IQ2XS_GRID.as_slice()),
+    ] {
+        for (idx, &entry) in grid.iter().enumerate() {
+            let word = u32_at(off, idx >> 1);
+            let p16 = (word >> (16 * (idx & 1))) & 0xffff;
+            let expected = entry.to_le_bytes();
+            for (k, &exp) in expected.iter().enumerate() {
+                let decoded = match (p16 >> (2 * k)) & 3 {
+                    0 => 8u8,
+                    1 => 25u8,
+                    2 => 43u8,
+                    other => panic!("unexpected packed IQ2 code {other}"),
+                };
+                assert_eq!(decoded, exp);
+            }
+        }
+    }
+}
+
+/// Regression check: IQ quantization SPIR-V kernels must not declare large
+/// Function-scope array variables (which `glslc -O` emits for global array
+/// initializers and Mesa AGX1 lowers to multi-KB per-thread scratch spills).
+#[test]
+fn iq_kernels_have_no_large_function_scope_lut_arrays() {
+    use std::collections::HashMap;
+    // SPIR-V opcodes & constants.
+    const OP_TYPE_ARRAY: u16 = 28;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_CONSTANT: u16 = 43;
+    const OP_VARIABLE: u16 = 59;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    for &(name, spirv) in KERNELS {
+        if !(name.contains("iq1") || name.contains("iq2") || name.contains("iq3")) {
+            continue;
+        }
+        assert!(spirv.len() >= 20 && spirv.len().is_multiple_of(4));
+        let words: Vec<u32> = spirv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut const_u32: HashMap<u32, u32> = HashMap::new();
+        let mut array_len: HashMap<u32, u32> = HashMap::new();
+        let mut fn_ptr_len: HashMap<u32, u32> = HashMap::new();
+        let mut i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xffff) as u16;
+            assert!(wc >= 1 && i + wc <= words.len(), "malformed SPIR-V in {name}");
+            match op {
+                OP_CONSTANT if wc == 4 => {
+                    const_u32.insert(words[i + 2], words[i + 3]);
+                }
+                OP_TYPE_ARRAY if wc == 4 => {
+                    if let Some(&len) = const_u32.get(&words[i + 3]) {
+                        array_len.insert(words[i + 1], len);
+                    }
+                }
+                OP_TYPE_POINTER if wc == 4 && words[i + 2] == STORAGE_FUNCTION => {
+                    if let Some(&len) = array_len.get(&words[i + 3]) {
+                        fn_ptr_len.insert(words[i + 1], len);
+                    }
+                }
+                OP_VARIABLE if wc >= 4 && words[i + 3] == STORAGE_FUNCTION => {
+                    if let Some(&len) = fn_ptr_len.get(&words[i + 1]) {
+                        assert!(
+                            len < 128,
+                            "kernel {name} has Function-scope array of {len} elements"
+                        );
+                    }
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+    }
+}

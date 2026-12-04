@@ -97,8 +97,8 @@ pub enum MslVersion {
 const MAX_KERNEL_PARAMS: usize = 16;
 
 /// The arguments of a dispatch (Metal allows 31; the kernels use at most
-/// 20): what the push constants hold beside the grid.
-const MAX_BUFFER_BINDINGS: usize = 30;
+/// 27): what the push constants hold beside the grid and static LUT pointer.
+const MAX_BUFFER_BINDINGS: usize = 29;
 
 /// Alignment of every inline param and address table in the arena.
 const PARAM_ALIGN: usize = 16;
@@ -106,10 +106,102 @@ const PARAM_ALIGN: usize = 16;
 /// First arena chunk; a pass that outgrows it gets a larger one appended.
 const ARENA_CHUNK: usize = 1 << 20;
 
-/// The push constants of every kernel (`common.glsl`): the thread grid, a
-/// reserved word (zero), and the arguments.
-const PUSH_HEADER: usize = 16;
+/// The push constants of every kernel (`common.glsl`): the thread grid (12 B),
+/// a reserved word (4 B), the static IQ lookup-table address (8 B), and the
+/// arguments (29 × 8 B = 232 B; 256 B total).
+const PUSH_HEADER: usize = 24;
 const PUSH_BYTES: u32 = (PUSH_HEADER + 8 * MAX_BUFFER_BINDINGS) as u32;
+
+/// Total size of the static IQ lookup-table buffer uploaded once per context
+/// (`glm53_quant.glsl`, `GLM53_LUT_*` offsets).
+const IQ_LUTS_BYTES: usize = 45_056;
+
+/// Packs ggml's IQ lookup tables at the fixed 16-byte-aligned offsets expected
+/// by `src/kernels/vulkan/glm53_quant.glsl`.
+fn build_iq_luts() -> Vec<u8> {
+    let mut out = Vec::with_capacity(IQ_LUTS_BYTES);
+    // 0..2048: IQ2_XXS grid (512 x u32).
+    for &entry in &crate::gguf::IQ2XXS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 2048);
+    // 2048..6144: IQ2_XXS f16 grid (256 x uvec4: value p in low f16, p+4 in high f16).
+    for &entry in &crate::gguf::IQ2XXS_GRID {
+        let bytes = entry.to_le_bytes();
+        for p in 0..4 {
+            let lo = half::f16::from_f32(f32::from(bytes[p])).to_bits() as u32;
+            let hi = half::f16::from_f32(f32::from(bytes[p + 4])).to_bits() as u32;
+            out.extend_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), 6144);
+    // 6144..8192: IQ2_XXS f16 sign masks (128 x uvec4).
+    for &signs in &crate::gguf::KSIGNS_IQ2XS {
+        for p in 0..4 {
+            let lo = if (signs >> p) & 1 != 0 { 0x8000u32 } else { 0 };
+            let hi = if (signs >> (p + 4)) & 1 != 0 { 0x8000u32 } else { 0 };
+            out.extend_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), 8192);
+    // 8192..12288: IQ2_XS grid (1024 x u32).
+    for &entry in &crate::gguf_tables::IQ2XS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 12288);
+    // 12288..20480: IQ2_S grid (2048 x u32).
+    for &entry in &crate::gguf::IQ2S_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 20480);
+    // 20480..21504: IQ3_XXS grid (256 x u32).
+    for &entry in &crate::gguf_tables::IQ3XXS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 21504);
+    // 21504..37888: IQ1_S grid (4096 x u32).
+    for &entry in &crate::gguf_tables::IQ1S_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 37888);
+    // 37888..41984: packed 2-bit signed ternary IQ1_S grid (1024 x u32).
+    for pair in crate::gguf_tables::IQ1S_GRID.chunks_exact(2) {
+        let pack16 = |entry: u64| -> u32 {
+            let mut bits = 0u32;
+            for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                bits |= u32::from(b & 3) << (2 * k);
+            }
+            bits
+        };
+        let word = pack16(pair[0]) | (pack16(pair[1]) << 16);
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 41984);
+    fn push_iq2_packed(out: &mut Vec<u8>, grid: &[u64]) {
+        for pair in grid.chunks_exact(2) {
+            let mut word = 0u32;
+            for (h, &entry) in pair.iter().enumerate() {
+                for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                    debug_assert!(matches!(b, 8 | 25 | 43));
+                    let code: u32 = match b {
+                        8 => 0,
+                        25 => 1,
+                        _ => 2,
+                    };
+                    word |= code << (16 * h + 2 * k);
+                }
+            }
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    // 41984..44032: packed 2-bit IQ2_S grid (512 x u32).
+    push_iq2_packed(&mut out, &crate::gguf::IQ2S_GRID);
+    debug_assert_eq!(out.len(), 44032);
+    // 44032..45056: packed 2-bit IQ2_XS grid (256 x u32).
+    push_iq2_packed(&mut out, &crate::gguf_tables::IQ2XS_GRID);
+    debug_assert_eq!(out.len(), IQ_LUTS_BYTES);
+    out
+}
 
 /// Dispatches per command buffer of a serial and of a concurrent pass
 /// (`LILY_VK_BATCH` sets both), and command buffers in flight
@@ -2688,6 +2780,9 @@ pub struct MetalContext {
     /// Passes begun so far ([`Self::passes_begun`]).
     begun: Cell<u64>,
     batch: (usize, usize),
+    /// Static read-only GPU buffer holding ggml's IQ lookup tables, passed to
+    /// every dispatch in `lily_dispatch.iq_luts`.
+    iq_luts: Buffer,
     recorded: RefCell<Option<Vec<Weak<GpuBuffer>>>>,
 }
 
@@ -2760,6 +2855,16 @@ impl MetalContext {
         ];
         let batch = env_usize("LILY_VK_BATCH")
             .map_or((SERIAL_BATCH, CONCURRENT_BATCH), |v| (v, v));
+        let iq_luts = dev.new_buffer(IQ_LUTS_BYTES, false)?;
+        let lut_bytes = build_iq_luts();
+        // SAFETY: `iq_luts` is host-visible, coherent, mapped, and at least `IQ_LUTS_BYTES` long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                lut_bytes.as_ptr(),
+                iq_luts.contents().as_ptr().cast::<u8>(),
+                lut_bytes.len(),
+            );
+        }
         let ctx = Self {
             pool: Rc::new(Pool {
                 dev: dev.clone(),
@@ -2780,6 +2885,7 @@ impl MetalContext {
             trace_slot: Cell::new(0),
             begun: Cell::new(0),
             batch,
+            iq_luts,
             recorded: RefCell::new(None),
         };
         if profile && stamps.is_none() {
@@ -3784,6 +3890,7 @@ impl<'a> ComputePass<'a> {
             push[4..8].copy_from_slice(&(threads.1 as u32).to_ne_bytes());
             push[8..12].copy_from_slice(&(threads.2 as u32).to_ne_bytes());
             // push[12..16], `by_value` in common.glsl, stays zero.
+            push[16..24].copy_from_slice(&self.ctx.iq_luts.address().to_ne_bytes());
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];
@@ -3880,6 +3987,7 @@ impl<'a> ComputePass<'a> {
             }
             let bound = buffers.len() + params.len();
             let mut push = [0u8; PUSH_BYTES as usize];
+            push[16..24].copy_from_slice(&self.ctx.iq_luts.address().to_ne_bytes());
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];

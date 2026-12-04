@@ -475,10 +475,13 @@ impl PrefillMoeScratch {
             ed: Tensor::zeros(ctx, &[slots, h], bf)?,
             tile_capacity: cap,
             tile: alloc_tile,
-            gguf: dims
-                .gguf_down_cols
-                .map(|cols| qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h))
-                .transpose()?,
+            gguf: if ctx.matrix_units() {
+                dims.gguf_down_cols
+                    .map(|cols| qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h))
+                    .transpose()?
+            } else {
+                None
+            },
             route: quant::MoeRoute::Grouped(alloc_tile),
         })
     }

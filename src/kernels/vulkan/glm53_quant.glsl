@@ -506,10 +506,9 @@ void glm53_decode_iq1_m(uint64_t row, uint t, out float w[32]) {
         const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
         const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
         const float dl = l < 2u ? dl1 : dl2;
-        const uint lo = glm53_iq1s_grid[2u * idx];
-        const uint hi = glm53_iq1s_grid[2u * idx + 1u];
+        const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            const int g = bitfieldExtract(int(k < 4u ? lo : hi), int(8u * (k & 3u)), 8);
+            const int g = bitfieldExtract(int(p16), int(2u * k), 2);
             w[8u * l + k] = dl * (float(g) + delta);
         }
     }

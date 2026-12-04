@@ -285,15 +285,22 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
                 offsets.len()
             );
             ensure!(layer < layers as u64, "PLE layer {layer} of {layers}");
-            let min_rows = sizes
-                .iter()
-                .zip(&offsets)
-                .map(|(&s, &o)| s.saturating_add(o))
-                .max()
-                .unwrap_or(0);
+            let mut min_rows = 0u64;
+            for (i, (&s, &o)) in sizes.iter().zip(&offsets).enumerate() {
+                ensure!(s > 0, "PLE head {i} has zero vocab size");
+                let end = o.checked_add(s).with_context(|| {
+                    format!("PLE head {i} range {o} + {s} overflows")
+                })?;
+                min_rows = min_rows.max(end);
+            }
             let padded_vocab_size =
                 if g.value(&format!("{ARCH}.ple.row_count")).is_some() {
-                    key_max(g, "ple.row_count", u32::MAX.into())?
+                    let declared = key_max(g, "ple.row_count", u32::MAX.into())?;
+                    ensure!(
+                        declared as u64 >= min_rows,
+                        "PLE row_count {declared} is smaller than head range {min_rows}"
+                    );
+                    declared
                 } else {
                     usize::try_from(min_rows)?
                 };
@@ -947,7 +954,7 @@ fn regrouped_raw(
     if ty == GgmlType::F32 {
         let vals: Vec<f32> = out
             .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         return exact_bf16_weight(ctx, &vals, cols, rows);
     }

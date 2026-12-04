@@ -413,8 +413,9 @@ went on to a tool call from 9 to 18. The 16 000 at `xhigh` is not measured.
 
 - **`thinking_budget`** (a positive token count; a negative one turns a
   server default off, 0 is refused). The server's budget follows the
-  template's reasoning effort (`high` is `xhigh`, which is also the
-  template's default), or one number for all, or `off`. Once the reasoning
+  canonical reasoning effort (`low`, `medium`, or `high`/`xhigh`, which is
+  also the template's default; on Qwen4-35B-A3B, `medium` still uses the
+  `medium` budget even though the template renders it as `high`), or one number for all, or `off`. Once the reasoning
   block holds that many of the model's tokens, it is closed at the next line
   end (after a grace window also a sentence end, after a second one
   anywhere), never inside a code fence or a tool call (it waits for them to

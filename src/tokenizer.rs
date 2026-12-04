@@ -247,7 +247,7 @@ impl Tokenizer {
 
     /// The tokenizer from its parts: the loaded `tokenizer.json`, the parsed
     /// `tokenizer_config.json` (`Null` when absent) and the template source.
-    fn new(
+    pub(crate) fn new(
         inner: tokenizers::Tokenizer,
         config: &serde_json::Value,
         template: String,
@@ -463,11 +463,7 @@ impl Tokenizer {
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
         if let Some(effort) = chat.reasoning_effort {
-            let effort = if self.effort_has_high && effort == "medium" {
-                "high"
-            } else {
-                effort
-            };
+            let effort = self.template_effort(effort).unwrap_or(effort);
             extra.insert(
                 "reasoning_effort".into(),
                 serde_json::Value::String(effort.into()),

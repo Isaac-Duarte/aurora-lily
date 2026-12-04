@@ -441,3 +441,21 @@ fn qwen4_chat_template_efforts_generation_tags_and_tool_call_id_order() {
     );
     assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
 }
+
+#[test]
+fn strip_generation_tags_preserves_whitespace_trim_markers() {
+    let cases = [
+        ("A \n\n{%- generation -%}\n\n B \n\n{%- endgeneration -%}\n\n C", "ABC"),
+        ("A \n{%- generation %} B {% endgeneration -%}\n C", "A B C"),
+        ("A {% generation -%} \nB\n {%- endgeneration %} C", "A B C"),
+        ("A {% generation %}B{% endgeneration %} C", "A B C"),
+    ];
+    for (tpl, want) in cases {
+        let stripped = crate::qwen4exp::tokenizer::strip_generation_tags(tpl).unwrap();
+        let mut env = minijinja::Environment::new();
+        env.add_template("t", &stripped).unwrap();
+        let got =
+            env.get_template("t").unwrap().render(minijinja::context! {}).unwrap();
+        assert_eq!(got, want, "template: {tpl:?} -> {stripped:?}");
+    }
+}

@@ -598,3 +598,92 @@ fn embedding_tokenizer_does_not_parse_special_tokens_in_text() {
     assert_eq!(ids.last().copied(), Some(cfg.eos));
     assert!(!ids[1..ids.len() - 1].contains(&cfg.bos), "body matched BOS: {ids:?}");
 }
+
+/// On Qwen4 (`('xhigh', 'high', 'low', 'off')`), CLI default `medium`,
+/// top-level `reasoning_effort: "medium"`, and `chat_template_kwargs`
+/// `reasoning_effort: "medium"` must all select the `medium` thinking budget
+/// while rendering `high` into the prompt.
+#[test]
+fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {
+                "a": 0, "e": 1, "h": 2, "i": 3, "l": 4, "o": 5, "w": 6,
+                "x": 7, "g": 8, "f": 9, " ": 10
+            },
+            "unk_token": " "
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"Regex": "."},
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "decoder": {"type": "Fuse"}
+    })
+    .to_string();
+    let inner = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let tpl = "{%- set effort = reasoning_effort if reasoning_effort is defined else 'xhigh' -%}\
+        {%- if effort not in ('xhigh', 'high', 'low', 'off') -%}\
+            {{- raise_exception('bad effort') -}}\
+        {%- endif -%}\
+        {{- effort -}}"
+        .to_string();
+    let tok = Tokenizer::new(inner, &serde_json::Value::Null, tpl).unwrap();
+    let budgets = ThinkingBudgets::parse("low=4000,medium=8000,xhigh=16000").unwrap();
+    let make_defaults = |default_effort: Option<&str>| Defaults {
+        sampling: SamplingParams::greedy(),
+        thinking: true,
+        reasoning_effort: default_effort.map(str::to_string),
+        thinking_controls: ThinkingDefaults { budgets, ..ThinkingDefaults::default() },
+    };
+    let images = ImagePolicy::unavailable("none");
+
+    let prep = |body: serde_json::Value, default_effort: Option<&str>| {
+        let req: ChatRequest = serde_json::from_value(body).unwrap();
+        let p = prepare_chat(req, &tok, &make_defaults(default_effort), 4096, &images)
+            .unwrap();
+        let text = tok.decode(&p.prompt, false).unwrap();
+        (p.thinking.budget, text)
+    };
+
+    // CLI default medium, request medium, and kwargs medium all agree.
+    assert_eq!(
+        prep(
+            serde_json::json!({"messages": [{"role": "user", "content": "a"}]}),
+            Some("medium")
+        ),
+        (Some(8000), "high".into())
+    );
+    assert_eq!(
+        prep(
+            serde_json::json!({"messages": [{"role": "user", "content": "a"}], "reasoning_effort": "medium"}),
+            None,
+        ),
+        (Some(8000), "high".into())
+    );
+    assert_eq!(
+        prep(
+            serde_json::json!({"messages": [{"role": "user", "content": "a"}], "chat_template_kwargs": {"reasoning_effort": "medium"}}),
+            None,
+        ),
+        (Some(8000), "high".into())
+    );
+    // Explicit high and xhigh get the xhigh budget; high renders high, xhigh renders xhigh.
+    assert_eq!(
+        prep(
+            serde_json::json!({"messages": [{"role": "user", "content": "a"}], "reasoning_effort": "high"}),
+            None,
+        ),
+        (Some(16000), "high".into())
+    );
+    assert_eq!(
+        prep(
+            serde_json::json!({"messages": [{"role": "user", "content": "a"}], "reasoning_effort": "xhigh"}),
+            None,
+        ),
+        (Some(16000), "xhigh".into())
+    );
+}

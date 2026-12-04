@@ -634,6 +634,7 @@ pub struct MoeGroupScratch {
     /// `[pairs][hidden]` bfloat down outputs.
     pub down: Tensor,
     capacity: usize,
+    down_cols: usize,
 }
 
 impl MoeGroupScratch {
@@ -652,11 +653,16 @@ impl MoeGroupScratch {
             act: Tensor::zeros(ctx, &[pairs * down_cols], DType::BF16)?,
             down: Tensor::zeros(ctx, &[pairs * hidden], DType::BF16)?,
             capacity: pairs,
+            down_cols,
         })
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    pub fn down_cols(&self) -> usize {
+        self.down_cols
     }
 }
 
@@ -782,7 +788,12 @@ pub fn moe_grouped(
         x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
         "grouped MoE input"
     );
-    ensure!(sc.act.numel() >= pairs * down.cols, "grouped MoE activations");
+    ensure!(
+        down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
+        "grouped MoE activations: down.cols {} != scratch down_cols {}",
+        down.cols,
+        sc.down_cols
+    );
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
         "grouped MoE output"

@@ -901,19 +901,21 @@ pub fn template_effort(value: &str) -> Option<&'static str> {
     }
 }
 
-fn map_reasoning_effort(
-    value: &str,
-    tokenizer: &Tokenizer,
-) -> Result<Option<Option<String>>> {
+fn map_reasoning_effort(value: &str) -> Result<Option<Option<String>>> {
     // Outer None: no opinion. Some(None): thinking off. Some(Some(e)): effort.
-    if matches!(value, "none" | "minimal" | "off") {
-        return Ok(Some(None));
-    }
-    match tokenizer.template_effort(value) {
-        Some(effort) => Ok(Some(Some(effort.to_owned()))),
-        None => {
-            bail!("unknown reasoning_effort {value:?}; use none, low, medium or high")
-        }
+    // Keep the canonical API effort level so ThinkingBudgets::at agrees with
+    // the CLI default (`--reasoning-effort medium` -> medium budget);
+    // `Tokenizer` maps to the model template's vocabulary (e.g. Qwen4's
+    // `high`) when rendering the prompt.
+    match value {
+        "none" | "minimal" | "off" => Ok(Some(None)),
+        "low" => Ok(Some(Some("low".into()))),
+        "medium" => Ok(Some(Some("medium".into()))),
+        "high" => Ok(Some(Some("high".into()))),
+        "xhigh" | "max" => Ok(Some(Some("xhigh".into()))),
+        _ => bail!(
+            "unknown reasoning_effort {value:?}; use none, low, medium, high or xhigh"
+        ),
     }
 }
 
@@ -1007,7 +1009,7 @@ pub fn prepare_chat(
     let mut enable_thinking = defaults.thinking;
     let mut effort = defaults.reasoning_effort.clone();
     if let Some(value) = &request.reasoning_effort {
-        match map_reasoning_effort(value, tokenizer)? {
+        match map_reasoning_effort(value)? {
             Some(None) => enable_thinking = false,
             Some(Some(e)) => {
                 enable_thinking = true;
@@ -1025,7 +1027,7 @@ pub fn prepare_chat(
             enable_thinking = flag;
         }
         if let Some(value) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
-            match map_reasoning_effort(value, tokenizer)? {
+            match map_reasoning_effort(value)? {
                 Some(None) => enable_thinking = false,
                 Some(Some(e)) => effort = Some(e),
                 None => {}

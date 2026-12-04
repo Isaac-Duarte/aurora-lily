@@ -703,6 +703,23 @@ fn vocab_size_falls_back_to_tokenizer_tokens_len() {
     assert_eq!(c.vocab_size, 248_320);
 }
 
+/// Zero-sized PLE heads (which would panic on `% size`) and declared
+/// `ple.row_count` smaller than `offset + size` are rejected on load.
+#[test]
+fn zero_sized_or_out_of_bounds_ple_head_is_refused() {
+    let mut zero_head = qwen4_35b_meta();
+    let mut sizes = vec![Value::U64(10_000_019); 16];
+    sizes[3] = Value::U64(0);
+    zero_head.insert(format!("{ARCH}.ple.head_vocab_sizes"), Value::Array(sizes));
+    let err = config_from_metadata(&zero_head, 512).unwrap_err().to_string();
+    assert!(err.contains("zero vocab size"), "{err}");
+
+    let mut short_rows = qwen4_35b_meta();
+    short_rows.insert(format!("{ARCH}.ple.row_count"), Value::U32(1000));
+    let err = config_from_metadata(&short_rows, 512).unwrap_err().to_string();
+    assert!(err.contains("smaller than head range"), "{err}");
+}
+
 /// Column-regrouping a K-quant `ssm_out` tensor whose 256-value super-blocks
 /// span two 128-wide value heads dequantizes, regroups, and repacks to Q8_0.
 #[test]

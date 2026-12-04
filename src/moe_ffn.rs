@@ -1184,6 +1184,11 @@ fn gguf_prefill_moe(
         && ctx.matrix_units()
         && m >= GGUF_GROUPED_MIN_ROWS
         && qwen_gguf::moe_grouped_supports(gate.ty, down.ty)
+        && gate.cols.is_multiple_of(64)
+        && down.cols.is_multiple_of(64)
+        && down.cols == sc.down_cols()
+        && inter.is_multiple_of(32)
+        && dims.hidden.is_multiple_of(64)
     {
         pass.level_barrier(&[&ms.shared_out])?;
         return qwen_gguf::moe_grouped(

@@ -1639,8 +1639,9 @@ fn qwen4_grouped_experts_match_gathers_for_all_tier_types() {
         let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
         let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
 
-        // Test both r64 (m=16, pairs=32 < 48*4) and r128 (m=120, pairs=240 >= 48*4).
-        for m in [16usize, 120] {
+        // Test both r64 (m=16, pairs=32 < 48*4) and r128 (m=200, pairs=400 ->
+        // 100 pairs/expert >= 97 so all four r128 subgroups produce output).
+        for m in [16usize, 200] {
             let pairs = m * used;
             let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
             let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);

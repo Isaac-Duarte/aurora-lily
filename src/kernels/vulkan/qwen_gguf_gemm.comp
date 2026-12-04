@@ -278,8 +278,10 @@ void main() {
     const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
     const uint first = U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
     const uint rows = U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
-    const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
+    // Derive tid from subgroup coordinates so odd = tid & 1u always matches
+    // subgroupShuffleXor(..., 1u) regardless of invocation-to-lane mapping.
+    const uint tid = sg * gl_SubgroupSize + gl_SubgroupInvocationID;
 #ifdef GM_GATE_UP
     const uint n0 = gl_WorkGroupID.x * 32u;
 #else

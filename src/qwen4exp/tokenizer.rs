@@ -46,16 +46,20 @@ pub fn tokenizer_json(g: &Gguf) -> Result<String> {
     }
 }
 
-/// Removes transformers' `{% generation %}` / `{% endgeneration %}` tags
-/// (they mark assistant tokens for training masks and render nothing;
-/// minijinja does not know them).
+/// Replaces transformers' `{% generation %}` / `{% endgeneration %}` tags with
+/// equivalent Jinja comments preserving their whitespace trim markers (the tags
+/// mark assistant tokens for training masks and render nothing; minijinja does
+/// not know them).
 pub fn strip_generation_tags(template: &str) -> Result<String> {
     let mut t = template.to_string();
     for tag in ["generation", "endgeneration"] {
-        for (open, close) in
-            [("{%-", "-%}"), ("{%-", "%}"), ("{%", "-%}"), ("{%", "%}")]
-        {
-            t = t.replace(&format!("{open} {tag} {close}"), "");
+        for (open, close, repl) in [
+            ("{%-", "-%}", "{#- -#}"),
+            ("{%-", "%}", "{#- #}"),
+            ("{%", "-%}", "{# -#}"),
+            ("{%", "%}", "{# #}"),
+        ] {
+            t = t.replace(&format!("{open} {tag} {close}"), repl);
         }
     }
     ensure!(

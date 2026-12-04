@@ -825,7 +825,7 @@ fn dequant_iq1_m(b: &[u8], out: &mut [f32]) {
 fn dequant_q5_1(b: &[u8], out: &mut [f32]) {
     let d = f16_at(b, 0);
     let m = f16_at(b, 2);
-    let qh = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     let qs = &b[8..24];
     for j in 0..16 {
         let xh0 = (((qh >> j) & 1) << 4) as u8;

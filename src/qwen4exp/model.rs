@@ -1683,6 +1683,38 @@ pub(super) struct Capture {
     pub(super) ple_conv_in: Option<Tensor>,
 }
 
+/// Derives an automatic memory limit for a GGUF load when `--memory-limit-gb`
+/// is not passed. Returns `Some(bytes)` whenever the checkpoint plus
+/// unconstrained scratch and session cache would exceed the machine's safe GPU
+/// budget, so 16–64 GB machines enable paged embeddings and `fit_context` out
+/// of the box without manually passing `--memory-limit-gb`. Leaves machines
+/// with ample headroom (e.g. 128 GB) unconstrained.
+pub(crate) fn auto_gguf_memory_limit(
+    file_bytes: u64,
+    physical_memory: Option<u64>,
+    working_set: u64,
+    simulated_memory: bool,
+) -> Option<u64> {
+    // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
+    // plus headroom (~8 GiB above the weight file).
+    const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
+    // Keep 1.5 GB below Vulkan's recommended working set for compositor/OS.
+    const GPU_HEADROOM: u64 = 1_500_000_000;
+    const MAX_HOST_RESERVE: u64 = 16 << 30;
+
+    let host_cap =
+        physical_memory.map(|ram| ram.saturating_sub((ram / 4).min(MAX_HOST_RESERVE)));
+    let gpu_cap = (!simulated_memory && working_set > GPU_HEADROOM)
+        .then(|| working_set - GPU_HEADROOM);
+    let budget = match (host_cap, gpu_cap) {
+        (Some(h), Some(g)) => h.min(g),
+        (Some(h), None) => h,
+        (None, Some(g)) => g,
+        (None, None) => return None,
+    };
+    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+}
+
 impl Qwen4ExpModel {
     pub fn load(ctx: &MetalContext, dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_with(
@@ -1751,13 +1783,23 @@ impl Qwen4ExpModel {
             config.indexer.head_dim
         );
         let weights = if gguf_file {
+            let effective_limit = memory_limit.or_else(|| {
+                let file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
+                let ram = machine_memory.or_else(weights::physical_memory);
+                auto_gguf_memory_limit(
+                    file_bytes,
+                    ram,
+                    ctx.recommended_working_set() as u64,
+                    machine_memory.is_some(),
+                )
+            });
             super::gguf::load(
                 ctx,
                 dir.as_ref(),
                 &config,
                 with_mtp,
                 ngram_dir.as_deref(),
-                memory_limit,
+                effective_limit,
             )?
         } else {
             weights::load(
@@ -1825,10 +1867,13 @@ impl Qwen4ExpModel {
     /// as the server allocates it (made here to measure it, with a full
     /// prefill chunk's); [`LanguageModel::max_position_embeddings`] becomes
     /// it, so the server caps `--max-seq` there and refuses longer requests.
-    pub fn fit_context(&mut self, ctx: &MetalContext, limit: u64) -> Result<usize> {
+    pub fn fit_context(
+        &mut self,
+        ctx: &MetalContext,
+        limit: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
         let mtp = self.weights.mtp.is_some();
-        let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-            + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
         let peak = |model: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
             session_peak(&model.config, mtp, model.kv_format, capacity, checkpoints)
@@ -5476,16 +5521,18 @@ impl LanguageModel for Qwen4ExpModel {
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
-            // A GGUF load under --memory-limit-gb fits its context to it.
+            // A GGUF load under an explicit or auto-derived memory limit fits
+            // its context and prefill chunk to that budget (capped on Linux to
+            // stay within Vulkan's GPU working set).
             if let (Some(requested), Some(_)) =
-                (options.memory_limit, model.config.gguf_down_cols)
+                (model.weights.memory_limit, model.config.gguf_down_cols)
             {
                 let limit = {
                     #[cfg(target_os = "linux")]
                     {
                         let working_set = ctx.recommended_working_set() as u64;
                         let capped = cap_limit_to_working_set(requested, working_set);
-                        if capped < requested {
+                        if capped < requested && options.memory_limit.is_some() {
                             eprintln!(
                                 "qwen3.8: lowering --memory-limit-gb {:.1} ({:.1} GB) to {:.1} \
                                  ({:.1} GB) to stay within the GPU's {:.1} GB working set",
@@ -5504,12 +5551,19 @@ impl LanguageModel for Qwen4ExpModel {
                     }
                 };
                 model.weights.memory_limit = Some(limit);
-                let context = model.fit_context(ctx, limit)?;
+                let checkpoints = options.session_checkpoints.unwrap_or(
+                    crate::serve::CHECKPOINTS_PER_SESSION
+                        + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+                );
+                let context = model.fit_context(ctx, limit, checkpoints)?;
                 let mtp = model.weights.mtp.is_some();
-                let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
+                let source = if options.memory_limit.is_some() {
+                    "--memory-limit-gb"
+                } else {
+                    "auto memory limit"
+                };
                 eprintln!(
-                    "qwen3.8: --memory-limit-gb {:.1} ({:.1} GB): contexts of up to {context} tokens \
+                    "qwen3.8: {source} {:.1} ({:.1} GB): contexts of up to {context} tokens \
                      (one session of at most {:.2} GB with {checkpoints} snapshots, kept free \
                      for each request; one request at a time), prefill chunks of {} rows; \
                      --max-seq is capped there",

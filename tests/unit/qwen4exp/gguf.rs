@@ -835,3 +835,37 @@ fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
         requested
     );
 }
+
+/// Auto memory limit activates on 16–32 GB machines where unconstrained GGUF
+/// serving would OOM, honors `LILY_MEMORY_GB` simulations, and leaves 128 GB
+/// machines unconstrained.
+#[test]
+fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
+    use crate::qwen4exp::model::auto_gguf_memory_limit;
+
+    const GB: u64 = 1_000_000_000;
+    const GIB: u64 = 1 << 30;
+
+    // 16 GB M1 Air (16.19 GB RAM, 13.6 GB working set) + UD-IQ1_M (10.81 GB):
+    // auto-derives ~12.1 GB (11.27 GiB), matching the verified J313 fit.
+    let m1_16 =
+        auto_gguf_memory_limit(10_810_000_000, Some(16_190_000_000), 13_600_000_000, false);
+    assert_eq!(m1_16, Some(12_100_000_000));
+
+    // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives ~25.3 GB.
+    let m_32 = auto_gguf_memory_limit(21_570_000_000, Some(32 * GIB), 26_800_000_000, false);
+    assert_eq!(m_32, Some(25_300_000_000));
+
+    // 64 GB Mac + UD-Q6_K_XL (30.45 GB): fits comfortably unconstrained.
+    let m_64 = auto_gguf_memory_limit(30_450_000_000, Some(64 * GIB), 53 * GB, false);
+    assert_eq!(m_64, None);
+
+    // 128 GB Mac + UD-Q8_K_XL (40.53 GB): stays unconstrained.
+    let m_128 = auto_gguf_memory_limit(40_530_000_000, Some(128 * GIB), 103 * GB, false);
+    assert_eq!(m_128, None);
+
+    // Simulated 16 GB via LILY_MEMORY_GB on a 128 GB host ignores the host's
+    // 103 GB working set and caps at 75% of simulated RAM (12 GiB).
+    let sim_16 = auto_gguf_memory_limit(10_810_000_000, Some(16 * GIB), 103 * GB, true);
+    assert_eq!(sim_16, Some(12 * GIB));
+}

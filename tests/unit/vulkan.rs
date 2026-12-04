@@ -343,3 +343,22 @@ fn iq_kernels_have_no_large_function_scope_lut_arrays() {
         }
     }
 }
+
+#[test]
+fn parse_aurora_gpu_memory_limit_picks_smallest_nonzero_client_cap() {
+    let sample = "\
+user_committed 8100000000
+user_resident 8100000000
+limit 0
+client_limit 0
+unreclaimable_limit 10865344512
+client_unreclaimable_limit 8107589632
+";
+    assert_eq!(parse_aurora_gpu_memory_limit(sample), Some(8_107_589_632));
+
+    let both = "client_limit 12000000000\nclient_unreclaimable_limit 8107589632\n";
+    assert_eq!(parse_aurora_gpu_memory_limit(both), Some(8_107_589_632));
+
+    let unlimited = "client_limit 0\nclient_unreclaimable_limit 0\n";
+    assert_eq!(parse_aurora_gpu_memory_limit(unlimited), None);
+}

@@ -1274,6 +1274,12 @@ impl Dev {
                 Ok(memory) => memory,
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
+                    if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                        && let Some(hint) =
+                            aurora_mem_limit_hint(self.allocated.load(Ordering::Relaxed), len)
+                    {
+                        bail!("failed to allocate {len}-byte buffer: {e} ({hint})");
+                    }
                     bail!("failed to allocate {len}-byte buffer: {e}");
                 }
             };
@@ -4612,6 +4618,60 @@ const FAULT_POLL_MS: u64 = 50;
 /// How long a polled wait ([`PendingPass::wait_polled`]) sleeps between
 /// checks of the pass's done signal.
 pub const POLL_INTERVAL: Duration = Duration::from_micros(20);
+
+/// Parses the smallest nonzero per-client byte limit (`client_limit` or
+/// `client_unreclaimable_limit`) from an `aurora` DRM `gpu_memory` sysfs file.
+fn parse_aurora_gpu_memory_limit(text: &str) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if matches!(key, "client_limit" | "client_unreclaimable_limit")
+            && let Ok(bytes) = val.parse::<u64>()
+            && bytes > 0
+        {
+            best = Some(best.map_or(bytes, |b| b.min(bytes)));
+        }
+    }
+    best
+}
+
+/// When `vkAllocateMemory` fails with `ERROR_OUT_OF_DEVICE_MEMORY` on an
+/// Apple Silicon `aurora` kernel whose per-client unreclaimable limit is
+/// below the process's requested total, returns an actionable sysfs hint.
+fn aurora_mem_limit_hint(allocated: usize, requested: usize) -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let need = (allocated as u64).saturating_add(requested as u64);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Ok(text) = std::fs::read_to_string(dev.join("gpu_memory")) else {
+            continue;
+        };
+        let Some(limit) = parse_aurora_gpu_memory_limit(&text) else {
+            continue;
+        };
+        if need > limit {
+            let sysfs = dev.join("gpu_mem_limit_pct");
+            return Some(format!(
+                "aurora per-client GPU memory limit is {} MiB; raise it live with \
+                 `echo 84 | sudo tee {}` or set `options aurora mem_limit_pct=84 \
+                 client_mem_limit_pct=84` in /etc/modprobe.d/",
+                limit >> 20,
+                sysfs.display()
+            ));
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 #[path = "../tests/unit/vulkan.rs"]

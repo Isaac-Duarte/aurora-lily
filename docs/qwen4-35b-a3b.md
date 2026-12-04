@@ -42,8 +42,8 @@ directory.
 
 | Tier   | Unsloth quant | File 1 (trunk + MTP) | File 2 (paged engram) | Total on disk | Notes |
 |--------|---------------|---------------------:|----------------------:|--------------:|-------|
-| 16 GB  | `UD-IQ1_M`    |             10.81 GB |    11.52 GB (`IQ4_NL`) |      22.33 GB | Fits `--memory-limit-gb 12` (11.4 GB allocated, 49K context with MTP). |
-| 32 GB  | `UD-IQ4_NL`   |             21.57 GB |    11.52 GB (`IQ4_NL`) |      33.09 GB | Fits `--memory-limit-gb 22` (22.4 GB allocated, 32K context with MTP / 57K without). Shares file 2 with `UD-IQ1_M`. |
+| 16 GB  | `UD-IQ1_M`    |             10.81 GB |    11.52 GB (`IQ4_NL`) |      22.33 GB | Auto-fits out of the box on 16 GB (~11.2 GB allocated; 40K plain / 8K MTP with 7 snapshots, longer with 1 snapshot). |
+| 32 GB  | `UD-IQ4_NL`   |             21.57 GB |    11.52 GB (`IQ4_NL`) |      33.09 GB | Auto-fits out of the box on 32 GB (~22.4 GB allocated, 32K context with MTP / 57K without). Shares file 2 with `UD-IQ1_M`. |
 | 64 GB  | `UD-Q6_K_XL`  |             30.45 GB |    21.76 GB (`Q8_0`)   |      52.21 GB | `Q6_K`/`Q8_0` experts, `Q8_0` dense projections, `Q8_0` engram. |
 | 128 GB | `UD-Q8_K_XL`  |             40.53 GB |    21.76 GB (`Q8_0`)   |      62.29 GB | `Q8_0`/`BF16` experts and projections. Optional 40.96 GB lossless `BF16` engram via `--ngram-checkpoint`. |
 
@@ -68,22 +68,26 @@ auto-discovered file 2 — for example, pairing `UD-Q8_K_XL` with the lossless
 
 ## Running it
 
+On 16 GB and 32 GB machines, lily automatically derives a safe GPU memory limit
+from the machine's RAM and Vulkan working set when `--memory-limit-gb` is
+omitted, enabling paged token embeddings and fitting the context and prefill
+chunk to what remains. Pass `--memory-limit-gb` explicitly to override it.
+
 ```sh
-# 16 GB tier (UD-IQ1_M, 11.4 GB GPU allocation, ~49K context with MTP)
+# 16 GB tier (UD-IQ1_M, auto-fits ~11.2 GB GPU allocation out of the box)
 ./target/release/lily \
   --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf \
-  --memory-limit-gb 12 --mtp-drafts 2 --checkpoints-per-session 1 \
-  --decode-checkpoint-tokens 0 --pin-weights off
+  --mtp-drafts 2 --checkpoints-per-session 1 --decode-checkpoint-tokens 0 --pin-weights off
 
-# 32 GB tier (UD-IQ4_NL, 22.4 GB GPU allocation, ~32K context with MTP / ~57K with --mtp-drafts 0)
+# 32 GB tier (UD-IQ4_NL, auto-fits ~22.4 GB GPU allocation out of the box)
 ./target/release/lily \
   --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
-  --memory-limit-gb 22 --mtp-drafts 2 --pin-weights off
+  --mtp-drafts 2 --pin-weights off
 
 # 64 GB tier (UD-Q6_K_XL)
 ./target/release/lily \
   --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  --memory-limit-gb 44.7 --mtp-drafts 2
+  --mtp-drafts 2
 
 # 128 GB tier (UD-Q8_K_XL)
 ./target/release/lily \
@@ -97,7 +101,13 @@ The server advertises model id `qwen4-35b-a3b` on `/v1/models`. On Linux, if
 automatically lowers the fit to stay within the GPU working set (512-row prefill
 chunks and ~24–28K context with MTP on `UD-Q6_K_XL`); raising
 `gpu_mem_limit_pct` and `heap_memory_percent=0.84` unlocks the full 44.7 GiB
-budget.
+budget. On 16 GB M1/M4 kernels where G17 idle VM reclaim is not active yet, the
+default 50% per-client unreclaimable cap is 7,732 MiB — raise it live before
+loading `UD-IQ1_M` (10.81 GB) with
+`echo 84 | sudo tee /sys/class/drm/card*/device/gpu_mem_limit_pct` (or
+persistently via `options aurora mem_limit_pct=84 client_mem_limit_pct=84` in
+`/etc/modprobe.d/`); if an allocation hits that cap, lily prints the exact
+sysfs path in the error message.
 
 ## Loader notes
 
@@ -122,6 +132,21 @@ llama.cpp `qwen4exp` conventions handled by `src/qwen4exp/gguf.rs`:
   and inferred from `tokenizer.ggml.tokens.len()` and `ple.head_offsets` +
   `ple.head_vocab_sizes` when absent; `ffn_gate_inp_shexp.weight` is accepted as
   either `[H]` or `[H, 1]`.
+
+## Performance (M1 Air, 16 GB)
+
+Measured 2026-12-04 on a 16 GB M1 MacBook Air (J313, 8-core fanless GPU, AC
+power, Linux `7.3.0-daily6+`, Mesa Borealis) with `UD-IQ1_M` (`10.7 GB`
+resident, `4.4 s` load, 0 swapins):
+
+| Workload | Prefill | Decode | Notes |
+|---|---:|---:|---|
+| `lily-bench` 128p / 64d, `--drafts 0` | 31.7 tok/s | 13.6 tok/s | 40 952-token fitted context |
+| `lily-bench` 512p / 64d, `--drafts 0` | 34.7 tok/s | 13.4 tok/s | |
+| `lily-bench` 128p / 64d, `--drafts 2` | 31.6 tok/s | 19.0 tok/s | 95.5% draft acceptance (synthetic) |
+| Live `lily` HTTP server, `--mtp-drafts 2` | — | 15.4–17.1 tok/s | 60–73% draft acceptance across factual Q&A, Rust coding, reasoning (`think low`), and math prompts |
+
+M4 Air and M5 Max benchmark tables are pending.
 
 ## Verification
 

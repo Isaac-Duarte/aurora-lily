@@ -65,8 +65,11 @@ leaves the GPU, and fits the longest context that budget allows.
   Borealis) with Gemma 4 UD-IQ2_M (about 42 tokens/s decode and about
   300 tokens/s prefill on a 4 452-token prompt, loaded in 4.9 s,
   [#38](https://github.com/aurora-silicon/aurora-lily/issues/38)) and on a
-  16 GB M1 Air with Mistral-Multimodal-Embed-1B ([docs/mistral-embed.md](docs/mistral-embed.md)). Other
-  models and flags on these GPUs are untested.
+  16 GB M1 MacBook Air (J313) with Qwen4-35B-A3B `UD-IQ1_M` (13.6 tok/s plain
+  decode, 15.4–17.1 tok/s live server with `--mtp-drafts 2`, 31.7–34.7 tok/s
+  prefill, loaded in 4.4 s; [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)) and
+  Mistral-Multimodal-Embed-1B ([docs/mistral-embed.md](docs/mistral-embed.md)).
+  Other models and flags on these GPUs are untested.
 
 ## Speed
 
@@ -223,11 +226,14 @@ long text, images, and 16-frame video (`5.2–5.8 TFLOPS` sustained on a fanless
 #### Chat / language models
 
 Measured on a 16-inch M1 Max (64 GB, Linux, Mesa Borealis,
-[#38](https://github.com/aurora-silicon/aurora-lily/issues/38)):
+[#38](https://github.com/aurora-silicon/aurora-lily/issues/38)) and on a 16 GB
+M1 MacBook Air (J313, 8-core fanless GPU, Linux `7.3.0-daily6+`, Mesa Borealis,
+2026-12-04):
 
-| Model | Weights | Prefill | Decode | Notes |
-|---|---|---:|---:|---|
-| Gemma 4 26B-A4B | UD-IQ2_M | ~300 tok/s | ~42 tok/s | 4 452-token prompt, loaded in 4.9 s |
+| Model | Machine | Weights | Prefill | Decode, plain | Decode, drafted | Notes |
+|---|---|---|---:|---:|---:|---|
+| Gemma 4 26B-A4B | M1 Max (64 GB) | UD-IQ2_M | ~300 tok/s | ~42 tok/s | — | 4 452-token prompt, loaded in 4.9 s |
+| Qwen4-35B-A3B | M1 Air (16 GB) | UD-IQ1_M | 31.7–34.7 tok/s | 13.6 tok/s | 15.4–17.1 (served) / 19.0 (bench) | 128p–512p bench; `--mtp-drafts 2` (60–73% live / 95.5% bench acc), 10.7 GB resident, loaded in 4.4 s |
 
 #### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
 
@@ -279,6 +285,7 @@ video.
 |--------|--------------------------------------------------------------|------------------------------------------|--------------------------------------|
 | 16 GB  | Gemma 4 UD-IQ2_M, `--memory-limit-gb 10.2`                   | 11.0 GB                                  | 21 248 (10 496 with the draft model) |
 | 16 GB  | Inkling 2 Mini UD-Q2_K_XL, `--memory-limit-gb 10.6` (M4 Air) | 11.4 GB                                  | 37 852 (with DSpark, 1 snapshot)     |
+| 16 GB  | Qwen4-35B-A3B UD-IQ1_M (auto memory limit, M1 Air)           | 11.2 GB, plus 11.5 GB engram paged       | 40 952 plain (8 184 with MTP & 7 snapshots; longer with 1 snapshot) |
 | 32 GB  | Qwen3.6 Q4_K_M, `--memory-limit-gb 22`                       | 23.6 GB                                  | 52 088                               |
 | 32 GB  | Gemma 4 UD-Q5_K_M, `--memory-limit-gb 22`                    | 23.6 GB                                  | 55 296                               |
 | 32 GB  | Agnes 3.0 Flash q4_k, `--memory-limit-gb 22`                 | 23.6 GB                                  | 77 428 (123 688 at 25 on 36 GB)      |
@@ -340,11 +347,11 @@ models and support files are found beside the model):
   --decode-checkpoint-tokens 0 --pin-weights off
 
 # 16 GB–128 GB: Qwen4-35B-A3B Unsloth 2-file GGUFs (docs/qwen4-35b-a3b.md;
-# auto-discovers sibling *-00002-of-00002.gguf engram; swap with --ngram-checkpoint)
+# auto-discovers sibling *-00002-of-00002.gguf engram and auto-fits the memory
+# limit on 16–32 GB machines; pass --memory-limit-gb to override)
 ./target/release/lily \
   --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf \
-  --memory-limit-gb 12 --mtp-drafts 2 --checkpoints-per-session 1 \
-  --decode-checkpoint-tokens 0 --pin-weights off
+  --mtp-drafts 2 --checkpoints-per-session 1 --decode-checkpoint-tokens 0 --pin-weights off
 
 # 32 GB: Qwen3.6 Q4_K_M, or Gemma 4 UD-Q5_K_M with
 #   --memory-limit-gb 22 --mtp-drafts 2 --decode-checkpoint-tokens 0 --pin-weights off

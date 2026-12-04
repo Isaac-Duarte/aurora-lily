@@ -1701,11 +1701,22 @@ fn qwen4_grouped_experts_match_gathers_for_all_tier_types() {
                 )
                 .unwrap();
             });
-            assert_close(
-                &out_grp.to_f32().unwrap(),
-                &out_ref.to_f32().unwrap(),
-                3e-2,
-                5e-3,
+            let (w, g) = (out_ref.to_f32().unwrap(), out_grp.to_f32().unwrap());
+            let rms =
+                (w.iter().zip(&g).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+                    / w.len() as f64)
+                    .sqrt();
+            let out_rms = (w.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / w.len() as f64)
+                .sqrt();
+            // Same tolerance as `grouped_experts_match_the_gathers`: the paths
+            // round the gate/up product to bfloat16 after sums in different
+            // orders, so element errors scale with `out_rms` (measured <= 0.55%
+            // RMS across all quantized pairs, exact for BF16).
+            assert_close(&g, &w, 0.06 * out_rms as f32, 1.0 / 128.0);
+            assert!(
+                rms <= 0.01 * out_rms,
+                "{gu_ty:?}/{down_ty:?} m {m}: rms diff {rms} of {out_rms}"
             );
         }
     }

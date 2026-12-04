@@ -808,3 +808,30 @@ fn regrouped_columns_repacks_kquant_heads_to_q8_0() {
         }
     }
 }
+
+#[test]
+fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
+    use crate::qwen4exp::model::{GPU_WORKING_SET_HEADROOM, cap_limit_to_working_set};
+
+    const GIB: u64 = 1 << 30;
+    // 64 GB Linux with default 50% gpu_mem_limit_pct (~32.45 GB working set):
+    // a 44.7 GiB request is lowered to working_set - headroom.
+    let working_set = 32_449_232_896u64;
+    let requested = (44.7 * GIB as f64) as u64;
+    assert_eq!(
+        cap_limit_to_working_set(requested, working_set),
+        working_set - GPU_WORKING_SET_HEADROOM,
+    );
+    // A request already within working_set - headroom is preserved verbatim.
+    let smaller = (29.5 * GIB as f64) as u64;
+    assert_eq!(cap_limit_to_working_set(smaller, working_set), smaller);
+    // Raised GPU heap (e.g. 84% of 64 GB) leaves 44.7 GiB untouched.
+    let raised = 54_500_000_000u64;
+    assert_eq!(cap_limit_to_working_set(requested, raised), requested);
+    // Unknown / degenerate working set does not clamp to zero.
+    assert_eq!(cap_limit_to_working_set(requested, 0), requested);
+    assert_eq!(
+        cap_limit_to_working_set(requested, GPU_WORKING_SET_HEADROOM),
+        requested
+    );
+}

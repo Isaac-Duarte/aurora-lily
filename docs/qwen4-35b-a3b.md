@@ -91,7 +91,13 @@ auto-discovered file 2 — for example, pairing `UD-Q8_K_XL` with the lossless
   --max-seq 131072 --mtp-drafts 2
 ```
 
-The server advertises model id `qwen4-35b-a3b` on `/v1/models`.
+The server advertises model id `qwen4-35b-a3b` on `/v1/models`. On Linux, if
+`--memory-limit-gb` exceeds the GPU heap reported by Vulkan (for example on a
+64 GB machine at the kernel's default 50% `gpu_mem_limit_pct`, ~32.4 GB), lily
+automatically lowers the fit to stay within the GPU working set (512-row prefill
+chunks and ~24–28K context with MTP on `UD-Q6_K_XL`); raising
+`gpu_mem_limit_pct` and `heap_memory_percent=0.84` unlocks the full 44.7 GiB
+budget.
 
 ## Loader notes
 
@@ -142,6 +148,10 @@ non-matrix-unit path) on 2026-12-03:
   `BF16`, `MXFP4`), GGUF paged engram tables, quantized paged embeddings,
   K-quant `ssm_out` column regrouping, Qwen4 tokenizer/chat template effort
   mapping, and zero matrix-unit SPIR-V capabilities across all 72 non-matrix
-  Qwen4 shaders. (M5 cooperative-matrix grouped MoE prefill compiles cleanly
-  and has a dedicated test `qwen4_grouped_experts_match_gathers_for_all_tier_types`,
-  pending an M5 hardware run once `ewb-m5` is free.)
+  Qwen4 shaders.
+- Verified on Apple M5 Pro (`G17S B1`, 64 GB, Linux/Borealis, cooperative-matrix
+  path): `qwen4_grouped_experts_match_gathers_for_all_tier_types` passes across
+  all 9 tier quant pairs in both 64-row and 128-row tiles; `UD-Q6_K_XL` passed
+  `lily-qwen38 selfcheck` (argmax `271 == 271`, KL `4.07e-2`, finite) and live
+  HTTP serving with `--mtp-drafts 2` (~82–89 tok/s decode, 70.9% draft
+  acceptance, matching `--mtp-drafts 0` on greedy generation).

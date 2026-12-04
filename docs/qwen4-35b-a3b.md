@@ -125,6 +125,16 @@ persistently via `options aurora mem_limit_pct=84 client_mem_limit_pct=84` in
 `/etc/modprobe.d/`); if an allocation hits that cap, lily prints the exact
 sysfs path in the error message.
 
+### Vision (`mmproj`)
+
+Unsloth publishes the Qwen4-35B-A3B vision tower (`qwen3vl_merger`, 27 blocks,
+0.90 GB in BF16) as `mmproj-BF16.gguf`, `mmproj-F16.gguf`, and `mmproj-F32.gguf`
+at the root of `unsloth/Qwen4-35B-A3B-GGUF`. Place any of them either in the
+same folder as the model GGUF or in its parent directory (matching Unsloth's repo
+layout) and lily loads it automatically (preferring `BF16 > F16 > F32`), or pass
+`--mmproj <PATH>` explicitly. Pass `--vision off` to skip loading the vision
+tower and reclaim 0.90 GB of GPU memory on tight tiers.
+
 ## Loader notes
 
 Beyond the `qwen4exp` GGUF transformations described in
@@ -273,4 +283,6 @@ non-matrix-unit path) on 2026-12-03:
   all 9 tier quant pairs in both 64-row and 128-row tiles; `UD-Q6_K_XL` passed
   `lily-qwen38 selfcheck` (argmax `271 == 271`, KL `4.07e-2`, finite) and live
   HTTP serving with `--mtp-drafts 2` (~82–89 tok/s decode, 70.9% draft
-  acceptance, matching `--mtp-drafts 0` on greedy generation).
+  acceptance, matching `--mtp-drafts 0` on greedy generation); `mmproj-BF16.gguf`
+  auto-discovers and loads (0.89 GB, 27 blocks) and encodes 256×256 images in
+  ~20 ms on GPU.

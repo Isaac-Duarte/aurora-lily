@@ -1336,3 +1336,392 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+fn push_gguf_str(out: &mut Vec<u8>, s: &str) {
+    out.extend((s.len() as u64).to_le_bytes());
+    out.extend(s.as_bytes());
+}
+
+enum SyntheticKv<'a> {
+    U32(&'a str, u32),
+    F32(&'a str, f32),
+    Bool(&'a str, bool),
+    Str(&'a str, &'a str),
+    F32Arr(&'a str, &'a [f32]),
+    BoolArr(&'a str, &'a [bool]),
+    StrArr(&'a str, &'a [&'a str]),
+}
+
+fn write_synthetic_gguf(
+    path: &Path,
+    kvs: &[SyntheticKv<'_>],
+    tensors: &[(&str, &[u64], GgmlType, &[u8])],
+) {
+    let mut out = Vec::from(&b"GGUF"[..]);
+    out.extend(3u32.to_le_bytes());
+    out.extend((tensors.len() as u64).to_le_bytes());
+    out.extend((kvs.len() as u64).to_le_bytes());
+    for kv in kvs {
+        match *kv {
+            SyntheticKv::U32(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend(4u32.to_le_bytes());
+                out.extend(v.to_le_bytes());
+            }
+            SyntheticKv::F32(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend(6u32.to_le_bytes());
+                out.extend(v.to_le_bytes());
+            }
+            SyntheticKv::Bool(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend(7u32.to_le_bytes());
+                out.push(u8::from(v));
+            }
+            SyntheticKv::Str(k, v) => {
+                push_gguf_str(&mut out, k);
+                out.extend(8u32.to_le_bytes());
+                push_gguf_str(&mut out, v);
+            }
+            SyntheticKv::F32Arr(k, vs) => {
+                push_gguf_str(&mut out, k);
+                out.extend(9u32.to_le_bytes());
+                out.extend(6u32.to_le_bytes());
+                out.extend((vs.len() as u64).to_le_bytes());
+                for &v in vs {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+            SyntheticKv::BoolArr(k, vs) => {
+                push_gguf_str(&mut out, k);
+                out.extend(9u32.to_le_bytes());
+                out.extend(7u32.to_le_bytes());
+                out.extend((vs.len() as u64).to_le_bytes());
+                for &v in vs {
+                    out.push(u8::from(v));
+                }
+            }
+            SyntheticKv::StrArr(k, vs) => {
+                push_gguf_str(&mut out, k);
+                out.extend(9u32.to_le_bytes());
+                out.extend(8u32.to_le_bytes());
+                out.extend((vs.len() as u64).to_le_bytes());
+                for &v in vs {
+                    push_gguf_str(&mut out, v);
+                }
+            }
+        }
+    }
+    let mut offset = 0u64;
+    for &(name, dims, ty, data) in tensors {
+        push_gguf_str(&mut out, name);
+        out.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend(d.to_le_bytes());
+        }
+        out.extend((ty as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset = (offset + data.len() as u64).next_multiple_of(32);
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    for &(_, _, _, data) in tensors {
+        out.extend(data);
+        let pad = data.len().next_multiple_of(32) - data.len();
+        out.resize(out.len() + pad, 0);
+    }
+    std::fs::write(path, &out).unwrap();
+}
+
+#[test]
+fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
+    use crate::qwen4exp::vision::VisionTower;
+    use crate::qwen4exp::vision_weights;
+
+    let tmp =
+        std::env::temp_dir().join(format!("lily-mmproj-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let sub = tmp.join("UD-Q6_K_XL");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let (h, heads, inter, p, c_in, pos_n, out_h) =
+        (72usize, 1usize, 144usize, 2usize, 3usize, 16usize, 64usize);
+    let m = h * 4;
+
+    let text_path = sub.join("Qwen4-test-00001-of-00002.gguf");
+    write_synthetic_gguf(
+        &text_path,
+        &[
+            SyntheticKv::Str("general.architecture", ARCH),
+            SyntheticKv::StrArr(
+                "tokenizer.ggml.tokens",
+                &[
+                    "a",
+                    "<|vision_start|>",
+                    "<|vision_end|>",
+                    "<|image_pad|>",
+                    "<|video_pad|>",
+                ],
+            ),
+        ],
+        &[],
+    );
+
+    // Distinct marker values in patch_embd.weight (t=0) vs .1 (t=1) to prove
+    // [H, C, T=2, P, P] interleaving.
+    let pp = p * p;
+    let mut p0_f32 = vec![0.0f32; h * c_in * pp];
+    let mut p1_f32 = vec![0.0f32; h * c_in * pp];
+    for o in 0..h {
+        for c in 0..c_in {
+            for k in 0..pp {
+                let idx = (o * c_in + c) * pp + k;
+                p0_f32[idx] =
+                    ((o % 7) as f32 * 0.01) + (c as f32 * 0.1) + 0.001 * k as f32;
+                p1_f32[idx] =
+                    -(((o % 5) as f32 * 0.01) + (c as f32 * 0.1) + 0.002 * k as f32);
+            }
+        }
+    }
+    let zeros_f32 = |n: usize| vec![0u8; n * 4];
+    let ones_f32 = |n: usize| -> Vec<u8> {
+        vec![1.0f32; n].iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let small_bf16 = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.01).to_le_bytes())
+            .collect()
+    };
+    let small_f16 = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| f16::from_f32(((i % 11) as f32 - 5.0) * 0.01).to_le_bytes())
+            .collect()
+    };
+
+    let p0_bytes: Vec<u8> = p0_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let p1_bytes: Vec<u8> = p1_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let patch_b = zeros_f32(h);
+    let pos_w = zeros_f32(pos_n * h);
+    let ln_w = ones_f32(h);
+    let ln_b = zeros_f32(h);
+    let qkv_w = small_bf16(3 * h * h);
+    let qkv_b = zeros_f32(3 * h);
+    let proj_w = small_f16(h * h); // exercise F16 -> BF16 conversion too
+    let proj_b = zeros_f32(h);
+    let fc1_w = small_bf16(inter * h);
+    let fc1_b = zeros_f32(inter);
+    let fc2_w = small_bf16(h * inter);
+    let fc2_b = zeros_f32(h);
+    let mm0_w = small_bf16(m * m);
+    let mm0_b = zeros_f32(m);
+    let mm2_w = small_bf16(out_h * m);
+    let mm2_b = zeros_f32(out_h);
+
+    let write_mmproj = |dest: &Path, file_type: u32, proj_dim: u32, deepstack: bool| {
+        write_synthetic_gguf(
+            dest,
+            &[
+                SyntheticKv::Str("general.architecture", "clip"),
+                SyntheticKv::U32("general.file_type", file_type),
+                SyntheticKv::Bool("clip.has_vision_encoder", true),
+                SyntheticKv::Str("clip.projector_type", "qwen3vl_merger"),
+                SyntheticKv::U32("clip.vision.projection_dim", proj_dim),
+                SyntheticKv::U32("clip.vision.block_count", 1),
+                SyntheticKv::U32("clip.vision.embedding_length", h as u32),
+                SyntheticKv::U32("clip.vision.attention.head_count", heads as u32),
+                SyntheticKv::U32("clip.vision.feed_forward_length", inter as u32),
+                SyntheticKv::U32("clip.vision.patch_size", p as u32),
+                SyntheticKv::U32("clip.vision.spatial_merge_size", 2),
+                SyntheticKv::F32("clip.vision.attention.layer_norm_epsilon", 1e-6),
+                SyntheticKv::F32Arr("clip.vision.image_mean", &[0.5, 0.5, 0.5]),
+                SyntheticKv::F32Arr("clip.vision.image_std", &[0.5, 0.5, 0.5]),
+                SyntheticKv::BoolArr("clip.vision.is_deepstack_layers", &[deepstack]),
+            ],
+            &[
+                (
+                    "v.patch_embd.weight",
+                    &[p as u64, p as u64, c_in as u64, h as u64],
+                    GgmlType::F32,
+                    &p0_bytes,
+                ),
+                (
+                    "v.patch_embd.weight.1",
+                    &[p as u64, p as u64, c_in as u64, h as u64],
+                    GgmlType::F32,
+                    &p1_bytes,
+                ),
+                ("v.patch_embd.bias", &[h as u64], GgmlType::F32, &patch_b),
+                (
+                    "v.position_embd.weight",
+                    &[h as u64, pos_n as u64],
+                    GgmlType::F32,
+                    &pos_w,
+                ),
+                ("v.blk.0.ln1.weight", &[h as u64], GgmlType::F32, &ln_w),
+                ("v.blk.0.ln1.bias", &[h as u64], GgmlType::F32, &ln_b),
+                (
+                    "v.blk.0.attn_qkv.weight",
+                    &[h as u64, (3 * h) as u64],
+                    GgmlType::Bf16,
+                    &qkv_w,
+                ),
+                ("v.blk.0.attn_qkv.bias", &[(3 * h) as u64], GgmlType::F32, &qkv_b),
+                (
+                    "v.blk.0.attn_out.weight",
+                    &[h as u64, h as u64],
+                    GgmlType::F16,
+                    &proj_w,
+                ),
+                ("v.blk.0.attn_out.bias", &[h as u64], GgmlType::F32, &proj_b),
+                ("v.blk.0.ln2.weight", &[h as u64], GgmlType::F32, &ln_w),
+                ("v.blk.0.ln2.bias", &[h as u64], GgmlType::F32, &ln_b),
+                (
+                    "v.blk.0.ffn_up.weight",
+                    &[h as u64, inter as u64],
+                    GgmlType::Bf16,
+                    &fc1_w,
+                ),
+                ("v.blk.0.ffn_up.bias", &[inter as u64], GgmlType::F32, &fc1_b),
+                (
+                    "v.blk.0.ffn_down.weight",
+                    &[inter as u64, h as u64],
+                    GgmlType::Bf16,
+                    &fc2_w,
+                ),
+                ("v.blk.0.ffn_down.bias", &[h as u64], GgmlType::F32, &fc2_b),
+                ("v.post_ln.weight", &[h as u64], GgmlType::F32, &ln_w),
+                ("v.post_ln.bias", &[h as u64], GgmlType::F32, &ln_b),
+                ("mm.0.weight", &[m as u64, m as u64], GgmlType::Bf16, &mm0_w),
+                ("mm.0.bias", &[m as u64], GgmlType::F32, &mm0_b),
+                ("mm.2.weight", &[m as u64, out_h as u64], GgmlType::Bf16, &mm2_w),
+                ("mm.2.bias", &[out_h as u64], GgmlType::F32, &mm2_b),
+            ],
+        );
+    };
+
+    // Parent directory has both F16 and BF16 -> BF16 wins.
+    let parent_f16 = tmp.join("mmproj-F16.gguf");
+    let parent_bf16 = tmp.join("mmproj-BF16.gguf");
+    write_mmproj(&parent_f16, 1, out_h as u32, false);
+    write_mmproj(&parent_bf16, 32, out_h as u32, false);
+    assert_eq!(
+        resolve_mmproj(&text_path, out_h, None).unwrap(),
+        Some(parent_bf16.clone())
+    );
+
+    // Mismatched projection_dim and deepstack flags are rejected explicitly.
+    let bad_dim = tmp.join("mmproj-bad-dim.gguf");
+    write_mmproj(&bad_dim, 32, 999, false);
+    assert!(resolve_mmproj(&text_path, out_h, Some(&bad_dim)).is_err());
+    let bad_ds = tmp.join("mmproj-bad-ds.gguf");
+    write_mmproj(&bad_ds, 32, out_h as u32, true);
+    assert!(resolve_mmproj(&text_path, out_h, Some(&bad_ds)).is_err());
+
+    // Sibling directory takes precedence over parent directory.
+    let sibling = sub.join("mmproj-F32.gguf");
+    write_mmproj(&sibling, 0, out_h as u32, false);
+    assert_eq!(resolve_mmproj(&text_path, out_h, None).unwrap(), Some(sibling));
+
+    // Parse config + load weights + verify patch_embd [H, C, 2, P, P] interleaving + GPU forward.
+    let text_g = Gguf::open(&text_path).unwrap();
+    let mm_g = Gguf::open(&parent_bf16).unwrap();
+    let vcfg = vision_config_from_mmproj(&mm_g, &text_g, out_h).unwrap();
+    assert_eq!(vcfg.vision_start_token_id, 1);
+    assert_eq!(vcfg.vision_end_token_id, 2);
+    assert_eq!(vcfg.image_token_id, 3);
+    assert_eq!(vcfg.video_token_id, 4);
+
+    let ctx = MetalContext::new().unwrap();
+    let weights = vision_weights::load_gguf(&ctx, &mm_g, &vcfg).unwrap();
+    let got_patch = weights.patch_proj_w.to_f32().unwrap();
+    for o in 0..h {
+        for c in 0..c_in {
+            for k in 0..pp {
+                let src_idx = (o * c_in + c) * pp + k;
+                let dst0 = ((o * c_in + c) * 2) * pp + k;
+                let dst1 = ((o * c_in + c) * 2 + 1) * pp + k;
+                assert_eq!(got_patch[dst0], bf16::from_f32(p0_f32[src_idx]).to_f32());
+                assert_eq!(got_patch[dst1], bf16::from_f32(p1_f32[src_idx]).to_f32());
+            }
+        }
+    }
+
+    let mut tower = VisionTower::new(vcfg.clone(), weights).unwrap();
+    let pixels = vec![0.25f32; 16 * vcfg.patch_dim()];
+    let out = tower.forward(&ctx, &pixels, 4, 4).unwrap();
+    let vals = out.merged.to_f32().unwrap();
+    assert_eq!(vals.len(), 4 * out_h);
+    assert!(vals.iter().all(|v| v.is_finite()));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "requires LILY_QWEN4_GGUF pointing to a Qwen4-35B-A3B GGUF with mmproj beside it"]
+fn real_qwen4_mmproj_loads_and_encodes_images() {
+    use crate::qwen4exp::image::{RgbImage, patchify};
+    use crate::qwen4exp::vision::VisionTower;
+    use crate::qwen4exp::vision_weights;
+
+    let path =
+        PathBuf::from(std::env::var("LILY_QWEN4_GGUF").expect("LILY_QWEN4_GGUF"));
+    let text_g = Gguf::open(&path).unwrap();
+    let mut cfg = config_from_gguf(&text_g).unwrap();
+    let mp = resolve_mmproj(&path, cfg.hidden_size, None)
+        .unwrap()
+        .expect("mmproj auto-discovered beside Qwen4 GGUF");
+    let mm_g = Gguf::open(&mp).unwrap();
+    let vcfg = vision_config_from_mmproj(&mm_g, &text_g, cfg.hidden_size).unwrap();
+    cfg.vision = Some(vcfg.clone());
+    cfg.validate_vision().unwrap();
+
+    let ctx = MetalContext::new().unwrap();
+    let weights = vision_weights::load_gguf(&ctx, &mm_g, &vcfg).unwrap();
+    eprintln!(
+        "loaded real mmproj {} ({:.2} GB, {} blocks)",
+        mp.display(),
+        weights.bytes() as f64 / 1e9,
+        vcfg.depth
+    );
+    let mut tower = VisionTower::new(vcfg, weights).unwrap();
+
+    let solid = |r: u8, g: u8, b: u8| {
+        let mut data = Vec::with_capacity(256 * 256 * 3);
+        for _ in 0..256 * 256 {
+            data.extend_from_slice(&[r, g, b]);
+        }
+        patchify(&RgbImage::new(256, 256, data).unwrap()).unwrap()
+    };
+    let red = solid(220, 30, 30);
+    let blue = solid(30, 30, 220);
+
+    let out_r = tower.forward(&ctx, &red.data, red.grid_h, red.grid_w).unwrap();
+    let vr = out_r.merged.to_f32().unwrap();
+    eprintln!(
+        "256x256 red: {} tokens x {}, gpu {:.1} ms, host {:.1} ms",
+        red.tokens(),
+        cfg.hidden_size,
+        out_r.gpu_secs * 1e3,
+        out_r.host_secs * 1e3
+    );
+    let out_b = tower.forward(&ctx, &blue.data, blue.grid_h, blue.grid_w).unwrap();
+    let vb = out_b.merged.to_f32().unwrap();
+    eprintln!(
+        "256x256 blue: {} tokens x {}, gpu {:.1} ms, host {:.1} ms",
+        blue.tokens(),
+        cfg.hidden_size,
+        out_b.gpu_secs * 1e3,
+        out_b.host_secs * 1e3
+    );
+
+    assert_eq!(vr.len(), red.tokens() * cfg.hidden_size);
+    assert!(vr.iter().all(|v| v.is_finite()));
+    assert!(vb.iter().all(|v| v.is_finite()));
+    let dot: f64 = vr.iter().zip(&vb).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    let nr = vr.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
+    let nb = vb.iter().map(|&b| f64::from(b) * f64::from(b)).sum::<f64>().sqrt();
+    let cos = dot / (nr * nb);
+    let rms_r = (nr * nr / vr.len() as f64).sqrt();
+    eprintln!("red rms={rms_r:.4}, cos(red, blue)={cos:.4}");
+    assert!(rms_r > 0.01 && rms_r < 100.0, "unexpected rms {rms_r}");
+    assert!(cos < 0.99, "red and blue embeddings collapsed (cos={cos})");
+}

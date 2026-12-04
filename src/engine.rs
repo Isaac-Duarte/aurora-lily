@@ -382,6 +382,11 @@ pub struct LoadOptions {
     /// 4-bit n-gram table is paged in place of the file's BF16 one
     /// (`--ngram-checkpoint`; `LILY_NGRAM_TABLE` when `None`).
     pub ngram_checkpoint: Option<std::path::PathBuf>,
+    /// Optional multimodal projector GGUF (`--mmproj`) for GGUF checkpoints
+    /// whose vision tower lives in a companion file (Qwen4/Qwen3.8 GGUFs and
+    /// EmbeddingGemma 2). `None` auto-discovers beside the model when
+    /// `vision == VisionMode::Auto`.
+    pub mmproj: Option<std::path::PathBuf>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means

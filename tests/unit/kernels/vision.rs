@@ -190,3 +190,87 @@ fn attention_is_bidirectional() {
         got[0]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attention_scalar_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    for (n, heads, seed) in [(20usize, 2usize, 50u64), (128, 1, 51), (200, 2, 52)] {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let d = ATTN_D;
+        let h = heads * d;
+        let scale = 1.0 / (d as f32).sqrt();
+        let qkv: Vec<f32> =
+            (0..n * 3 * h).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let t = Tensor::from_f32_as_bf16(&ctx, &qkv, &[n, 3 * h]).expect("qkv");
+        let out = Tensor::zeros(&ctx, &[n, h], DType::BF16).expect("out");
+        let pipeline = ctx
+            .pipeline("vision_attn_scalar_d72", SOURCE, MslVersion::V3_1)
+            .expect("scalar pipeline");
+        let pass = ctx.begin().expect("pass");
+        pass.dispatch_with(
+            &pipeline,
+            &[t.binding(), out.binding()],
+            &[Param::U32(n as u32), Param::U32(h as u32), Param::F32(scale)],
+            Grid::Threadgroups {
+                groups: (n, heads, 1),
+                threadgroup: (ATTN_THREADS, 1, 1),
+            },
+        )
+        .expect("dispatch");
+        pass.commit_wait().expect("commit");
+
+        let r = cpu_ref::round_bf16(&qkv);
+        let at = |row: usize, which: usize, head: usize, i: usize| {
+            r[row * 3 * h + which * h + head * d + i]
+        };
+        let mut expected = vec![0.0f32; n * h];
+        for head in 0..heads {
+            for q in 0..n {
+                let mut scores: Vec<f32> = (0..n)
+                    .map(|k| {
+                        (0..d)
+                            .map(|i| at(q, 0, head, i) * at(k, 1, head, i))
+                            .sum::<f32>()
+                    })
+                    .map(|s| s * scale)
+                    .collect();
+                let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                for i in 0..d {
+                    let acc: f32 = (0..n).map(|k| scores[k] * at(k, 2, head, i)).sum();
+                    expected[q * h + head * d + i] = acc / sum;
+                }
+            }
+        }
+        cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+}
+
+/// Every Vulkan kernel dispatched by the non-matrix-unit vision tower path
+/// must avoid BFloat16/CooperativeMatrix SPIR-V capabilities.
+#[cfg(target_os = "linux")]
+#[test]
+fn non_matrix_unit_vision_spirv_has_no_matrix_capabilities() {
+    for name in [
+        "vision_patch_pos_bf16",
+        "vision_qkv_rope_bf16",
+        "vision_attn_scalar_d72",
+        "layernorm_bf16",
+        "gelu_bf16",
+        "add_bf16",
+        "gemm_bf16_nt_bias_scalar",
+    ] {
+        let bytes = crate::metal::kernel_spirv(name).unwrap_or_else(|| {
+            panic!("kernel {name} missing from Vulkan SPIR-V table")
+        });
+        assert!(
+            !crate::metal::spirv_needs_matrix_units(bytes).unwrap(),
+            "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
+        );
+    }
+}

@@ -39,12 +39,12 @@ void main() {
     vision_pos_axis_taps(rc.x, gh, side, ht, hw);
     vision_pos_axis_taps(rc.y, gw, side, wt, ww);
     precise float blend = 0.0;
-    blend += hw.x * ww.x * float(BF16(table + 2 * uint64_t(ht.x * side + wt.x) * H).v[c]);
-    blend += hw.x * ww.y * float(BF16(table + 2 * uint64_t(ht.x * side + wt.y) * H).v[c]);
-    blend += hw.y * ww.x * float(BF16(table + 2 * uint64_t(ht.y * side + wt.x) * H).v[c]);
-    blend += hw.y * ww.y * float(BF16(table + 2 * uint64_t(ht.y * side + wt.y) * H).v[c]);
-    BF16 row = BF16(x + 2 * uint64_t(r) * H);
-    row.v[c] = bfloat16_t(float(row.v[c]) + float(bfloat16_t(blend)));
+    blend += hw.x * ww.x * bf16_value(U16(table + 2 * uint64_t(ht.x * side + wt.x) * H).v[c]);
+    blend += hw.x * ww.y * bf16_value(U16(table + 2 * uint64_t(ht.x * side + wt.y) * H).v[c]);
+    blend += hw.y * ww.x * bf16_value(U16(table + 2 * uint64_t(ht.y * side + wt.x) * H).v[c]);
+    blend += hw.y * ww.y * bf16_value(U16(table + 2 * uint64_t(ht.y * side + wt.y) * H).v[c]);
+    U16 row = U16(x + 2 * uint64_t(r) * H);
+    row.v[c] = bf16_bits(bf16_value(row.v[c]) + bf16_value(bf16_bits(blend)));
 }
 #endif
 
@@ -65,9 +65,9 @@ void main() {
     uint i = within % half_d;
     uint col0 = which * H + head * D + i;
     uint col1 = col0 + half_d;
-    BF16 qkv = BF16(arg(0) + 2 * uint64_t(r) * 3 * H);
-    float x0 = float(qkv.v[col0]);
-    float x1 = float(qkv.v[col1]);
+    U16 qkv = U16(arg(0) + 2 * uint64_t(r) * 3 * H);
+    float x0 = bf16_value(qkv.v[col0]);
+    float x1 = bf16_value(qkv.v[col1]);
     uvec2 rc = vision_grid_coords(r, gw);
     uint quarter = half_d / 2;
     uint fi = i % quarter;
@@ -76,8 +76,8 @@ void main() {
     float ang = pos * inv_freq;
     float c = cos(ang);
     float s = sin(ang);
-    qkv.v[col0] = bfloat16_t(x0 * c - x1 * s);
-    qkv.v[col1] = bfloat16_t(x1 * c + x0 * s);
+    qkv.v[col0] = bf16_bits(x0 * c - x1 * s);
+    qkv.v[col1] = bf16_bits(x1 * c + x0 * s);
 }
 #endif
 
@@ -270,6 +270,97 @@ void main() {
                 o.v[col] = bfloat16_t(acc[b][e] / row_sum[r]);
             }
         }
+    }
+}
+#endif
+
+#ifdef KERNEL_vision_attn_scalar_d72
+// Non-matrix-unit fallback for full bidirectional vision attention (D = 72).
+// One 128-thread workgroup per (query_row, head), walking 64-key tiles with
+// f32 online softmax and zero BFloat16/CooperativeMatrix SPIR-V capabilities.
+#define D 72u
+#define BK 64u
+
+shared float q_sh[D];
+shared float s_part[128];
+shared float s_tile[BK];
+shared float p_tile[BK];
+shared float sh_alpha;
+shared float sh_l;
+
+void main() {
+    uint64_t qkv = arg(0), out_addr = arg(1);
+    uint N = arg_u32(2), H = arg_u32(3);
+    float scale = arg_f32(4);
+    uint q0 = threadgroup_position_in_grid.x;
+    uint head = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    if (q0 >= N) return;
+
+    uint stride = 3u * H;
+    uint64_t q_addr = qkv + 2 * (uint64_t(q0) * stride + head * D);
+    uint64_t k_head = qkv + 2 * uint64_t(H + head * D);
+    uint64_t v_head = qkv + 2 * uint64_t(2u * H + head * D);
+
+    if (tid < D) {
+        q_sh[tid] = bf16_value(U16(q_addr).v[tid]);
+    }
+    barrier();
+
+    float acc = 0.0;
+    float m_cur = -1.0 / 0.0;
+    float l_cur = 0.0;
+
+    for (uint k0 = 0u; k0 < N; k0 += BK) {
+        uint limit = min(N - k0, BK);
+        uint kj = tid >> 1u;
+        uint half_idx = tid & 1u;
+        if (kj < limit) {
+            U16 k_row = U16(k_head + 2 * uint64_t(k0 + kj) * stride);
+            uint d_lo = half_idx * (D / 2u);
+            float dot = 0.0;
+            for (uint d = d_lo; d < d_lo + (D / 2u); ++d) {
+                dot += q_sh[d] * bf16_value(k_row.v[d]);
+            }
+            s_part[tid] = dot;
+        }
+        barrier();
+
+        if (tid < limit) {
+            s_tile[tid] = (s_part[2u * tid] + s_part[2u * tid + 1u]) * scale;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float mx = m_cur;
+            for (uint j = 0u; j < limit; ++j) mx = max(mx, s_tile[j]);
+            float alpha = (m_cur == -1.0 / 0.0) ? 0.0 : exp(m_cur - mx);
+            float psum = 0.0;
+            for (uint j = 0u; j < limit; ++j) {
+                float p = exp(s_tile[j] - mx);
+                p_tile[j] = p;
+                psum += p;
+            }
+            sh_alpha = alpha;
+            m_cur = mx;
+            l_cur = l_cur * alpha + psum;
+            sh_l = l_cur;
+        }
+        barrier();
+
+        if (tid < D) {
+            acc *= sh_alpha;
+            for (uint j = 0u; j < limit; ++j) {
+                U16 v_row = U16(v_head + 2 * uint64_t(k0 + j) * stride);
+                acc += p_tile[j] * bf16_value(v_row.v[tid]);
+            }
+        }
+        barrier();
+    }
+
+    if (tid < D) {
+        U16 o = U16(out_addr + 2 * (uint64_t(q0) * H + head * D));
+        o.v[tid] = bf16_bits(acc / sh_l);
     }
 }
 #endif

@@ -5,8 +5,11 @@
 //! compute is `docs/architecture.md`, "The vision tower", and the layouts here are
 //! the ones it will consume (`tools/reference/VISION.md`, "The tower").
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
+use half::{bf16, f16};
 
+use crate::gguf::{GgmlType, Gguf};
+use crate::metal::MetalContext;
 use crate::tensor::{DType, Tensor};
 use crate::weights::{Loader, expect_shape};
 
@@ -124,6 +127,180 @@ pub(crate) fn load(loader: &Loader<'_>, v: &VisionConfig) -> Result<VisionWeight
     let merger_fc1_b = tensor("merger.linear_fc1.bias", &[m])?;
     let merger_fc2_w = tensor("merger.linear_fc2.weight", &[v.out_hidden_size, m])?;
     let merger_fc2_b = tensor("merger.linear_fc2.bias", &[v.out_hidden_size])?;
+
+    Ok(VisionWeights {
+        patch_proj_w,
+        patch_proj_b,
+        pos_embed,
+        blocks,
+        merger_norm_w,
+        merger_norm_b,
+        merger_fc1_w,
+        merger_fc1_b,
+        merger_fc2_w,
+        merger_fc2_b,
+        bytes: bytes.get(),
+    })
+}
+
+/// Decodes a BF16/F16/F32 GGUF tensor into host `bf16` values after validating
+/// its exact ggml dimensions (`dims[0]` innermost).
+fn read_gguf_bf16(g: &Gguf, name: &str, gguf_dims: &[u64]) -> Result<Vec<bf16>> {
+    let info = g.require(name)?;
+    ensure!(
+        info.dims.as_slice() == gguf_dims,
+        "mmproj {name} has GGUF dims {:?}, expected {gguf_dims:?}",
+        info.dims
+    );
+    let len = usize::try_from(info.bytes)?;
+    let raw = g.read_bytes(info.offset, len)?;
+    let count: usize = gguf_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
+        .ok_or_else(|| {
+            anyhow::anyhow!("mmproj {name} shape {gguf_dims:?} overflows usize")
+        })?;
+    match info.ty {
+        GgmlType::Bf16 => {
+            ensure!(raw.len() == count * 2, "mmproj {name} byte length mismatch");
+            Ok(raw.chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]])).collect())
+        }
+        GgmlType::F16 => {
+            ensure!(raw.len() == count * 2, "mmproj {name} byte length mismatch");
+            Ok(raw
+                .chunks_exact(2)
+                .map(|b| bf16::from_f32(f16::from_le_bytes([b[0], b[1]]).to_f32()))
+                .collect())
+        }
+        GgmlType::F32 => {
+            ensure!(raw.len() == count * 4, "mmproj {name} byte length mismatch");
+            Ok(raw
+                .chunks_exact(4)
+                .map(|b| bf16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                .collect())
+        }
+        other => bail!(
+            "mmproj {name} has unsupported dtype {other:?} (expected BF16, F16 or F32)"
+        ),
+    }
+}
+
+/// Reads every tower tensor from a llama.cpp `qwen3vl_merger` `mmproj` GGUF
+/// into GPU BF16 tensors, checking every shape against `v`. Supports
+/// `mmproj-BF16.gguf`, `mmproj-F16.gguf`, and `mmproj-F32.gguf`.
+pub(crate) fn load_gguf(
+    ctx: &MetalContext,
+    g: &Gguf,
+    v: &VisionConfig,
+) -> Result<VisionWeights> {
+    let h = v.hidden_size;
+    let inter = v.intermediate_size;
+    let m = v.merge_dim();
+    let bytes = std::cell::Cell::new(0usize);
+
+    let load_tensor = |name: &str,
+                       gguf_dims: &[u64],
+                       shape: &[usize]|
+     -> Result<Tensor> {
+        let info = g.require(name)?;
+        ensure!(
+            info.dims.as_slice() == gguf_dims,
+            "mmproj {name} has GGUF dims {:?}, expected {gguf_dims:?}",
+            info.dims
+        );
+        let t = if info.ty == GgmlType::Bf16 {
+            let len = usize::try_from(info.bytes)?;
+            let raw = g.read_bytes(info.offset, len)?;
+            Tensor::from_bytes(ctx, &raw, shape, DType::BF16)?
+        } else {
+            let vals = read_gguf_bf16(g, name, gguf_dims)?;
+            Tensor::from_bytes(ctx, bytemuck::cast_slice(&vals), shape, DType::BF16)?
+        };
+        bytes.set(bytes.get() + t.byte_len());
+        Ok(t)
+    };
+
+    // llama.cpp splits the 5D Conv3d patch embedding [H, C, T=2, P, P] into two
+    // 4D GGUF tensors [P, P, C, H] (t = 0 and t = 1). Interleave them per (o, c)
+    // back into row-major [H, C, 2, P, P] flattened as [H, C * 2 * P * P].
+    let patch_dims =
+        [v.patch_size as u64, v.patch_size as u64, v.in_channels as u64, h as u64];
+    let t0 = read_gguf_bf16(g, "v.patch_embd.weight", &patch_dims)?;
+    let t1 = read_gguf_bf16(g, "v.patch_embd.weight.1", &patch_dims)?;
+    let pp = v.patch_size * v.patch_size;
+    let mut packed = Vec::with_capacity(h * v.patch_dim());
+    for o in 0..h {
+        for c in 0..v.in_channels {
+            let base = (o * v.in_channels + c) * pp;
+            packed.extend_from_slice(&t0[base..base + pp]);
+            packed.extend_from_slice(&t1[base..base + pp]);
+        }
+    }
+    let patch_proj_w = Tensor::from_bytes(
+        ctx,
+        bytemuck::cast_slice(&packed),
+        &[h, v.patch_dim()],
+        DType::BF16,
+    )?;
+    bytes.set(bytes.get() + patch_proj_w.byte_len());
+
+    let patch_proj_b = load_tensor("v.patch_embd.bias", &[h as u64], &[h])?;
+    let pos_embed = load_tensor(
+        "v.position_embd.weight",
+        &[h as u64, v.num_position_embeddings as u64],
+        &[v.num_position_embeddings, h],
+    )?;
+
+    let mut blocks = Vec::with_capacity(v.depth);
+    for i in 0..v.depth {
+        let p = format!("v.blk.{i}.");
+        blocks.push(VisionBlockWeights {
+            norm1_w: load_tensor(&format!("{p}ln1.weight"), &[h as u64], &[h])?,
+            norm1_b: load_tensor(&format!("{p}ln1.bias"), &[h as u64], &[h])?,
+            qkv_w: load_tensor(
+                &format!("{p}attn_qkv.weight"),
+                &[h as u64, (3 * h) as u64],
+                &[3 * h, h],
+            )?,
+            qkv_b: load_tensor(
+                &format!("{p}attn_qkv.bias"),
+                &[(3 * h) as u64],
+                &[3 * h],
+            )?,
+            proj_w: load_tensor(
+                &format!("{p}attn_out.weight"),
+                &[h as u64, h as u64],
+                &[h, h],
+            )?,
+            proj_b: load_tensor(&format!("{p}attn_out.bias"), &[h as u64], &[h])?,
+            norm2_w: load_tensor(&format!("{p}ln2.weight"), &[h as u64], &[h])?,
+            norm2_b: load_tensor(&format!("{p}ln2.bias"), &[h as u64], &[h])?,
+            fc1_w: load_tensor(
+                &format!("{p}ffn_up.weight"),
+                &[h as u64, inter as u64],
+                &[inter, h],
+            )?,
+            fc1_b: load_tensor(&format!("{p}ffn_up.bias"), &[inter as u64], &[inter])?,
+            fc2_w: load_tensor(
+                &format!("{p}ffn_down.weight"),
+                &[inter as u64, h as u64],
+                &[h, inter],
+            )?,
+            fc2_b: load_tensor(&format!("{p}ffn_down.bias"), &[h as u64], &[h])?,
+        });
+    }
+
+    let merger_norm_w = load_tensor("v.post_ln.weight", &[h as u64], &[h])?;
+    let merger_norm_b = load_tensor("v.post_ln.bias", &[h as u64], &[h])?;
+    let merger_fc1_w = load_tensor("mm.0.weight", &[m as u64, m as u64], &[m, m])?;
+    let merger_fc1_b = load_tensor("mm.0.bias", &[m as u64], &[m])?;
+    let merger_fc2_w = load_tensor(
+        "mm.2.weight",
+        &[m as u64, v.out_hidden_size as u64],
+        &[v.out_hidden_size, m],
+    )?;
+    let merger_fc2_b =
+        load_tensor("mm.2.bias", &[v.out_hidden_size as u64], &[v.out_hidden_size])?;
 
     Ok(VisionWeights {
         patch_proj_w,

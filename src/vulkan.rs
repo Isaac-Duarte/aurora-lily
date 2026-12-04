@@ -96,9 +96,10 @@ pub enum MslVersion {
 /// Largest `params` slice any dispatch passes.
 const MAX_KERNEL_PARAMS: usize = 16;
 
-/// The arguments of a dispatch (Metal allows 31; the kernels use at most
-/// 27): what the push constants hold beside the grid and static LUT pointer.
-const MAX_BUFFER_BINDINGS: usize = 29;
+/// The arguments of a dispatch (Metal allows 31; the kernels use up to
+/// 30, e.g. `gemv_cmat_bf16_sets_x3`): what the push constants hold beside
+/// the grid.
+const MAX_BUFFER_BINDINGS: usize = 30;
 
 /// Alignment of every inline param and address table in the arena.
 const PARAM_ALIGN: usize = 16;
@@ -106,15 +107,97 @@ const PARAM_ALIGN: usize = 16;
 /// First arena chunk; a pass that outgrows it gets a larger one appended.
 const ARENA_CHUNK: usize = 1 << 20;
 
-/// The push constants of every kernel (`common.glsl`): the thread grid (12 B),
-/// a reserved word (4 B), the static IQ lookup-table address (8 B), and the
-/// arguments (29 × 8 B = 232 B; 256 B total).
-const PUSH_HEADER: usize = 24;
+/// The push constants of every kernel (`common.glsl`): the thread grid, a
+/// reserved word (zero), and the arguments.
+const PUSH_HEADER: usize = 16;
 const PUSH_BYTES: u32 = (PUSH_HEADER + 8 * MAX_BUFFER_BINDINGS) as u32;
 
-/// Total size of the static IQ lookup-table buffer uploaded once per context
+/// Total size of the static IQ lookup-table buffer uploaded once per device
 /// (`glm53_quant.glsl`, `GLM53_LUT_*` offsets).
 const IQ_LUTS_BYTES: usize = 45_056;
+
+/// Static read-only GPU buffer holding ggml's IQ lookup tables, owned by
+/// [`Dev`] and passed to shaders via specialization constants 3 and 4
+/// (`LILY_IQ_LUTS_LO` / `LILY_IQ_LUTS_HI` in `common.glsl`).
+struct IqLuts {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// 16-byte-aligned device address of the packed IQ lookup tables.
+    address: u64,
+}
+
+impl IqLuts {
+    /// Allocates and uploads the static IQ lookup tables on `device`. Adds up
+    /// to 16 bytes of leading padding so `address` is guaranteed 16-byte
+    /// aligned even on Vulkan implementations whose minimum buffer device
+    /// address alignment is below 16 bytes.
+    unsafe fn new(device: &ash::Device, memory_type: u32) -> Result<Self> {
+        let alloc_size = (IQ_LUTS_BYTES + 16) as u64;
+        // SAFETY: plain Vulkan calls; every error path cleans up handles made so far.
+        unsafe {
+            let buffer = device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(alloc_size)
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .context("creating IQ LUT buffer")?;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let memory = match device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type)
+                    .push_next(&mut flags),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    bail!("allocating {alloc_size}-byte IQ LUT buffer: {e}");
+                }
+            };
+            if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+                bail!("binding IQ LUT buffer memory: {e}");
+            }
+            let raw_addr = device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+            );
+            let align_pad = ((16 - (raw_addr % 16)) % 16) as usize;
+            let address = raw_addr + align_pad as u64;
+            debug_assert!(address.is_multiple_of(16));
+            let ptr = match device.map_memory(
+                memory,
+                0,
+                alloc_size,
+                vk::MemoryMapFlags::empty(),
+            ) {
+                Ok(ptr) => ptr.cast::<u8>(),
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                    bail!("mapping IQ LUT buffer memory: {e}");
+                }
+            };
+            let lut_bytes = build_iq_luts();
+            std::ptr::copy_nonoverlapping(
+                lut_bytes.as_ptr(),
+                ptr.add(align_pad),
+                lut_bytes.len(),
+            );
+            device.unmap_memory(memory);
+            Ok(Self { buffer, memory, address })
+        }
+    }
+}
 
 /// Packs ggml's IQ lookup tables at the fixed 16-byte-aligned offsets expected
 /// by `src/kernels/vulkan/glm53_quant.glsl`.
@@ -578,6 +661,8 @@ struct Dev {
     calibrated: Option<ash::khr::calibrated_timestamps::Device>,
     /// `limits.maxComputeWorkGroupInvocations` (capped by `maxComputeWorkGroupSize[0]`).
     max_workgroup_invocations: usize,
+    /// Static read-only GPU buffer holding ggml's IQ lookup tables.
+    iq_luts: IqLuts,
 }
 
 /// How the device imports host memory.
@@ -640,6 +725,10 @@ impl Drop for Dev {
                 for &module in modules.values() {
                     self.device.destroy_shader_module(module, None);
                 }
+            }
+            if !self.queue_unconfirmed.load(Ordering::Acquire) {
+                self.device.destroy_buffer(self.iq_luts.buffer, None);
+                self.device.free_memory(self.iq_luts.memory, None);
             }
             self.device.destroy_semaphore(self.completed, None);
             self.device.destroy_pipeline_layout(self.layout, None);
@@ -1006,6 +1095,17 @@ impl Dev {
                  for the 32 lily's kernels are written for"
             );
 
+            let iq_luts = match IqLuts::new(&device, memory_type) {
+                Ok(luts) => luts,
+                Err(e) => {
+                    device.destroy_semaphore(completed, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                    return Err(e);
+                }
+            };
+
             Ok(Arc::new(Self {
                 _entry: entry,
                 instance,
@@ -1034,6 +1134,7 @@ impl Dev {
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
+                iq_luts,
             }))
         }
     }
@@ -1104,10 +1205,17 @@ impl Dev {
         }
         let started = Instant::now();
         let module = self.module(name)?;
-        let entries = [0u32, 1, 2].map(|i| {
+        let entries = [0u32, 1, 2, 3, 4].map(|i| {
             vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4)
         });
-        let data: Vec<u8> = local.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let spec = [
+            local[0],
+            local[1],
+            local[2],
+            self.iq_luts.address as u32,
+            (self.iq_luts.address >> 32) as u32,
+        ];
+        let data: Vec<u8> = spec.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let specialization =
             vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let mut width =
@@ -2780,9 +2888,6 @@ pub struct MetalContext {
     /// Passes begun so far ([`Self::passes_begun`]).
     begun: Cell<u64>,
     batch: (usize, usize),
-    /// Static read-only GPU buffer holding ggml's IQ lookup tables, passed to
-    /// every dispatch in `lily_dispatch.iq_luts`.
-    iq_luts: Buffer,
     recorded: RefCell<Option<Vec<Weak<GpuBuffer>>>>,
 }
 
@@ -2855,16 +2960,6 @@ impl MetalContext {
         ];
         let batch = env_usize("LILY_VK_BATCH")
             .map_or((SERIAL_BATCH, CONCURRENT_BATCH), |v| (v, v));
-        let iq_luts = dev.new_buffer(IQ_LUTS_BYTES, false)?;
-        let lut_bytes = build_iq_luts();
-        // SAFETY: `iq_luts` is host-visible, coherent, mapped, and at least `IQ_LUTS_BYTES` long.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                lut_bytes.as_ptr(),
-                iq_luts.contents().as_ptr().cast::<u8>(),
-                lut_bytes.len(),
-            );
-        }
         let ctx = Self {
             pool: Rc::new(Pool {
                 dev: dev.clone(),
@@ -2885,7 +2980,6 @@ impl MetalContext {
             trace_slot: Cell::new(0),
             begun: Cell::new(0),
             batch,
-            iq_luts,
             recorded: RefCell::new(None),
         };
         if profile && stamps.is_none() {
@@ -3890,7 +3984,6 @@ impl<'a> ComputePass<'a> {
             push[4..8].copy_from_slice(&(threads.1 as u32).to_ne_bytes());
             push[8..12].copy_from_slice(&(threads.2 as u32).to_ne_bytes());
             // push[12..16], `by_value` in common.glsl, stays zero.
-            push[16..24].copy_from_slice(&self.ctx.iq_luts.address().to_ne_bytes());
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];
@@ -3987,7 +4080,6 @@ impl<'a> ComputePass<'a> {
             }
             let bound = buffers.len() + params.len();
             let mut push = [0u8; PUSH_BYTES as usize];
-            push[16..24].copy_from_slice(&self.ctx.iq_luts.address().to_ne_bytes());
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];

@@ -178,38 +178,80 @@ fn matrix16_needs_every_16x16_product() {
 /// `glm53_quant.glsl` and match `crate::gguf` / `crate::gguf_tables`.
 #[test]
 fn iq_lut_buffer_matches_gguf_tables() {
+    let glsl = include_str!("../../src/kernels/vulkan/glm53_quant.glsl");
+    let lut_offset = |macro_name: &str| -> usize {
+        for line in glsl.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("#define ") {
+                let mut parts = rest.split_whitespace();
+                if parts.next() == Some(macro_name) {
+                    let raw = parts.next().expect("macro value");
+                    return raw
+                        .trim_end_matches('u')
+                        .parse::<usize>()
+                        .expect("u32 offset");
+                }
+            }
+        }
+        panic!("missing {macro_name} in glm53_quant.glsl");
+    };
+
     let bytes = build_iq_luts();
     assert_eq!(bytes.len(), IQ_LUTS_BYTES);
     let u32_at = |byte_off: usize, idx: usize| -> u32 {
         let start = byte_off + idx * 4;
         u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
     };
-    // IQ2_XXS raw grid (offset 0) and f16 grid (offset 2048).
+    let u64_at = |byte_off: usize, idx: usize| -> u64 {
+        u64::from(u32_at(byte_off, 2 * idx))
+            | (u64::from(u32_at(byte_off, 2 * idx + 1)) << 32)
+    };
+
+    // IQ2_XXS raw grid and f16 grid.
+    let off_iq2xxs = lut_offset("GLM53_LUT_IQ2XXS_GRID");
+    let off_iq2xxs_h = lut_offset("GLM53_LUT_IQ2XXS_GRID_H");
     for (g, &entry) in crate::gguf::IQ2XXS_GRID.iter().enumerate() {
-        let lo = u32_at(0, 2 * g);
-        let hi = u32_at(0, 2 * g + 1);
-        assert_eq!(u64::from(lo) | (u64::from(hi) << 32), entry);
+        assert_eq!(u64_at(off_iq2xxs, g), entry);
         let raw = entry.to_le_bytes();
         for p in 0..4 {
-            let word = u32_at(2048, 4 * g + p);
+            let word = u32_at(off_iq2xxs_h, 4 * g + p);
             let a = half::f16::from_bits((word & 0xffff) as u16).to_f32();
             let b = half::f16::from_bits((word >> 16) as u16).to_f32();
             assert_eq!(a, f32::from(raw[p]));
             assert_eq!(b, f32::from(raw[p + 4]));
         }
     }
-    // IQ2_XXS sign masks (offset 6144).
+    // IQ2_XXS sign masks.
+    let off_signs = lut_offset("GLM53_LUT_IQ2XXS_SIGNS_H");
     for (s, &signs) in crate::gguf::KSIGNS_IQ2XS.iter().enumerate() {
         for p in 0..4 {
-            let word = u32_at(6144, 4 * s + p);
+            let word = u32_at(off_signs, 4 * s + p);
             let lo = if (signs >> p) & 1 != 0 { 0x8000 } else { 0 };
             let hi = if (signs >> (p + 4)) & 1 != 0 { 0x8000 } else { 0 };
             assert_eq!(word, lo | (hi << 16));
         }
     }
-    // IQ1_S packed 2-bit ternary grid (offset 37888).
+    // Raw IQ2_XS, IQ2_S, IQ3_XXS, and IQ1_S grids.
+    let off_iq2xs = lut_offset("GLM53_LUT_IQ2XS_GRID");
+    for (g, &entry) in crate::gguf_tables::IQ2XS_GRID.iter().enumerate() {
+        assert_eq!(u64_at(off_iq2xs, g), entry);
+    }
+    let off_iq2s = lut_offset("GLM53_LUT_IQ2S_GRID");
+    for (g, &entry) in crate::gguf::IQ2S_GRID.iter().enumerate() {
+        assert_eq!(u64_at(off_iq2s, g), entry);
+    }
+    let off_iq3xxs = lut_offset("GLM53_LUT_IQ3XXS_GRID");
+    for (g, &entry) in crate::gguf_tables::IQ3XXS_GRID.iter().enumerate() {
+        assert_eq!(u32_at(off_iq3xxs, g), entry);
+    }
+    let off_iq1s = lut_offset("GLM53_LUT_IQ1S_GRID");
+    for (g, &entry) in crate::gguf_tables::IQ1S_GRID.iter().enumerate() {
+        assert_eq!(u64_at(off_iq1s, g), entry);
+    }
+    // IQ1_S packed 2-bit ternary grid.
+    let off_iq1s_p = lut_offset("GLM53_LUT_IQ1S_GRID_P");
     for (idx, &entry) in crate::gguf_tables::IQ1S_GRID.iter().enumerate() {
-        let word = u32_at(37888, idx >> 1);
+        let word = u32_at(off_iq1s_p, idx >> 1);
         let p16 = (word >> (16 * (idx & 1))) & 0xffff;
         let expected = entry.to_le_bytes();
         for (k, &exp) in expected.iter().enumerate() {
@@ -218,10 +260,13 @@ fn iq_lut_buffer_matches_gguf_tables() {
             assert_eq!(val, exp as i8);
         }
     }
-    // IQ2_S (offset 41984) and IQ2_XS (offset 44032) packed 2-bit grids.
+    // IQ2_S and IQ2_XS packed 2-bit grids.
     for (off, grid) in [
-        (41984usize, crate::gguf::IQ2S_GRID.as_slice()),
-        (44032usize, crate::gguf_tables::IQ2XS_GRID.as_slice()),
+        (lut_offset("GLM53_LUT_IQ2S_GRID_P"), crate::gguf::IQ2S_GRID.as_slice()),
+        (
+            lut_offset("GLM53_LUT_IQ2XS_GRID_P"),
+            crate::gguf_tables::IQ2XS_GRID.as_slice(),
+        ),
     ] {
         for (idx, &entry) in grid.iter().enumerate() {
             let word = u32_at(off, idx >> 1);

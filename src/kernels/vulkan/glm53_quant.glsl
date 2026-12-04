@@ -120,9 +120,9 @@ void glm53_decode_q2_k(uint64_t row, uint t, out float w[32]) {
 }
 
 // Byte offsets into the device's static read-only IQ lookup-table buffer
-// (`lily_dispatch.iq_luts`, uploaded once in src/vulkan.rs). Storing these
-// tables in GPU memory rather than GLSL global array initializers prevents
-// `glslc -O` (`private-to-local`) from lowering each table into a
+// (`lily_iq_luts()`, uploaded once in src/vulkan.rs, 16-byte aligned). Storing
+// these tables in GPU memory rather than GLSL global array initializers
+// prevents `glslc -O` (`private-to-local`) from lowering each table into a
 // Function-scope copy (`OpVariable ... Function` + `OpStore`), which causes
 // 2-8 KB/thread of scratch-memory spills on Mesa AGX1 (M1).
 #define GLM53_LUT_IQ2XXS_GRID    0u      // 512 x u32   (2048 B)
@@ -136,16 +136,16 @@ void glm53_decode_q2_k(uint64_t row, uint t, out float w[32]) {
 #define GLM53_LUT_IQ2S_GRID_P    41984u  // 512 x u32   (2048 B)
 #define GLM53_LUT_IQ2XS_GRID_P   44032u  // 256 x u32   (1024 B)
 
-#define glm53_iq2xxs_grid    (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ2XXS_GRID).v)
-#define glm53_iq2xxs_grid_h  (RO_U32x4(lily_dispatch.iq_luts + GLM53_LUT_IQ2XXS_GRID_H).v)
-#define glm53_iq2xxs_signs_h (RO_U32x4(lily_dispatch.iq_luts + GLM53_LUT_IQ2XXS_SIGNS_H).v)
-#define glm53_iq2xs_grid     (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ2XS_GRID).v)
-#define glm53_iq2s_grid      (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ2S_GRID).v)
-#define glm53_iq3xxs_grid    (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ3XXS_GRID).v)
-#define glm53_iq1s_grid      (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ1S_GRID).v)
-#define glm53_iq1s_grid_p    (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ1S_GRID_P).v)
-#define glm53_iq2s_grid_p    (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ2S_GRID_P).v)
-#define glm53_iq2xs_grid_p   (RO_U32(lily_dispatch.iq_luts + GLM53_LUT_IQ2XS_GRID_P).v)
+#define glm53_iq2xxs_grid    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID).v)
+#define glm53_iq2xxs_grid_h  (RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID_H).v)
+#define glm53_iq2xxs_signs_h (RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_SIGNS_H).v)
+#define glm53_iq2xs_grid     (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XS_GRID).v)
+#define glm53_iq2s_grid      (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2S_GRID).v)
+#define glm53_iq3xxs_grid    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ3XXS_GRID).v)
+#define glm53_iq1s_grid      (RO_U32(lily_iq_luts() + GLM53_LUT_IQ1S_GRID).v)
+#define glm53_iq1s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ1S_GRID_P).v)
+#define glm53_iq2s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2S_GRID_P).v)
+#define glm53_iq2xs_grid_p   (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XS_GRID_P).v)
 
 // --- IQ2_XXS: f16 d, then per 32 values two words: four grid indices and
 // four 7-bit sign indices plus a 4-bit scale (66-byte blocks, 2-byte
@@ -562,7 +562,7 @@ float glm53_task_dot(in float w[32], uint64_t x) {
 // adds (`precise`). The products round in another order than
 // glm53_decode + glm53_task_dot; the decoded values are the same.
 // ---------------------------------------------------------------------------
-// IQ2_XXS f16 grid and sign tables live in `lily_dispatch.iq_luts` (see
+// IQ2_XXS f16 grid and sign tables live in `lily_iq_luts()` (see
 // GLM53_LUT_IQ2XXS_GRID_H / GLM53_LUT_IQ2XXS_SIGNS_H above).
 
 #ifndef GLM53_NO_IQ2_XXS_DOT

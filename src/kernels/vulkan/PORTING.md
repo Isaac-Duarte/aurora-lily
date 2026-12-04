@@ -148,9 +148,9 @@ Things this driver and compiler do that a plain translation trips over:
   (`private-to-local`) lowers both to a `Function`-scope array initialized by
   `OpStore` of an `OpConstantComposite` on every invocation, which Mesa AGX1
   compiles as 2–8 KB/thread of scratch-memory spills. Static IQ quantization
-  tables live instead in `MetalContext`'s read-only GPU buffer
-  (`lily_dispatch.iq_luts`, uploaded once in `src/vulkan.rs`) and are read
-  through `RO_U32`/`RO_U32x4`.
+  tables live instead in the device's read-only GPU buffer (`lily_iq_luts()`,
+  uploaded once in `src/vulkan.rs` and passed via specialization constants 3
+  and 4) and are read through `RO_U32`/`RO_U32x4`.
 - **Code size.** Everything is inlined and a kernel is compiled once per
   threadgroup size it is dispatched with. Unrolling a loop over a body with a
   dozen format branches makes megabytes of SPIR-V; keep unrolled bodies small

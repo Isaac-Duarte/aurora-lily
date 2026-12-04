@@ -19,6 +19,17 @@
 // The threadgroup size of the dispatch (Metal's threadsPerThreadgroup).
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+// Static device address of the context's read-only IQ lookup-table buffer
+// (uploaded once in src/vulkan.rs, 16-byte aligned). Passed as specialization
+// constants so IQ quant decoders read tables from GPU memory without consuming
+// a push-constant slot or lowering global array initializers to Function-scope
+// stack copies under `glslc -O`.
+layout(constant_id = 3) const uint LILY_IQ_LUTS_LO = 0u;
+layout(constant_id = 4) const uint LILY_IQ_LUTS_HI = 0u;
+uint64_t lily_iq_luts() {
+    return uint64_t(LILY_IQ_LUTS_LO) | (uint64_t(LILY_IQ_LUTS_HI) << 32u);
+}
+
 // `precise` and glslang: glslang follows a precise value back through every
 // object it depends on, and it takes all buffer_reference accesses
 // (`F32(a).v[i]`, `U16(b).v[j]`, ...) for one object. So a precise value
@@ -111,11 +122,7 @@ layout(push_constant, scalar) uniform LilyDispatch {
     // dependent level of the Q8_0 GEMV ran 5.6% faster without it (M5 Max,
     // 2026-11-15).
     uint by_value;
-    // Device address of the context's static read-only IQ lookup-table buffer
-    // (built once in src/vulkan.rs), so IQ quant decoders read tables from GPU
-    // memory instead of Function-scope stack copies emitted by glslc -O.
-    uint64_t iq_luts;
-    uint64_t args[29];
+    uint64_t args[30];
 } lily_dispatch;
 
 uint64_t arg(uint index) { return lily_dispatch.args[index]; }

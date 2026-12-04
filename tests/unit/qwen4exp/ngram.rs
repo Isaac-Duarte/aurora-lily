@@ -661,3 +661,100 @@ fn paged_cold_chunk_timing() {
         );
     }
 }
+
+/// GGUF-backed `PagedTable::open_gguf` gathers rows and GPU-dequantizes them
+/// bit-for-bit to match CPU `crate::gguf::dequantize` rounded to BF16 for
+/// every supported engram storage type (`BF16`, `Q8_0`, `Q5_1`, `IQ4_NL`).
+#[test]
+fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
+    use crate::gguf::{GgmlType, dequantize};
+    use crate::metal::MetalContext;
+    use half::{bf16, f16};
+
+    let ctx = MetalContext::new().expect("metal context");
+    let (rows, width) = (17usize, 128usize);
+    let dir =
+        std::env::temp_dir().join(format!("lily-ngram-gguf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (idx, ty) in [GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q5_1, GgmlType::Iq4Nl]
+        .into_iter()
+        .enumerate()
+    {
+        let rb = ty.row_bytes(width).unwrap();
+        let mut payload = vec![0u8; rows * rb];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 37 + idx * 13 + 5) & 0xff) as u8;
+        }
+        // Set sane f16 scales/values so nothing is NaN or Inf.
+        let bb = ty.block_bytes();
+        for (bi, blk) in payload.chunks_exact_mut(bb).enumerate() {
+            let s =
+                f16::from_f32(0.01 + (bi % 7) as f32 * 0.005).to_bits().to_le_bytes();
+            match ty {
+                GgmlType::Bf16 => {
+                    let v = bf16::from_f32(((bi % 31) as f32 - 15.0) * 0.1).to_bits();
+                    blk.copy_from_slice(&v.to_le_bytes());
+                }
+                GgmlType::Q8_0 | GgmlType::Iq4Nl => blk[0..2].copy_from_slice(&s),
+                GgmlType::Q5_1 => {
+                    blk[0..2].copy_from_slice(&s);
+                    let m = f16::from_f32(-0.05).to_bits().to_le_bytes();
+                    blk[2..4].copy_from_slice(&m);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut file_bytes = Vec::new();
+        file_bytes.extend(b"GGUF");
+        file_bytes.extend(3u32.to_le_bytes());
+        file_bytes.extend(1u64.to_le_bytes());
+        file_bytes.extend(0u64.to_le_bytes());
+        let name = b"per_layer_token_embd.weight";
+        file_bytes.extend((name.len() as u64).to_le_bytes());
+        file_bytes.extend(name);
+        file_bytes.extend(2u32.to_le_bytes());
+        file_bytes.extend((width as u64).to_le_bytes());
+        file_bytes.extend((rows as u64).to_le_bytes());
+        file_bytes.extend((ty as u32).to_le_bytes());
+        file_bytes.extend(0u64.to_le_bytes());
+        while file_bytes.len() % 32 != 0 {
+            file_bytes.push(0);
+        }
+        file_bytes.extend(&payload);
+
+        let path = dir.join(format!("engram-{idx}.gguf"));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let table =
+            PagedTable::open_gguf(&path, "per_layer_token_embd.weight").unwrap();
+        assert_eq!((table.rows(), table.width()), (rows, width));
+        let pick = [0u32, 16, 5, 5, 9];
+        let staged = StagedRows::new(&ctx, &table, pick.len()).unwrap();
+        assert!(staged.is_gguf());
+        staged.fill(&table, &pick).unwrap();
+        let q = staged.as_qweight(pick.len()).unwrap();
+        let out = Tensor::zeros(&ctx, &[pick.len() * width], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        crate::kernels::qwen_gguf::dequant_bf16(&ctx, &pass, &q, &out).unwrap();
+        pass.commit_wait().unwrap();
+        let got: Vec<u16> = out
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        let mut row_f32 = vec![0.0f32; width];
+        for (i, &id) in pick.iter().enumerate() {
+            let src = &payload[id as usize * rb..(id as usize + 1) * rb];
+            dequantize(ty, src, &mut row_f32).unwrap();
+            let want: Vec<u16> =
+                row_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+            assert_eq!(
+                got[i * width..(i + 1) * width],
+                want[..],
+                "{ty:?} gathered row {i} (id {id})"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

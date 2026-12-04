@@ -11,26 +11,91 @@ use crate::metal::MetalContext;
 fn paged_rows_are_the_files_rows() {
     let ctx = MetalContext::new().expect("metal context");
     let (rows, cols, offset) = (37usize, 24usize, 100u64);
-    let values: Vec<u16> =
-        (0..rows * cols).map(|i| bf16::from_f32(i as f32 * 0.25 - 50.0).to_bits()).collect();
+    let values: Vec<u16> = (0..rows * cols)
+        .map(|i| bf16::from_f32(i as f32 * 0.25 - 50.0).to_bits())
+        .collect();
     let mut bytes = vec![0xabu8; offset as usize];
     bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
     bytes.extend([0xcdu8; 64]);
-    let path = std::env::temp_dir().join(format!("lily-paged-embed-{}.bin", std::process::id()));
+    let path = std::env::temp_dir()
+        .join(format!("lily-paged-embed-{}.bin", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
     let table = PagedEmbed::open(&path, offset, rows, cols).unwrap();
     let tokens = [5u32, 0, 36, 5, 17];
     let out = Tensor::zeros(&ctx, &[8 * cols], DType::BF16).unwrap();
     table.fill(&tokens, &out).unwrap();
-    let got: Vec<u16> = out.to_f32().unwrap().iter().map(|v| bf16::from_f32(*v).to_bits()).collect();
+    let got: Vec<u16> =
+        out.to_f32().unwrap().iter().map(|v| bf16::from_f32(*v).to_bits()).collect();
     for (i, &t) in tokens.iter().enumerate() {
         let t = t as usize;
-        assert_eq!(got[i * cols..(i + 1) * cols], values[t * cols..(t + 1) * cols], "token {t}");
+        assert_eq!(
+            got[i * cols..(i + 1) * cols],
+            values[t * cols..(t + 1) * cols],
+            "token {t}"
+        );
     }
     assert!(got[tokens.len() * cols..].iter().all(|&v| v == 0), "past the staged rows");
     assert!(table.fill(&[37], &out).is_err(), "id past the table");
-    assert_eq!(table.read_rows(3, 2).unwrap(), bytes[offset as usize + 3 * cols * 2..][..2 * cols * 2]);
+    assert_eq!(
+        table.read_rows(3, 2).unwrap(),
+        bytes[offset as usize + 3 * cols * 2..][..2 * cols * 2]
+    );
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Quantized paged embeddings (`Q8_0`, `Q4_K`, `IQ4_NL`) read their native
+/// row bytes and CPU-dequantize into BF16 identically to `gguf::dequantize`.
+#[test]
+fn typed_paged_embed_dequants_quantized_rows_to_bf16() {
+    use crate::gguf::{GgmlType, dequantize};
+    use half::f16;
+
+    let ctx = MetalContext::new().expect("metal context");
+    let (rows, cols, offset) = (9usize, 256usize, 64u64);
+    for (idx, ty) in
+        [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Iq4Nl].into_iter().enumerate()
+    {
+        let rb = ty.row_bytes(cols).unwrap();
+        let mut payload = vec![0u8; rows * rb];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 29 + idx * 17 + 3) & 0xff) as u8;
+        }
+        let bb = ty.block_bytes();
+        for (bi, blk) in payload.chunks_exact_mut(bb).enumerate() {
+            let s =
+                f16::from_f32(0.01 + (bi % 5) as f32 * 0.004).to_bits().to_le_bytes();
+            blk[0..2].copy_from_slice(&s);
+            if ty == GgmlType::Q4K {
+                blk[2..4].copy_from_slice(&s);
+            }
+        }
+        let mut bytes = vec![0x55u8; offset as usize];
+        bytes.extend(&payload);
+        let path = std::env::temp_dir()
+            .join(format!("lily-paged-embed-typed-{}-{idx}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let table = PagedEmbed::open_typed(&path, offset, rows, cols, ty).unwrap();
+        assert_eq!(table.ty(), ty);
+        let tokens = [0u32, 8, 3, 8];
+        let out = Tensor::zeros(&ctx, &[tokens.len() * cols], DType::BF16).unwrap();
+        table.fill(&tokens, &out).unwrap();
+        let got: Vec<u16> = out
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| bf16::from_f32(*v).to_bits())
+            .collect();
+        let mut want_f32 = vec![0.0f32; cols];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let src = &payload[tok as usize * rb..(tok as usize + 1) * rb];
+            dequantize(ty, src, &mut want_f32).unwrap();
+            let want: Vec<u16> =
+                want_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+            assert_eq!(got[i * cols..(i + 1) * cols], want[..], "{ty:?} token {tok}");
+        }
+        assert_eq!(table.read_rows(2, 2).unwrap(), payload[2 * rb..4 * rb]);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// With the Q2 file (`LILY_QWEN38_Q2`, n-gram table in `LILY_NGRAM_TABLE`):
@@ -54,12 +119,17 @@ fn paged_catch_up_matches_the_mapped_table() {
         let mut model = <Qwen4ExpModel as LanguageModel>::load(
             &ctx,
             Path::new(&path),
-            &LoadOptions { mtp_drafts: 2, memory_limit: Some(limit), ..LoadOptions::default() },
+            &LoadOptions {
+                mtp_drafts: 2,
+                memory_limit: Some(limit),
+                ..LoadOptions::default()
+            },
         )
         .unwrap();
         model.set_prefill_chunk(256).unwrap();
         // In-range ids (the low ones), outside the narrow head at 100 and 600.
-        let mut prompt: Vec<u32> = (0..700u32).map(|i| 1000 + (i * 37) % 20000).collect();
+        let mut prompt: Vec<u32> =
+            (0..700u32).map(|i| 1000 + (i * 37) % 20000).collect();
         prompt[100] = 200_001;
         prompt[600] = 200_000;
         let mut state = model.new_state(&ctx, 800).unwrap();
@@ -67,7 +137,9 @@ fn paged_catch_up_matches_the_mapped_table() {
         model.prefill(&ctx, &mut state, &mut scratch, &prompt[..256], None).unwrap();
         model.prefill(&ctx, &mut state, &mut scratch, &prompt[256..], None).unwrap();
         let mtp = state.mtp.as_ref().expect("draft head state");
-        let LayerState::Attn { k_cache, v_cache, .. } = &mtp.layer else { panic!("attention") };
+        let LayerState::Attn { k_cache, v_cache, .. } = &mtp.layer else {
+            panic!("attention")
+        };
         (k_cache.values.raw_bytes().to_vec(), v_cache.values.raw_bytes().to_vec())
     };
     let mapped = cache(false);
@@ -94,9 +166,11 @@ fn paged_draft_passes_match_the_mapped_table() {
     use crate::qwen4exp::model::{LayerState, Qwen4ExpModel};
     let path = std::env::var("LILY_QWEN38_Q2").expect("LILY_QWEN38_Q2");
     let limit = (44.7 * (1u64 << 30) as f64) as u64;
-    let text = "图书馆为读者保留了一份简短的规则清单。La biblioteca è aperta ogni giorno. "
-        .repeat(30);
-    let generator = crate::generate::Generator::from_model_dir(Path::new(&path)).unwrap();
+    let text =
+        "图书馆为读者保留了一份简短的规则清单。La biblioteca è aperta ogni giorno. "
+            .repeat(30);
+    let generator =
+        crate::generate::Generator::from_model_dir(Path::new(&path)).unwrap();
     let prompt = generator.tokenizer().encode(&text).unwrap();
     let outside = |t: u32| (98_304..248_044).contains(&t);
     // Per head and position below the last pass's: the raw bytes of values
@@ -109,7 +183,11 @@ fn paged_draft_passes_match_the_mapped_table() {
         let model = <Qwen4ExpModel as LanguageModel>::load(
             &ctx,
             Path::new(&path),
-            &LoadOptions { mtp_drafts: 2, memory_limit: Some(limit), ..LoadOptions::default() },
+            &LoadOptions {
+                mtp_drafts: 2,
+                memory_limit: Some(limit),
+                ..LoadOptions::default()
+            },
         )
         .unwrap();
         let greedy = SamplingParams::greedy();
@@ -119,7 +197,9 @@ fn paged_draft_passes_match_the_mapped_table() {
         model.prefill(&ctx, &mut state, &mut scratch, &prompt[..n - 1], None).unwrap();
         let mut seen = prompt.clone();
         let mut pending = prompt[n - 1];
-        model.draft_initial(&ctx, &mut state, &mut scratch, pending, 2, &greedy, 1).unwrap();
+        model
+            .draft_initial(&ctx, &mut state, &mut scratch, pending, 2, &greedy, 1)
+            .unwrap();
         let (mut steps, mut rewritten, mut last_pos) = (Vec::new(), Vec::new(), 0);
         for step in 0..16 {
             let last = seen.len() - 1;
@@ -130,18 +210,32 @@ fn paged_draft_passes_match_the_mapped_table() {
                 rewritten.push(last_pos - 1);
             }
             let (sampled, draft) = model
-                .verify(&ctx, &mut state, &mut scratch, pending, &drafts, &greedy, 1 + 3 * step, 2)
+                .verify(
+                    &ctx,
+                    &mut state,
+                    &mut scratch,
+                    pending,
+                    &drafts,
+                    &greedy,
+                    1 + 3 * step,
+                    2,
+                )
                 .unwrap();
             let kept = sampled.iter().zip(&drafts).take_while(|(s, d)| s == d).count();
-            model.finish_speculation(&ctx, &mut state, &mut scratch, kept, true, draft).unwrap();
+            model
+                .finish_speculation(&ctx, &mut state, &mut scratch, kept, true, draft)
+                .unwrap();
             steps.push((drafts[..kept].to_vec(), sampled[kept]));
             seen.extend_from_slice(&sampled[..=kept]);
             pending = sampled[kept];
         }
         let mtp = state.mtp.as_ref().expect("draft head state");
-        let LayerState::Attn { k_cache, v_cache, .. } = &mtp.layer else { panic!("attention") };
+        let LayerState::Attn { k_cache, v_cache, .. } = &mtp.layer else {
+            panic!("attention")
+        };
         let rows = |c: &crate::kernels::attention::KvCache| -> Rows {
-            let (heads, cap, d) = (c.values.shape()[0], c.values.shape()[1], c.values.shape()[2]);
+            let (heads, cap, d) =
+                (c.values.shape()[0], c.values.shape()[1], c.values.shape()[2]);
             let scales = c.scales.as_ref().expect("a q8 draft head cache");
             let groups = scales.shape()[2];
             let values = c.values.raw_bytes();
@@ -156,7 +250,9 @@ fn paged_draft_passes_match_the_mapped_table() {
                     let deq = v
                         .iter()
                         .enumerate()
-                        .map(|(i, &b)| b as i8 as f32 * sf[r * groups + i / (d / groups)])
+                        .map(|(i, &b)| {
+                            b as i8 as f32 * sf[r * groups + i / (d / groups)]
+                        })
                         .collect();
                     out.push((raw, deq));
                 }
@@ -173,19 +269,38 @@ fn paged_draft_passes_match_the_mapped_table() {
         "no accepted draft outside the narrow head: {:?}",
         mapped.0
     );
-    assert!(!mapped.1.is_empty(), "no new draw outside the narrow head: {:?}", mapped.0);
+    assert!(
+        !mapped.1.is_empty(),
+        "no new draw outside the narrow head: {:?}",
+        mapped.0
+    );
     let last_pos = mapped.2;
     for (name, p, m) in [("K", &paged.3, &mapped.3), ("V", &paged.4, &mapped.4)] {
         for (i, (a, b)) in p.iter().zip(m).enumerate() {
             let pos = i % last_pos;
             if !mapped.1.contains(&pos) {
-                assert!(a.0 == b.0, "{name} cache at position {pos} (head {})", i / last_pos);
+                assert!(
+                    a.0 == b.0,
+                    "{name} cache at position {pos} (head {})",
+                    i / last_pos
+                );
                 continue;
             }
-            let err: f32 = a.1.iter().zip(&b.1).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt();
+            let err: f32 =
+                a.1.iter()
+                    .zip(&b.1)
+                    .map(|(x, y)| (x - y) * (x - y))
+                    .sum::<f32>()
+                    .sqrt();
             let norm: f32 = b.1.iter().map(|y| y * y).sum::<f32>().sqrt();
-            eprintln!("{name} rewritten position {pos}: relative error {:.4}", err / norm);
-            assert!(err <= 0.02 * norm, "{name} rewritten row at {pos}: error {err} of {norm}");
+            eprintln!(
+                "{name} rewritten position {pos}: relative error {:.4}",
+                err / norm
+            );
+            assert!(
+                err <= 0.02 * norm,
+                "{name} rewritten row at {pos}: error {err} of {norm}"
+            );
         }
     }
 }

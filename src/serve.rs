@@ -2153,7 +2153,7 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
         }
         other => anyhow::bail!(
             "unsupported model_type {other:?}; lily serves qwen4_exp \
-             (Qwen3.8-Flash-Next), a glm5-next GGUF (GLM 5.3 Flash), a \
+             (Qwen3.8-Flash-Next, Qwen4-35B-A3B), a glm5-next GGUF (GLM 5.3 Flash), a \
              deepseek4 GGUF (DeepSeek V4 Flash), a qwen35moe GGUF \
              (Qwen3.6-35B-A3B), a qwen35 GGUF (Agnes 3.0 Flash), a \
              gemma4 GGUF (Gemma 4 26B-A4B), an inkling2_loop/inkling2 GGUF \

@@ -322,3 +322,122 @@ fn a_special_token_with_lstrip_is_refused() {
     let err = toy_with(true).err().expect("lstrip refused").to_string();
     assert!(err.contains("<|im_start|>"), "{err}");
 }
+
+/// Qwen4's chat template: strips `{%- generation -%}` / `{%- endgeneration -%}`,
+/// maps `reasoning_effort` (`medium` -> `high`, `high` -> `high`, `xhigh` -> `xhigh`,
+/// `enable_thinking: false` -> `off`), renders compact `<think></think>`, and
+/// orders tool responses by `tool_call_id`.
+#[test]
+fn qwen4_chat_template_efforts_generation_tags_and_tool_call_id_order() {
+    let raw_template = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if not enable_thinking -%}
+    {%- set effort = 'off' -%}
+{%- else -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- for message in order.messages -%}
+    {%- if message.role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- generation -%}{{- (message.reasoning_content or '') + '</think>' + (message.content or '') + '<|im_end|>' -}}{%- endgeneration -%}{{- '\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' + message.role + '\n' + (message.content or '') + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}"#;
+
+    let stripped =
+        crate::qwen4exp::tokenizer::strip_generation_tags(raw_template).unwrap();
+    assert!(!stripped.contains("generation"));
+    let tok = Tokenizer::new(toy().inner, &serde_json::Value::Null, stripped).unwrap();
+    assert_eq!(tok.template_effort("low"), Some("low"));
+    assert_eq!(tok.template_effort("medium"), Some("high"));
+    assert_eq!(tok.template_effort("high"), Some("high"));
+    assert_eq!(tok.template_effort("xhigh"), Some("xhigh"));
+    assert_eq!(tok.template_effort("max"), Some("xhigh"));
+
+    let msgs = [
+        serde_json::json!({"role": "user", "content": "hi"}),
+        serde_json::json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_a", "function": {"name": "a", "arguments": {}}},
+            {"id": "call_b", "function": {"name": "b", "arguments": {}}}
+        ]}),
+        serde_json::json!({"role": "tool", "tool_call_id": "call_b", "content": "second"}),
+        serde_json::json!({"role": "tool", "tool_call_id": "call_a", "content": "first"}),
+    ];
+    // Passing "medium" translates to "high" instead of raising an exception.
+    let rendered = tok
+        .render(&ChatRender {
+            messages: &msgs,
+            tools: None,
+            enable_thinking: true,
+            reasoning_effort: Some("medium"),
+            preserve_thinking: Some(true),
+        })
+        .unwrap();
+    assert!(
+        rendered.starts_with("<|im_start|>system\nReasoning effort is set to high.")
+    );
+    assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
+    let pos_first = rendered.find("first").unwrap();
+    let pos_second = rendered.find("second").unwrap();
+    assert!(
+        pos_first < pos_second,
+        "tool responses sorted by tool_call_id: {rendered}"
+    );
+
+    // Thinking off renders effort=off and compact <think></think>.
+    let rendered_off = tok
+        .render(&ChatRender {
+            messages: &msgs[..1],
+            tools: None,
+            enable_thinking: false,
+            reasoning_effort: None,
+            preserve_thinking: None,
+        })
+        .unwrap();
+    assert!(
+        rendered_off.starts_with("<|im_start|>system\nReasoning effort is set to off.")
+    );
+    assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
+}

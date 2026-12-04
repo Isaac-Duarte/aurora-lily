@@ -1,34 +1,79 @@
-//! Qwen3.8-Flash-Next's tokenizer and chat template from a GGUF's metadata:
-//! the byte-level BPE vocabulary with the `qwen35` pre-tokenizer (NFC, then
-//! the split regex of the model's own `tokenizer.json`: Qwen3.6's), and the
-//! template as the file carries it.
+//! Qwen3.8-Flash-Next and Qwen4-35B-A3B tokenizer and chat template from a
+//! GGUF's metadata: byte-level BPE with either the `qwen35` pre-tokenizer
+//! (Qwen3.8: NFC normalization, standard BPE merges) or `qwen4` (Qwen4: no
+//! normalization, tiktoken-style `ignore_merges: true`), and the template
+//! without transformers' `{% generation %}` / `{% endgeneration %}` tags.
 
-use anyhow::{Result, ensure};
-use serde_json::json;
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
 
 use crate::gguf::Gguf;
 
-/// The `tokenizer.json` of the file's vocabulary.
-pub fn tokenizer_json(g: &Gguf) -> Result<String> {
-    let vocab = g.u64(&format!("{}.vocab_size", super::gguf::ARCH))? as usize;
-    crate::glm53::tokenizer::bpe_json_normalized(
-        g,
-        "qwen35",
-        &[crate::qwen36::tokenizer::QWEN35_SPLIT],
-        vocab,
-        json!({"type": "NFC"}),
-    )
+fn vocab_size(g: &Gguf) -> Result<usize> {
+    if let Ok(v) = g.u64(&format!("{}.vocab_size", super::gguf::ARCH)) {
+        return Ok(v as usize);
+    }
+    match g.get("tokenizer.ggml.tokens") {
+        Some(crate::gguf::Value::Array(v)) => Ok(v.len()),
+        _ => bail!(
+            "GGUF metadata {}.vocab_size and tokenizer.ggml.tokens both missing",
+            super::gguf::ARCH
+        ),
+    }
 }
 
-/// The file's chat template.
+/// The `tokenizer.json` of the file's vocabulary.
+pub fn tokenizer_json(g: &Gguf) -> Result<String> {
+    let vocab = vocab_size(g)?;
+    match g.str("tokenizer.ggml.pre")? {
+        "qwen35" => crate::glm53::tokenizer::bpe_json_normalized(
+            g,
+            "qwen35",
+            &[crate::qwen36::tokenizer::QWEN35_SPLIT],
+            vocab,
+            json!({"type": "NFC"}),
+        ),
+        "qwen4" => crate::glm53::tokenizer::bpe_json_with_options(
+            g,
+            "qwen4",
+            &[crate::qwen36::tokenizer::QWEN35_SPLIT],
+            vocab,
+            Value::Null,
+            true,
+            true,
+        ),
+        other => bail!("pre-tokenizer is {other}, expected qwen35 or qwen4"),
+    }
+}
+
+/// Removes transformers' `{% generation %}` / `{% endgeneration %}` tags
+/// (they mark assistant tokens for training masks and render nothing;
+/// minijinja does not know them).
+pub fn strip_generation_tags(template: &str) -> Result<String> {
+    let mut t = template.to_string();
+    for tag in ["generation", "endgeneration"] {
+        for (open, close) in
+            [("{%-", "-%}"), ("{%-", "%}"), ("{%", "-%}"), ("{%", "%}")]
+        {
+            t = t.replace(&format!("{open} {tag} {close}"), "");
+        }
+    }
+    ensure!(
+        !t.contains("generation %}") && !t.contains("generation -%}"),
+        "unhandled generation tag in the template"
+    );
+    Ok(t)
+}
+
+/// The file's chat template without transformers' generation-mask tags.
 pub fn chat_template(g: &Gguf) -> Result<String> {
-    Ok(g.str("tokenizer.chat_template")?.to_string())
+    strip_generation_tags(g.str("tokenizer.chat_template")?)
 }
 
 /// Turn-ending ids: the file's eos (`<|im_end|>`) and its padding token
 /// (`<|endoftext|>`, the HF config's eos).
 pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
-    let vocab = g.u64(&format!("{}.vocab_size", super::gguf::ARCH))?;
+    let vocab = vocab_size(g)? as u64;
     let mut ids = Vec::new();
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id"] {
         if let Ok(id) = g.u64(key) {

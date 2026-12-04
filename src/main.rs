@@ -210,10 +210,11 @@ struct Cli {
     #[arg(long, default_value = "paged")]
     ngram_table: NgramStorage,
 
-    /// With a Qwen3.8-Flash-Next GGUF (ds4's): a lily checkpoint directory
-    /// of the model whose 4-bit n-gram table is paged in place of the
-    /// file's BF16 one, which lily does not read yet (default:
-    /// `LILY_NGRAM_TABLE`).
+    /// With a Qwen3.8-Flash-Next or Qwen4-35B-A3B GGUF: an engram GGUF file
+    /// (such as a standalone BF16/Q8_0/IQ4_NL engram) or a lily checkpoint
+    /// directory whose paged n-gram table is used in place of the model file's
+    /// own (default: `LILY_NGRAM_TABLE`; split 2-file GGUFs auto-discover
+    /// their sibling `*-00002-of-00002.gguf` when unset).
     #[arg(long)]
     ngram_checkpoint: Option<PathBuf>,
 

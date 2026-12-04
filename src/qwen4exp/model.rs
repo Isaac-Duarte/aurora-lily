@@ -923,7 +923,11 @@ impl QsaScratch {
             n_sel: Tensor::zeros(ctx, &[qb], DType::U32)?,
             partials: Tensor::zeros(ctx, &[slots * nq, cfg.head_dim], DType::F32)?,
             stats: Tensor::zeros(ctx, &[slots * nq, 2], DType::F32)?,
-            route: SparseAttnRoute::from_env(),
+            route: if ctx.matrix_units() {
+                SparseAttnRoute::from_env()
+            } else {
+                SparseAttnRoute::Split
+            },
         })
     }
 
@@ -1421,36 +1425,47 @@ struct GdnStageScratch {
     qk_norm: Tensor,
     decay: Tensor,
     beta: Tensor,
-    /// The chunked scan's per-chunk WY staging (`gdn_chunk_staging_shapes`).
-    w: Tensor,
-    u: Tensor,
-    p: Tensor,
-    g: Tensor,
+    /// The chunked scan's per-chunk WY staging (`gdn_chunk_staging_shapes`),
+    /// allocated only on GPUs with matrix units.
+    chunk: Option<[Tensor; 4]>,
 }
 
 impl GdnStageScratch {
     fn new(ctx: &MetalContext, m: usize, hk: usize, heads: usize) -> Result<Self> {
-        let [w, u, p, g] = gdn_chunk_staging_shapes(m, heads);
+        let chunk = if ctx.matrix_units() {
+            let [w, u, p, g] = gdn_chunk_staging_shapes(m, heads);
+            Some([
+                Tensor::zeros(ctx, &w.0, w.1)?,
+                Tensor::zeros(ctx, &u.0, u.1)?,
+                Tensor::zeros(ctx, &p.0, p.1)?,
+                Tensor::zeros(ctx, &g.0, g.1)?,
+            ])
+        } else {
+            None
+        };
         Ok(Self {
             qk_norm: Tensor::zeros(ctx, &[m, 2 * hk * GDN_HEAD_DIM], DType::BF16)?,
             decay: Tensor::zeros(ctx, &[m, heads], DType::F32)?,
             beta: Tensor::zeros(ctx, &[m, heads], DType::F32)?,
-            w: Tensor::zeros(ctx, &w.0, w.1)?,
-            u: Tensor::zeros(ctx, &u.0, u.1)?,
-            p: Tensor::zeros(ctx, &p.0, p.1)?,
-            g: Tensor::zeros(ctx, &g.0, g.1)?,
+            chunk,
         })
     }
 
     fn prefix(&self, m: usize) -> Result<Self> {
+        let chunk = match &self.chunk {
+            Some([w, u, p, g]) => Some([
+                prefix_rows(w, m)?,
+                prefix_rows(u, m)?,
+                prefix_rows(p, m)?,
+                prefix_rows(g, m)?,
+            ]),
+            None => None,
+        };
         Ok(Self {
             qk_norm: prefix_rows(&self.qk_norm, m)?,
             decay: prefix_rows(&self.decay, m)?,
             beta: prefix_rows(&self.beta, m)?,
-            w: prefix_rows(&self.w, m)?,
-            u: prefix_rows(&self.u, m)?,
-            p: prefix_rows(&self.p, m)?,
-            g: prefix_rows(&self.g, m)?,
+            chunk,
         })
     }
 
@@ -1459,11 +1474,11 @@ impl GdnStageScratch {
             qk_norm: &self.qk_norm,
             decay: &self.decay,
             beta: &self.beta,
-            chunk: Some(GdnChunkStaging {
-                w: &self.w,
-                u: &self.u,
-                p: &self.p,
-                g: &self.g,
+            chunk: self.chunk.as_ref().map(|[w, u, p, g]| GdnChunkStaging {
+                w,
+                u,
+                p,
+                g,
             }),
         }
     }
@@ -1544,12 +1559,16 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[sdpa_rows_split_scratch_numel(
-                    m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
-                    nq,
-                    hd,
-                    cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
-                )],
+                &[if ctx.matrix_units() {
+                    sdpa_rows_split_scratch_numel(
+                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                        nq,
+                        hd,
+                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                    )
+                } else {
+                    1
+                }],
                 DType::F32,
             )?,
             kv_staging: match kv_format {
@@ -1707,7 +1726,11 @@ impl Qwen4ExpModel {
             let g = crate::gguf::Gguf::open(dir.as_ref())?;
             let config = super::gguf::config_from_gguf(&g)?;
             let ngram_dir = match config.ple {
-                Some(_) => Some(super::gguf::ngram_table_dir(ngram_checkpoint)?),
+                Some(_) => Some(super::gguf::resolve_ngram_source(
+                    dir.as_ref(),
+                    &g,
+                    ngram_checkpoint,
+                )?),
                 None => None,
             };
             let id = super::gguf::gguf_identity(&g, ngram_dir.as_deref())?;
@@ -1838,7 +1861,7 @@ impl Qwen4ExpModel {
         loop {
             allocated = measure(self, self.context_cap.min(32768))?;
             context = longest(self, allocated)?;
-            if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 1024 {
+            if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
                 break;
             }
             let smaller = self.prefill_chunk / 2;
@@ -1963,8 +1986,13 @@ impl Qwen4ExpModel {
             }
             NgramTable::Paged(_) => {
                 let stage = p.stage.as_ref().expect("paged table without staging");
-                let staged = stage.as_table(rows * heads)?;
-                ple::ple_gather_q4(ctx, pass, &staged, &p.ids, heads, &p.emb)
+                if stage.is_gguf() {
+                    let q = stage.as_qweight(rows * heads)?;
+                    crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, &q, &p.emb)
+                } else {
+                    let staged = stage.as_table(rows * heads)?;
+                    ple::ple_gather_q4(ctx, pass, &staged, &p.ids, heads, &p.emb)
+                }
             }
         }
     }
@@ -3915,31 +3943,33 @@ impl Qwen4ExpModel {
         // Dense attention over that window: a few rows (the verify pass)
         // split the keys across threadgroups, a chunk walks them in the
         // prefill kernel.
-        let dense_attn = |q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor| -> Result<()> {
-            #[cfg(target_os = "linux")]
-            if q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
-                && ps.attn_rows_split.numel()
-                    >= sdpa_rows_split_scratch_numel(
-                        q.shape()[0],
-                        nq,
-                        hd,
-                        pos.max + q.shape()[0],
-                    )
-            {
-                return sdpa_rows_split(
-                    ctx,
-                    pass,
-                    q,
-                    k,
-                    v,
-                    out,
-                    pos,
-                    self.attn_scale,
-                    &ps.attn_rows_split,
-                );
-            }
-            sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
-        };
+        let dense_attn =
+            |q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor| -> Result<()> {
+                #[cfg(target_os = "linux")]
+                if ctx.matrix_units()
+                    && q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && ps.attn_rows_split.numel()
+                        >= sdpa_rows_split_scratch_numel(
+                            q.shape()[0],
+                            nq,
+                            hd,
+                            pos.max + q.shape()[0],
+                        )
+                {
+                    return sdpa_rows_split(
+                        ctx,
+                        pass,
+                        q,
+                        k,
+                        v,
+                        out,
+                        pos,
+                        self.attn_scale,
+                        &ps.attn_rows_split,
+                    );
+                }
+                sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
+            };
 
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
@@ -4117,8 +4147,8 @@ impl Qwen4ExpModel {
                 copy_words(ctx, pass, &shifted, &ps_rows.x)?;
             }
             self.mtp_block_caches(
-                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope, &overrides,
-                x_staged,
+                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope,
+                &overrides, x_staged,
             )?;
         }
         // The chunk's last trunk hidden pairs with the next token, whenever
@@ -5350,6 +5380,18 @@ impl LanguageModel for Qwen4ExpModel {
     type Scratch = Scratch;
 
     const MODEL_ID: &'static str = "Qwen3.8-Flash-Next";
+
+    fn served_id(path: &Path) -> &'static str {
+        let Ok(g) = crate::gguf::Gguf::open(path) else {
+            return Self::MODEL_ID;
+        };
+        if g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64)
+            == Some(2048)
+        {
+            return "qwen4-35b-a3b";
+        }
+        Self::MODEL_ID
+    }
 
     fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
         Qwen4ExpModel::expert_cache_stats(self)

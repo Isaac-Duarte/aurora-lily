@@ -15,15 +15,19 @@ backend.
 | 16 GB  | Qwen3.5-4B / 9B              | Q4_K conversion below                | embedded MTP head             |
 | 16 GB  | Gemma 4 26B-A4B    | unsloth's UD-IQ2_M GGUF              | optional: Gemma's draft model |
 | 16 GB  | Inkling 2 Mini     | unsloth's UD-Q2_K_XL / UD-IQ2_XXS    | optional: DSpark (Q8_0)       |
+| 16 GB  | Qwen4-35B-A3B      | unsloth's UD-IQ1_M GGUF              | its MTP head                  |
 | 32 GB  | Qwen3.6-35B-A3B    | ggml-org's Q4_K_M GGUF               | its MTP head                  |
+| 32 GB  | Qwen4-35B-A3B      | unsloth's UD-IQ4_NL GGUF             | its MTP head                  |
 | 32 GB  | Gemma 4 26B-A4B    | unsloth's UD-Q5_K_M GGUF             | Gemma's draft model           |
 | 32 GB  | Inkling 2 Mini     | ggml-org's IQ4_NL / unsloth UD-Q4_K_XL | DSpark (Q8_0)               |
 | 32 GB  | Agnes 3.0 Flash    | lily's q4_k conversion               | its MTP head                  |
 | 64 GB  | Qwen3.6-35B-A3B    | ggml-org's Q8_0 GGUF                 | its MTP head                  |
+| 64 GB  | Qwen4-35B-A3B      | unsloth's UD-Q6_K_XL GGUF            | its MTP head                  |
 | 64 GB  | Inkling 2 Mini     | ggml-org's Q8_0 GGUF                 | DSpark (Q8_0 / BF16)          |
 | 64 GB  | Qwen3.8-Flash-Next | antirez's Q2 GGUF                    | its MTP head                  |
 | 64 GB  | Agnes 3.0 Flash    | lily's q8_0 conversion               | its MTP head                  |
 | 128 GB | Qwen3.8-Flash-Next | lily's 4-bit conversions (q4-xl, q4) | its MTP head                  |
+| 128 GB | Qwen4-35B-A3B      | unsloth's UD-Q8_K_XL GGUF            | its MTP head                  |
 | 128 GB | Inkling 2 Mini     | ggml-org's BF16 GGUF                 | DSpark (BF16)                 |
 | 128 GB | GLM 5.3 Flash      | antirez's Q2 GGUF                    | its MTP block                 |
 | 128 GB | DeepSeek V4 Flash  | antirez's Q2 GGUF                    | DSpark                        |
@@ -47,8 +51,11 @@ leaves the GPU, and fits the longest context that budget allows.
   Mistral-Multimodal-Embed-1B runs with universal GPU kernels plus automatic
   H16 ANE offload ([docs/mistral-embed.md](docs/mistral-embed.md)). Agnes 3.0 Flash
   has a path without matrix units too, verified on another GPU without them
-  but not yet measured on an M4 ([docs/agnes3.md](docs/agnes3.md)). The
-  other models' kernels need matrix units and are refused on these GPUs.
+  but not yet measured on an M4 ([docs/agnes3.md](docs/agnes3.md)).
+  Qwen4-35B-A3B also has a full path without matrix units (scalar tiled BF16
+  GEMMs and non-matrix attention/GDN/QSA/MoE kernels), verified on a
+  non-matrix-unit Vulkan GPU ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
+  The other models' kernels need matrix units and are refused on these GPUs.
   Mesa offers the M4 8 x 8 cooperative matrices, which run on the same ALUs
   as its FMAs; lily's matrix kernels need the M5's 16 x 16 ones, so the M4
   keeps the tiled GEMM path.
@@ -332,6 +339,13 @@ models and support files are found beside the model):
   --memory-limit-gb 10.6 --mtp-drafts 3 --checkpoints-per-session 1 \
   --decode-checkpoint-tokens 0 --pin-weights off
 
+# 16 GB–128 GB: Qwen4-35B-A3B Unsloth 2-file GGUFs (docs/qwen4-35b-a3b.md;
+# auto-discovers sibling *-00002-of-00002.gguf engram; swap with --ngram-checkpoint)
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf \
+  --memory-limit-gb 12 --mtp-drafts 2 --checkpoints-per-session 1 \
+  --decode-checkpoint-tokens 0 --pin-weights off
+
 # 32 GB: Qwen3.6 Q4_K_M, or Gemma 4 UD-Q5_K_M with
 #   --memory-limit-gb 22 --mtp-drafts 2 --decode-checkpoint-tokens 0 --pin-weights off
 ./target/release/lily --model ~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf --memory-limit-gb 22
@@ -398,6 +412,13 @@ llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0 \
   (105.5 GB), made by `tools/convert/convert_qwen38_flash_next.py`
   ([format](docs/qwen38-flash-next-checkpoint-format.md)), and antirez's Q2
   GGUF for 64 GB machines ([docs/qwen38-q2.md](docs/qwen38-q2.md)).
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**: 40-layer
+  `qwen4exp` hybrid (30 Gated DeltaNet + 10 Qwen Sparse Attention at 3:1),
+  256 experts with 8 active and a gated shared expert, 4 hyper-connection
+  streams, a paged n-gram embedding table (file 2 of Unsloth's 2-file GGUFs,
+  or swapped via `--ngram-checkpoint`) and an embedded MTP draft layer;
+  recommended quants for 16 / 32 / 64 / 128 GB tiers
+  ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
 - **Qwen3.5-4B / 9B**: dense Gated DeltaNet and gated attention models with
   embedded MTP heads, served through the Qwen3.6 code for 16 GB machines.
 - **Qwen3.6-35B-A3B**: Gated DeltaNet and gated attention at 3:1, 256
@@ -503,10 +524,10 @@ weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Ne
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT): the graphs
   Qwen3.6, Agnes 3.0 Flash, Gemma 4 and Inkling 2 Mini follow (plus Gemma's
   draft loop and Inkling 2's DSpark drafter), and the reference Qwen3.6 and
-  Gemma 4 are scored against; **ggml** for the GGUF block formats (Q8_0, Q4_0,
-  Q4_K, Q5_K, Q6_K, Q2_K, Q2_0, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-  IQ4_NL, IQ4_XS, MXFP4, NVFP4), which lily's decoders reproduce bit for
-  bit, and the reference quantizers lily's converter ports.
+  Gemma 4 are scored against; **ggml** for the GGUF block formats (Q8_0, Q5_1,
+  Q4_0, Q4_K, Q5_K, Q6_K, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+  IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4), which lily's decoders reproduce bit
+  for bit, and the reference quantizers lily's converter ports.
 
 ## License
 

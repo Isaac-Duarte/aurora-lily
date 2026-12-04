@@ -56,6 +56,21 @@ pub(crate) fn bpe_json_normalized(
     vocab: usize,
     normalizer: Value,
 ) -> Result<String> {
+    bpe_json_with_options(g, pre, splits, vocab, normalizer, false, false)
+}
+
+/// [`bpe_json`] with full BPE options: `normalizer`, `ignore_merges`
+/// (tiktoken-style BPE as Qwen4 uses it) and `compact_decoder` (ByteLevel
+/// decoder flags `false`, matching Qwen4's `tokenizer.json`).
+pub(crate) fn bpe_json_with_options(
+    g: &Gguf,
+    pre: &str,
+    splits: &[&str],
+    vocab: usize,
+    normalizer: Value,
+    ignore_merges: bool,
+    compact_decoder: bool,
+) -> Result<String> {
     ensure!(
         g.str("tokenizer.ggml.model")? == "gpt2",
         "tokenizer model is not gpt2 BPE"
@@ -99,6 +114,11 @@ pub(crate) fn bpe_json_normalized(
     pretokenizers.push(json!({
         "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false
     }));
+    let decoder = if compact_decoder {
+        json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false})
+    } else {
+        json!({"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true})
+    };
     let doc = json!({
         "version": "1.0",
         "truncation": null,
@@ -107,7 +127,7 @@ pub(crate) fn bpe_json_normalized(
         "normalizer": normalizer,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": pretokenizers},
         "post_processor": null,
-        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "decoder": decoder,
         "model": {
             "type": "BPE",
             "dropout": null,
@@ -116,7 +136,7 @@ pub(crate) fn bpe_json_normalized(
             "end_of_word_suffix": null,
             "fuse_unk": false,
             "byte_fallback": false,
-            "ignore_merges": false,
+            "ignore_merges": ignore_merges,
             "vocab": Value::Object(vocab),
             "merges": merges,
         },

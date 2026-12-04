@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::bf16;
+use half::{bf16, f16};
+use rayon::prelude::*;
 
 use super::config::{
     EosTokenIds, GateAct, IndexerConfig, LayerType, MtpConfig, PleConfig,
@@ -59,9 +60,11 @@ const EMBED: &str = "token_embd.weight";
 const COPIED: &[&str] = &[
     "attn_qkv.weight",
     "attn_gate.weight",
+    "attn_qkv_gate.weight",
     "ssm_out.weight",
     "ssm_alpha.weight",
     "ssm_beta.weight",
+    "ssm_beta_alpha.weight",
     "ffn_gate_inp.weight",
     "ffn_gate_inp_shexp.weight",
 ];
@@ -220,7 +223,22 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
     let n_v = key(g, "ssm.time_step_rank")?;
     let d_state = key(g, "ssm.state_size")?;
     ensure!(key(g, "ssm.inner_size")? == n_v * d_state, "GDN inner size");
-    let vocab = key(g, "vocab_size")?;
+    let vocab = match g.value(&format!("{ARCH}.vocab_size")) {
+        Some(_) => key(g, "vocab_size")?,
+        None => match g.value("tokenizer.ggml.tokens") {
+            Some(Value::Array(v)) => {
+                ensure!(
+                    v.len() as u64 <= MAX_DIM,
+                    "tokenizer.ggml.tokens = {} exceeds {MAX_DIM}",
+                    v.len()
+                );
+                v.len()
+            }
+            _ => bail!(
+                "GGUF metadata {ARCH}.vocab_size and tokenizer.ggml.tokens both missing"
+            ),
+        },
+    };
     // One ratio for every attention layer, the draft head's included (the
     // graph has one), and none for the GDN layers.
     let ratios = u64s(g, &format!("{ARCH}.attention.compress_ratios"))?;
@@ -267,6 +285,18 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
                 offsets.len()
             );
             ensure!(layer < layers as u64, "PLE layer {layer} of {layers}");
+            let min_rows = sizes
+                .iter()
+                .zip(&offsets)
+                .map(|(&s, &o)| s.saturating_add(o))
+                .max()
+                .unwrap_or(0);
+            let padded_vocab_size =
+                if g.value(&format!("{ARCH}.ple.row_count")).is_some() {
+                    key_max(g, "ple.row_count", u32::MAX.into())?
+                } else {
+                    usize::try_from(min_rows)?
+                };
             Some(PleConfig {
                 layer: usize::try_from(layer)?,
                 embed_dim: dim * heads,
@@ -281,9 +311,9 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
                 layer_multipliers: multipliers,
                 head_vocab_sizes: sizes,
                 head_offsets: offsets,
-                padded_vocab_size: key_max(g, "ple.row_count", u32::MAX.into())?,
-                // The table this loader pages: lily's q4-xl one (checked
-                // against its own config at load).
+                padded_vocab_size,
+                // The table this loader pages (split file 2, the GGUF itself,
+                // or lily's q4-xl checkpoint dir).
                 table_shards: 0,
                 quantization: QuantizationConfig { group_size: 32, bits: 4 },
             })
@@ -345,13 +375,58 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
 
 /// Projection types every path takes: the GEMVs (decode, verify) and the
 /// dequantization of the staged prefill GEMM.
-const DENSE: &[GgmlType] =
-    &[GgmlType::Q8_0, GgmlType::F16, GgmlType::F32, GgmlType::Bf16];
+const DENSE: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Iq4Nl,
+    GgmlType::F16,
+    GgmlType::F32,
+    GgmlType::Bf16,
+];
 const F32: &[GgmlType] = &[GgmlType::F32];
-/// Routed experts: the gathers' types (the grouped prefill GEMMs take
-/// IQ2_XXS gate/up with Q2_K down, the rest the gathers).
-const EXPERT_GATE_UP: &[GgmlType] = &[GgmlType::Iq2Xxs, GgmlType::Q4K];
-const EXPERT_DOWN: &[GgmlType] = &[GgmlType::Q2K, GgmlType::Mxfp4, GgmlType::Q8_0];
+const CONV_TYPES: &[GgmlType] = &[GgmlType::F32, GgmlType::F16, GgmlType::Bf16];
+const EMBED_TYPES: &[GgmlType] = &[
+    GgmlType::Bf16,
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Iq4Nl,
+];
+/// Routed experts: gate/up and down types supported across Qwen3.8-Flash-Next
+/// and Qwen4-35B-A3B tiers (both grouped prefill GEMMs and decode gathers).
+const EXPERT_GATE_UP: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Iq4Xs,
+    GgmlType::Iq4Nl,
+    GgmlType::Iq3Xxs,
+    GgmlType::Iq2S,
+    GgmlType::Iq2Xs,
+    GgmlType::Iq2Xxs,
+    GgmlType::Iq1M,
+    GgmlType::Iq1S,
+    GgmlType::Bf16,
+];
+const EXPERT_DOWN: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Q2K,
+    GgmlType::Iq4Xs,
+    GgmlType::Iq4Nl,
+    GgmlType::Iq3Xxs,
+    GgmlType::Iq2S,
+    GgmlType::Iq2Xs,
+    GgmlType::Iq2Xxs,
+    GgmlType::Mxfp4,
+    GgmlType::Bf16,
+];
 
 /// Checks, before anything is mapped, that every tensor the graph reads is
 /// in the file with a type its kernels take and exactly the dimensions the
@@ -397,17 +472,32 @@ fn validate_tensors(
     let check =
         |name: &str, types: &[GgmlType], rows: usize, cols: usize| -> Result<()> {
             if rows == 1 {
-                check_dims(name, types, &[cols])
+                let (_, dims) = typed(name, types)?;
+                let c = cols as u64;
+                ensure!(
+                    dims == [c] || dims == [c, 1],
+                    "{name} is {dims:?}, expected [{cols}] or [{cols}, 1]"
+                );
+                Ok(())
             } else {
                 check_dims(name, types, &[cols, rows])
             }
         };
     let hc = |p: &str, inject: bool| -> Result<()> {
         check(&format!("{p}_norm.weight"), F32, 1, wide)?;
-        check(&format!("{p}_down.weight"), DENSE, c.hc_lowrank, wide)?;
         check(&format!("{p}_up.weight"), DENSE, wide, c.hc_lowrank)?;
-        if inject {
-            check(&format!("{p}_inject.weight"), DENSE, c.hc_count, wide)?;
+        if inject && tensor(&format!("{p}_down_inject.weight")).is_ok() {
+            check(
+                &format!("{p}_down_inject.weight"),
+                DENSE,
+                c.hc_lowrank + c.hc_count,
+                wide,
+            )?;
+        } else {
+            check(&format!("{p}_down.weight"), DENSE, c.hc_lowrank, wide)?;
+            if inject {
+                check(&format!("{p}_inject.weight"), DENSE, c.hc_count, wide)?;
+            }
         }
         Ok(())
     };
@@ -458,11 +548,24 @@ fn validate_tensors(
         match kind {
             LayerType::LinearAttention => {
                 let conv = c.gdn_conv_channels();
-                check(&format!("{b}attn_qkv.weight"), DENSE, conv, h)?;
-                check(&format!("{b}attn_gate.weight"), DENSE, n_v * dv, h)?;
+                if tensor(&format!("{b}attn_qkv_gate.weight")).is_ok() {
+                    check(
+                        &format!("{b}attn_qkv_gate.weight"),
+                        DENSE,
+                        conv + n_v * dv,
+                        h,
+                    )?;
+                } else {
+                    check(&format!("{b}attn_qkv.weight"), DENSE, conv, h)?;
+                    check(&format!("{b}attn_gate.weight"), DENSE, n_v * dv, h)?;
+                }
                 check(&format!("{b}ssm_out.weight"), DENSE, h, n_v * dv)?;
-                check(&format!("{b}ssm_alpha.weight"), F32, n_v, h)?;
-                check(&format!("{b}ssm_beta.weight"), F32, n_v, h)?;
+                if tensor(&format!("{b}ssm_beta_alpha.weight")).is_ok() {
+                    check(&format!("{b}ssm_beta_alpha.weight"), DENSE, 2 * n_v, h)?;
+                } else {
+                    check(&format!("{b}ssm_alpha.weight"), DENSE, n_v, h)?;
+                    check(&format!("{b}ssm_beta.weight"), DENSE, n_v, h)?;
+                }
                 check(&format!("{b}ssm_a"), F32, 1, n_v)?;
                 check(&format!("{b}ssm_dt.bias"), F32, 1, n_v)?;
                 check(&format!("{b}ssm_norm.weight"), F32, 1, dv)?;
@@ -482,10 +585,15 @@ fn validate_tensors(
             for n in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
                 check(&format!("{b}{n}.weight"), F32, 1, wide)?;
             }
-            check(&format!("{b}ple_conv1d.weight"), F32, wide, p.conv_kernel_size)?;
+            check(
+                &format!("{b}ple_conv1d.weight"),
+                CONV_TYPES,
+                wide,
+                p.conv_kernel_size,
+            )?;
         }
     }
-    check("token_embd.weight", &[GgmlType::Bf16], c.vocab_size, h)?;
+    check("token_embd.weight", EMBED_TYPES, c.vocab_size, h)?;
     check("output.weight", DENSE, c.vocab_size, h)?;
     hc("output_hc", false)?;
     if with_mtp && c.mtp.is_some() {
@@ -664,6 +772,19 @@ fn regroup(src: &[u8], unit: usize, n_k: usize, r: usize, dst: &mut [u8]) {
     }
 }
 
+/// Packs `src` (multiple of 32 f32 values) into `GgmlType::Q8_0` blocks.
+fn quantize_q8_0_row(src: &[f32], dst: &mut [u8]) {
+    for (vals, blk) in src.chunks_exact(32).zip(dst.chunks_exact_mut(34)) {
+        let amax = vals.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let d = f16::from_f32(amax / 127.0);
+        let id = if d.to_f32() != 0.0 { 1.0 / d.to_f32() } else { 0.0 };
+        blk[0..2].copy_from_slice(&d.to_le_bytes());
+        for (i, &x) in vals.iter().enumerate() {
+            blk[2 + i] = (x * id).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+}
+
 /// A GDN projection read into a buffer of its own with its value heads in
 /// grouped order: rows from `first_v_row` on are `heads` heads of `head_rows`
 /// rows (`attn_qkv`, `attn_gate`), or, with `columns`, every row's columns
@@ -681,24 +802,57 @@ fn regrouped(
 ) -> Result<QWeight> {
     let t = g.require(name)?.clone();
     let raw = g.read_bytes(t.offset, t.bytes as usize)?;
-    let mut out = raw.clone();
     let rb = t.row_bytes();
     if columns {
-        let unit = t.ty.row_bytes(head_rows)?;
-        ensure!(unit * n_k * r == rb, "{name}: rows are not {} heads", n_k * r);
-        for (s, d) in raw.chunks_exact(rb).zip(out.chunks_exact_mut(rb)) {
-            regroup(s, unit, n_k, r, d);
+        let cols = t.row_len();
+        ensure!(head_rows * n_k * r == cols, "{name}: rows are not {} heads", n_k * r);
+        if head_rows.is_multiple_of(t.ty.block_values()) {
+            let unit = t.ty.row_bytes(head_rows)?;
+            let mut out = vec![0u8; raw.len()];
+            for (s, d) in raw.chunks_exact(rb).zip(out.chunks_exact_mut(rb)) {
+                regroup(s, unit, n_k, r, d);
+            }
+            let buf = Tensor::from_bytes(ctx, &out, &[out.len()], DType::I8)?;
+            return QWeight::new(buf, t.ty, cols, t.rows());
         }
-    } else {
-        let at = first_v_row * rb;
+        // A K-quant super-block (256 values) spans two 128-wide value heads, so
+        // raw blocks cannot be permuted across heads. Dequantize each row,
+        // regroup its heads, and repack into Q8_0 (32-value blocks: 8-bit
+        // precision exceeds Q4_K/Q5_K/Q6_K at half the memory of BF16).
         ensure!(
-            t.rows() == first_v_row + n_k * r * head_rows,
-            "{name}: {} rows are not {first_v_row} + {} heads",
-            t.rows(),
-            n_k * r
+            cols.is_multiple_of(GgmlType::Q8_0.block_values()),
+            "{name}: column count {cols} is not a multiple of 32"
         );
-        regroup(&raw[at..], head_rows * rb, n_k, r, &mut out[at..]);
+        let q8_rb = GgmlType::Q8_0.row_bytes(cols)?;
+        let mut out = vec![0u8; t.rows() * q8_rb];
+        out.par_chunks_exact_mut(q8_rb).zip(raw.par_chunks_exact(rb)).try_for_each(
+            |(dst_row, src_row)| -> Result<()> {
+                let mut f = vec![0f32; cols];
+                crate::gguf::dequantize(t.ty, src_row, &mut f)?;
+                let mut g = vec![0f32; cols];
+                regroup(
+                    bytemuck::cast_slice(&f),
+                    4 * head_rows,
+                    n_k,
+                    r,
+                    bytemuck::cast_slice_mut(&mut g),
+                );
+                quantize_q8_0_row(&g, dst_row);
+                Ok(())
+            },
+        )?;
+        let buf = Tensor::from_bytes(ctx, &out, &[out.len()], DType::I8)?;
+        return QWeight::new(buf, GgmlType::Q8_0, cols, t.rows());
     }
+    let mut out = raw.clone();
+    let at = first_v_row * rb;
+    ensure!(
+        t.rows() == first_v_row + n_k * r * head_rows,
+        "{name}: {} rows are not {first_v_row} + {} heads",
+        t.rows(),
+        n_k * r
+    );
+    regroup(&raw[at..], head_rows * rb, n_k, r, &mut out[at..]);
     let buf = Tensor::from_bytes(ctx, &out, &[out.len()], DType::I8)?;
     QWeight::new(buf, t.ty, t.row_len(), t.rows())
 }
@@ -725,13 +879,15 @@ fn regrouped_f32(
 }
 
 /// A channel-major conv weight `[channels][taps]` as lily's tap-major
-/// bfloat16 `[taps][channels]`.
-fn conv_tap_major(
+/// bfloat16 `[taps][channels]`. When `exact` is true, checks every value is
+/// an exact bfloat16 (F32 source); F16 sources round to nearest bfloat16.
+fn conv_tap_major_opt(
     ctx: &MetalContext,
     v: &[f32],
     channels: usize,
     taps: usize,
     name: &str,
+    exact: bool,
 ) -> Result<Tensor> {
     ensure!(v.len() == channels * taps, "{name} has {} values", v.len());
     let mut t = vec![0f32; v.len()];
@@ -740,7 +896,75 @@ fn conv_tap_major(
             t[k * channels + c] = v[c * taps + k];
         }
     }
-    exact_bf16(ctx, &t, &[taps, channels], name)
+    if exact {
+        exact_bf16(ctx, &t, &[taps, channels], name)
+    } else {
+        let b: Vec<bf16> = t.iter().map(|&x| bf16::from_f32(x)).collect();
+        Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&b),
+            &[taps, channels],
+            DType::BF16,
+        )
+    }
+}
+
+fn conv_tap_major(
+    ctx: &MetalContext,
+    v: &[f32],
+    channels: usize,
+    taps: usize,
+    name: &str,
+) -> Result<Tensor> {
+    conv_tap_major_opt(ctx, v, channels, taps, name, true)
+}
+
+/// Regroups raw quantized or float rows `[first_v_row + n_k * r * head_rows]`
+/// from tiled to grouped v-head order into a new GPU `QWeight`.
+#[allow(clippy::too_many_arguments)]
+fn regrouped_raw(
+    ctx: &MetalContext,
+    raw: &[u8],
+    ty: GgmlType,
+    cols: usize,
+    rows: usize,
+    row_bytes: usize,
+    first_v_row: usize,
+    head_rows: usize,
+    n_k: usize,
+    r: usize,
+    name: &str,
+) -> Result<QWeight> {
+    ensure!(
+        rows == first_v_row + n_k * r * head_rows,
+        "{name}: {rows} rows are not {first_v_row} + {} heads",
+        n_k * r
+    );
+    ensure!(raw.len() == rows * row_bytes, "{name}: byte length mismatch");
+    let mut out = raw.to_vec();
+    let at = first_v_row * row_bytes;
+    regroup(&raw[at..], head_rows * row_bytes, n_k, r, &mut out[at..]);
+    if ty == GgmlType::F32 {
+        let vals: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        return exact_bf16_weight(ctx, &vals, cols, rows);
+    }
+    let buf = Tensor::from_bytes(ctx, &out, &[out.len()], DType::I8)?;
+    QWeight::new(buf, ty, cols, rows)
+}
+
+/// A zero-copy row-range view of a mapped [`QWeight`].
+fn qweight_row_view(w: &QWeight, start_row: usize, rows: usize) -> Result<QWeight> {
+    ensure!(
+        start_row + rows <= w.rows,
+        "row view {start_row}..{} past {}",
+        start_row + rows,
+        w.rows
+    );
+    let view = w.t.view(start_row * w.row_bytes, &[rows * w.row_bytes])?;
+    QWeight::new(view, w.ty, w.cols, rows)
 }
 
 struct Load<'a> {
@@ -752,15 +976,32 @@ struct Load<'a> {
 
 impl Load<'_> {
     fn hc(&self, prefix: &str, side: &str, inject: bool) -> Result<HcWeights> {
-        Ok(HcWeights {
-            norm: norm(self.ctx, self.g, &format!("{prefix}{side}_norm.weight"))?,
-            down: self.m.lin(&[&format!("{prefix}{side}_down.weight")])?,
-            up: self.m.lin(&[&format!("{prefix}{side}_up.weight")])?,
-            inject: if inject {
+        let merged = format!("{prefix}{side}_down_inject.weight");
+        let (down, inj) = if inject && self.g.tensor(&merged).is_some() {
+            let di = self.m.q(&merged)?;
+            let lr = self.cfg.hc_lowrank;
+            let g = self.cfg.hc_count;
+            let d = LinearWeights::Gguf(GgufLinear {
+                parts: vec![qweight_row_view(&di, 0, lr)?],
+            });
+            let i = LinearWeights::Gguf(GgufLinear {
+                parts: vec![qweight_row_view(&di, lr, g)?],
+            });
+            (d, Some(i))
+        } else {
+            let d = self.m.lin(&[&format!("{prefix}{side}_down.weight")])?;
+            let i = if inject {
                 Some(self.m.lin(&[&format!("{prefix}{side}_inject.weight")])?)
             } else {
                 None
-            },
+            };
+            (d, i)
+        };
+        Ok(HcWeights {
+            norm: norm(self.ctx, self.g, &format!("{prefix}{side}_norm.weight"))?,
+            down,
+            up: self.m.lin(&[&format!("{prefix}{side}_up.weight")])?,
+            inject: inj,
         })
     }
 
@@ -770,26 +1011,62 @@ impl Load<'_> {
         let r = n_v / n_k;
         let dv = c.linear_value_head_dim;
         let qk = 2 * n_k * c.linear_key_head_dim;
-        let qkv = regrouped(
-            self.ctx,
-            self.g,
-            &format!("{b}attn_qkv.weight"),
-            qk,
-            dv,
-            n_k,
-            r,
-            false,
-        )?;
-        let z = regrouped(
-            self.ctx,
-            self.g,
-            &format!("{b}attn_gate.weight"),
-            0,
-            dv,
-            n_k,
-            r,
-            false,
-        )?;
+        let conv_c = c.gdn_conv_channels();
+        let merged_qkvz = format!("{b}attn_qkv_gate.weight");
+        let (qkv, z) = if let Some(t) = self.g.tensor(&merged_qkvz).cloned() {
+            let raw = self.g.read_bytes(t.offset, t.bytes as usize)?;
+            let rb = t.row_bytes();
+            let qkv_bytes = conv_c * rb;
+            let qkv = regrouped_raw(
+                self.ctx,
+                &raw[..qkv_bytes],
+                t.ty,
+                t.row_len(),
+                conv_c,
+                rb,
+                qk,
+                dv,
+                n_k,
+                r,
+                &merged_qkvz,
+            )?;
+            let z = regrouped_raw(
+                self.ctx,
+                &raw[qkv_bytes..],
+                t.ty,
+                t.row_len(),
+                n_v * dv,
+                rb,
+                0,
+                dv,
+                n_k,
+                r,
+                &merged_qkvz,
+            )?;
+            (qkv, z)
+        } else {
+            let qkv = regrouped(
+                self.ctx,
+                self.g,
+                &format!("{b}attn_qkv.weight"),
+                qk,
+                dv,
+                n_k,
+                r,
+                false,
+            )?;
+            let z = regrouped(
+                self.ctx,
+                self.g,
+                &format!("{b}attn_gate.weight"),
+                0,
+                dv,
+                n_k,
+                r,
+                false,
+            )?;
+            (qkv, z)
+        };
         let out = regrouped(
             self.ctx,
             self.g,
@@ -800,16 +1077,62 @@ impl Load<'_> {
             r,
             true,
         )?;
-        let ab = |name: &str| -> Result<QWeight> {
-            let name = format!("{b}{name}.weight");
-            let cols = self.g.require(&name)?.row_len();
-            let w = regrouped_f32(self.g, &name, cols, n_k, r)?;
-            exact_bf16_weight(self.ctx, &w, cols, n_v)
+        let merged_ba = format!("{b}ssm_beta_alpha.weight");
+        let (alpha, beta) = if let Some(t) = self.g.tensor(&merged_ba).cloned() {
+            // llama.cpp stores [beta ; alpha]; lily's GdnWeights expects [alpha ; beta].
+            let raw = self.g.read_bytes(t.offset, t.bytes as usize)?;
+            let rb = t.row_bytes();
+            let half = n_v * rb;
+            let beta = regrouped_raw(
+                self.ctx,
+                &raw[..half],
+                t.ty,
+                t.row_len(),
+                n_v,
+                rb,
+                0,
+                1,
+                n_k,
+                r,
+                &merged_ba,
+            )?;
+            let alpha = regrouped_raw(
+                self.ctx,
+                &raw[half..],
+                t.ty,
+                t.row_len(),
+                n_v,
+                rb,
+                0,
+                1,
+                n_k,
+                r,
+                &merged_ba,
+            )?;
+            (alpha, beta)
+        } else {
+            let ab = |name: &str| -> Result<QWeight> {
+                let name = format!("{b}{name}.weight");
+                let t = self.g.require(&name)?.clone();
+                let raw = self.g.read_bytes(t.offset, t.bytes as usize)?;
+                regrouped_raw(
+                    self.ctx,
+                    &raw,
+                    t.ty,
+                    t.row_len(),
+                    n_v,
+                    t.row_bytes(),
+                    0,
+                    1,
+                    n_k,
+                    r,
+                    &name,
+                )
+            };
+            (ab("ssm_alpha")?, ab("ssm_beta")?)
         };
-        let in_proj = LinearWeights::Gguf(GgufLinear {
-            parts: vec![qkv, z, ab("ssm_alpha")?, ab("ssm_beta")?],
-        });
-        let conv_c = c.gdn_conv_channels();
+        let in_proj =
+            LinearWeights::Gguf(GgufLinear { parts: vec![qkv, z, alpha, beta] });
         let (conv, _) = f32s(self.g, &format!("{b}ssm_conv1d.weight"))?;
         let taps = c.linear_conv_kernel_dim;
         let mut conv_g = conv.clone();
@@ -905,7 +1228,9 @@ impl Load<'_> {
 
     fn ple(&self, b: &str, table: NgramTable) -> Result<PleWeights> {
         let n = |s: &str| format!("{b}{s}.weight");
-        let (conv, _) = f32s(self.g, &n("ple_conv1d"))?;
+        let conv_name = n("ple_conv1d");
+        let conv_t = self.g.require(&conv_name)?.clone();
+        let conv = self.g.read_rows_f32(&conv_t, 0..conv_t.rows())?;
         let ple = self.cfg.ple.as_ref().context("PLE layer without PLE config")?;
         Ok(PleWeights {
             table,
@@ -914,12 +1239,13 @@ impl Load<'_> {
             norm_key: norm(self.ctx, self.g, &n("ple_norm_key"))?,
             norm_query: norm(self.ctx, self.g, &n("ple_norm_query"))?,
             norm_conv: norm(self.ctx, self.g, &n("ple_norm_conv"))?,
-            conv_w: conv_tap_major(
+            conv_w: conv_tap_major_opt(
                 self.ctx,
                 &conv,
                 self.cfg.hc_width(),
                 ple.conv_kernel_size,
                 "ple_conv1d",
+                conv_t.ty == GgmlType::F32,
             )?,
         })
     }
@@ -977,11 +1303,25 @@ impl Load<'_> {
     }
 }
 
-/// The paged n-gram table from lily's q4-xl checkpoint at `dir`, which must
-/// hash as the GGUF's config says.
-fn ngram_table(dir: &Path, ple: &PleConfig) -> Result<NgramTable> {
-    let theirs = Qwen4ExpConfig::from_model_dir(dir)
-        .with_context(|| format!("n-gram table checkpoint {}", dir.display()))?;
+/// The paged n-gram table from either a GGUF engram file (Qwen4-35B-A3B's
+/// split file 2, a swapped `engram/*.gguf_file`, or the model GGUF itself) or
+/// a lily safetensors checkpoint directory (Qwen3.8-Flash-Next Q2).
+fn ngram_table(source: &Path, ple: &PleConfig) -> Result<NgramTable> {
+    if source.is_file() {
+        let table = PagedTable::open_gguf(source, NGRAM_TABLE)?;
+        ensure!(
+            table.rows() >= ple.padded_vocab_size && table.width() == ple.head_dim(),
+            "the n-gram table in {} is [{}, {}], expected [>={}, {}]",
+            source.display(),
+            table.rows(),
+            table.width(),
+            ple.padded_vocab_size,
+            ple.head_dim()
+        );
+        return Ok(NgramTable::Paged(Arc::new(table)));
+    }
+    let theirs = Qwen4ExpConfig::from_model_dir(source)
+        .with_context(|| format!("n-gram table checkpoint {}", source.display()))?;
     let t = theirs.ple.context("the n-gram table checkpoint has no PLE")?;
     ensure!(
         t.layer_multipliers == ple.layer_multipliers
@@ -991,15 +1331,15 @@ fn ngram_table(dir: &Path, ple: &PleConfig) -> Result<NgramTable> {
             && t.embed_dim == ple.embed_dim
             && t.heads_per_ngram == ple.heads_per_ngram,
         "the n-gram table at {} hashes differently from the GGUF",
-        dir.display()
+        source.display()
     );
     ensure!(
         t.quantization.bits == PagedTable::BITS,
         "the n-gram table at {} is not {}-bit",
-        dir.display(),
+        source.display(),
         PagedTable::BITS
     );
-    let ckpt = Checkpoint::open(dir)?;
+    let ckpt = Checkpoint::open(source)?;
     let bases = ngram::shard_bases(
         &format!("model.language_model.layers.{}.ple.", t.layer),
         t.table_shards,
@@ -1014,28 +1354,16 @@ fn ngram_table(dir: &Path, ple: &PleConfig) -> Result<NgramTable> {
     Ok(NgramTable::Paged(Arc::new(table)))
 }
 
-/// Where the n-gram table comes from: `given`, else `LILY_NGRAM_TABLE` (a
-/// q4-xl checkpoint directory).
 /// Bytes of tensor data hashed per sample, and the samples, for
 /// [`gguf_identity`].
 const IDENTITY_SAMPLE_BYTES: u64 = 64 << 10;
 const IDENTITY_SAMPLES: u64 = 16;
 
-/// The disk tier's identity of a GGUF load, as
-/// [`super::config::checkpoint_identity`] is a checkpoint directory's: the
-/// SHA-256 of the file's length, its header and tensor table (every byte
-/// before the first tensor's data), [`IDENTITY_SAMPLES`] blocks of
-/// [`IDENTITY_SAMPLE_BYTES`] spread evenly over the tensor data, and the
-/// identity of the checkpoint whose n-gram table the load pages (`ngram`).
-/// A re-quantization changes the table's types, offsets or the sampled
-/// blocks; another n-gram table changes the last part. A few MB read once
-/// per load.
-pub fn gguf_identity(g: &Gguf, ngram: Option<&Path>) -> Result<String> {
+fn hash_gguf_file(hash: &mut crate::sha256::Sha256, g: &Gguf) -> Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(&g.path)
         .with_context(|| format!("opening {}", g.path.display()))?;
     let data = g.tensors.iter().map(|t| t.offset).min().unwrap_or(g.file_len);
-    let mut hash = crate::sha256::Sha256::new();
     hash.update(&g.file_len.to_le_bytes());
     let mut buf = vec![0u8; 1 << 20];
     let mut hash_range =
@@ -1057,20 +1385,72 @@ pub fn gguf_identity(g: &Gguf, ngram: Option<&Path>) -> Result<String> {
         let start = data + span / IDENTITY_SAMPLES * i;
         hash_range(&mut file, start, IDENTITY_SAMPLE_BYTES.min(g.file_len - start))?;
     }
-    if let Some(dir) = ngram {
-        hash.update(b"ngram:");
-        hash.update(super::config::checkpoint_identity(dir)?.as_bytes());
+    Ok(())
+}
+
+/// The disk tier's identity of a GGUF load, as
+/// [`super::config::checkpoint_identity`] is a checkpoint directory's: the
+/// SHA-256 of the file's length, its header and tensor table (every byte
+/// before the first tensor's data), [`IDENTITY_SAMPLES`] blocks of
+/// [`IDENTITY_SAMPLE_BYTES`] spread evenly over the tensor data, and the
+/// identity of the n-gram table source (`ngram`, either a checkpoint dir or
+/// an engram GGUF file).
+pub fn gguf_identity(g: &Gguf, ngram: Option<&Path>) -> Result<String> {
+    let mut hash = crate::sha256::Sha256::new();
+    hash_gguf_file(&mut hash, g)?;
+    if let Some(source) = ngram {
+        if source.is_dir() {
+            hash.update(b"ngram:");
+            hash.update(super::config::checkpoint_identity(source)?.as_bytes());
+        } else if source != g.path {
+            hash.update(b"ngram-gguf:");
+            let ng = Gguf::open(source)?;
+            hash_gguf_file(&mut hash, &ng)?;
+        }
     }
     let mut id = crate::sha256::hex(&hash.finish());
     id.truncate(super::config::CHECKPOINT_ID_HEX);
     Ok(id)
 }
 
+/// Resolves the n-gram table source for a GGUF model:
+/// 1. explicit `--ngram-checkpoint` or `LILY_NGRAM_TABLE` (directory or GGUF file),
+/// 2. sibling split file 2 (`-00002-of-00002.gguf`) for a 2-file GGUF split,
+/// 3. the model GGUF itself when it embeds `per_layer_token_embd.weight`.
+pub fn resolve_ngram_source(
+    model_path: &Path,
+    g: &Gguf,
+    given: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(p) = given
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("LILY_NGRAM_TABLE").map(PathBuf::from))
+    {
+        return Ok(p);
+    }
+    if g.tensor(NGRAM_TABLE).is_some() {
+        return Ok(model_path.to_path_buf());
+    }
+    if let Some(name) = model_path.file_name().and_then(|s| s.to_str())
+        && let Some(stem) = name.strip_suffix("-00001-of-00002.gguf")
+    {
+        let sibling = model_path.with_file_name(format!("{stem}-00002-of-00002.gguf"));
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    bail!(
+        "no n-gram table found beside {}: place the split table file \
+         (*-00002-of-00002.gguf) beside the model or pass --ngram-checkpoint \
+         (or set LILY_NGRAM_TABLE) to an engram GGUF file or lily checkpoint directory",
+        model_path.display()
+    )
+}
+
 pub fn ngram_table_dir(given: Option<&Path>) -> Result<PathBuf> {
     given.map(Path::to_path_buf).or_else(|| std::env::var_os("LILY_NGRAM_TABLE").map(PathBuf::from)).context(
-        "the GGUF's BF16 n-gram table is not read yet: pass --ngram-checkpoint (or set \
-         LILY_NGRAM_TABLE) to a lily Qwen3.8-Flash-Next checkpoint directory, whose \
-         4-bit table is paged instead",
+        "pass --ngram-checkpoint (or set LILY_NGRAM_TABLE) to an engram GGUF file or \
+         a lily checkpoint directory",
     )
 }
 
@@ -1090,9 +1470,12 @@ pub fn load(
     validate_schema(&g, config, with_mtp)?;
     let loads_mtp = with_mtp && config.mtp.is_some();
     let first_unused = config.num_hidden_layers + usize::from(loads_mtp);
-    // The n-gram table's checkpoint is checked before anything is mapped.
+    // The n-gram table source is checked before anything is mapped.
     let mut table = match &config.ple {
-        Some(p) => Some(ngram_table(&ngram_table_dir(ngram_checkpoint)?, p)?),
+        Some(p) => {
+            let src = resolve_ngram_source(path, &g, ngram_checkpoint)?;
+            Some(ngram_table(&src, p)?)
+        }
         None => None,
     };
     // Under a memory limit the token embedding is read from the file
@@ -1119,24 +1502,28 @@ pub fn load(
     let (embed_tokens, embed_paged) = if paged {
         let t = g.require(EMBED)?;
         ensure!(
-            t.ty == GgmlType::Bf16 && t.rows() == config.vocab_size && t.row_len() == h,
+            EMBED_TYPES.contains(&t.ty)
+                && t.rows() == config.vocab_size
+                && t.row_len() == h,
             "token_embd is {:?} {} x {}",
             t.ty,
             t.rows(),
             t.row_len()
         );
-        let table = super::embed::PagedEmbed::open(path, t.offset, t.rows(), h)?;
+        let table =
+            super::embed::PagedEmbed::open_typed(path, t.offset, t.rows(), h, t.ty)?;
         // The draft head's resident rows (its narrow LM head's ids), only
         // when it is loaded: nothing else reads them. Without it
         // `embed_tokens` holds no rows at all.
         let parts = if loads_mtp {
-            let (low, spec) = (super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM);
+            let (low, spec) =
+                (super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM);
             let mut rows = table.read_rows(0, low)?;
             rows.extend(table.read_rows(spec, config.vocab_size - spec)?);
             let n = low + config.vocab_size - spec;
             vec![QWeight::new(
                 Tensor::from_bytes(ctx, &rows, &[rows.len()], DType::I8)?,
-                GgmlType::Bf16,
+                t.ty,
                 h,
                 n,
             )?]

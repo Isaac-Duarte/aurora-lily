@@ -18,6 +18,8 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
 
+use crate::gguf::{GgmlType, Gguf};
+use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::MetalContext;
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
@@ -357,17 +359,33 @@ struct ShardRegion {
     rows: usize,
 }
 
+/// Backing storage of a [`PagedTable`]: either lily's affine-quantized
+/// safetensors shards, or a single GGUF tensor (`per_layer_token_embd.weight`)
+/// in a GGUF file (Qwen4-35B-A3B's split file 2 or swapped engram file).
+enum PagedBacking {
+    Affine {
+        regions: Vec<ShardRegion>,
+        /// `row_starts[i]` is the first global row of region `i`; one extra
+        /// entry holds the total.
+        row_starts: Vec<usize>,
+        words: usize,
+        groups: usize,
+        group_size: usize,
+    },
+    Gguf {
+        region: Region,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+        ty: GgmlType,
+    },
+}
+
 /// The table left in the checkpoint files, memory-mapped and read row by
 /// row on demand. Warm rows are memcpys from the page cache; cold rows get a
 /// read-ahead hint for their pages first so their faults overlap.
 pub struct PagedTable {
-    regions: Vec<ShardRegion>,
-    /// `row_starts[i]` is the first global row of region `i`; one extra entry
-    /// holds the total.
-    row_starts: Vec<usize>,
-    words: usize,
-    groups: usize,
-    group_size: usize,
+    backing: PagedBacking,
 }
 
 /// Batches at least this large are copied by several threads (prefill);
@@ -484,47 +502,124 @@ impl PagedTable {
             "table width {} does not match {groups} groups of {group_size}",
             words * (32 / Self::BITS)
         );
-        Ok(Self { regions, row_starts, words, groups, group_size })
+        Ok(Self {
+            backing: PagedBacking::Affine {
+                regions,
+                row_starts,
+                words,
+                groups,
+                group_size,
+            },
+        })
+    }
+
+    /// Opens a GGUF-backed n-gram table (`per_layer_token_embd.weight` in a
+    /// GGUF or `.gguf_file` engram file).
+    pub fn open_gguf(path: &Path, tensor_name: &str) -> Result<Self> {
+        let g = Gguf::open(path)
+            .with_context(|| format!("opening GGUF n-gram table {}", path.display()))?;
+        let t = g.require(tensor_name)?.clone();
+        ensure!(
+            matches!(
+                t.ty,
+                GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5_1 | GgmlType::Iq4Nl
+            ),
+            "{tensor_name} in {} is {:?}; lily pages BF16, Q8_0, Q5_1 or IQ4_NL engram tables",
+            path.display(),
+            t.ty
+        );
+        let map = Arc::new(Mapping::open(path)?);
+        let start = usize::try_from(t.offset)
+            .with_context(|| format!("{tensor_name} offset overflows usize"))?;
+        let bytes = usize::try_from(t.bytes)
+            .with_context(|| format!("{tensor_name} size overflows usize"))?;
+        ensure!(
+            start.checked_add(bytes).is_some_and(|end| end <= map.len),
+            "{tensor_name} extends past {}",
+            path.display()
+        );
+        Ok(Self {
+            backing: PagedBacking::Gguf {
+                region: Region { map, start },
+                rows: t.rows(),
+                cols: t.row_len(),
+                row_bytes: t.row_bytes(),
+                ty: t.ty,
+            },
+        })
     }
 
     pub fn rows(&self) -> usize {
-        *self.row_starts.last().unwrap_or(&0)
+        match &self.backing {
+            PagedBacking::Affine { row_starts, .. } => *row_starts.last().unwrap_or(&0),
+            PagedBacking::Gguf { rows, .. } => *rows,
+        }
     }
 
     /// Row width in elements.
     pub fn width(&self) -> usize {
-        self.words * (32 / Self::BITS)
+        match &self.backing {
+            PagedBacking::Affine { words, .. } => words * (32 / Self::BITS),
+            PagedBacking::Gguf { cols, .. } => *cols,
+        }
     }
 
     pub fn group_size(&self) -> usize {
-        self.group_size
+        match &self.backing {
+            PagedBacking::Affine { group_size, .. } => *group_size,
+            PagedBacking::Gguf { ty, .. } => ty.block_values(),
+        }
+    }
+
+    /// The GGUF block type if this table is GGUF-backed.
+    pub fn gguf_type(&self) -> Option<GgmlType> {
+        match &self.backing {
+            PagedBacking::Affine { .. } => None,
+            PagedBacking::Gguf { ty, .. } => Some(*ty),
+        }
     }
 
     fn codes_bytes(&self) -> usize {
-        self.words * 4
+        match &self.backing {
+            PagedBacking::Affine { words, .. } => words * 4,
+            PagedBacking::Gguf { .. } => 0,
+        }
     }
 
     fn group_bytes(&self) -> usize {
-        self.groups * 2
+        match &self.backing {
+            PagedBacking::Affine { groups, .. } => groups * 2,
+            PagedBacking::Gguf { .. } => 0,
+        }
     }
 
     /// Bytes of the table on disk.
     pub fn bytes(&self) -> u64 {
-        self.regions
-            .iter()
-            .map(|r| (r.rows * (self.codes_bytes() + 2 * self.group_bytes())) as u64)
-            .sum()
+        match &self.backing {
+            PagedBacking::Affine { regions, .. } => regions
+                .iter()
+                .map(|r| {
+                    (r.rows * (self.codes_bytes() + 2 * self.group_bytes())) as u64
+                })
+                .sum(),
+            PagedBacking::Gguf { rows, row_bytes, .. } => {
+                (*rows as u64) * (*row_bytes as u64)
+            }
+        }
     }
 
-    /// The three byte ranges of `row`: (region, offsets of codes, scales, biases).
+    /// The three byte ranges of `row` (affine backend only).
     fn locate(&self, row: usize) -> Result<(&ShardRegion, usize, usize, usize)> {
-        let region_index = self.row_starts.partition_point(|&s| s <= row);
+        let PagedBacking::Affine { regions, row_starts, .. } = &self.backing else {
+            anyhow::bail!("locate called on a GGUF paged n-gram table");
+        };
+        let region_index = row_starts.partition_point(|&s| s <= row);
         ensure!(
             region_index >= 1 && row < self.rows(),
             "n-gram row {row} out of range"
         );
-        let region = &self.regions[region_index - 1];
-        let local = row - self.row_starts[region_index - 1];
+        let region = &regions[region_index - 1];
+        let local = row - row_starts[region_index - 1];
         Ok((
             region,
             region.codes.start + local * self.codes_bytes(),
@@ -672,6 +767,124 @@ impl PagedTable {
         })
     }
 
+    /// Copies the raw quantized GGUF rows `ids` into `out` (GGUF backend).
+    fn stage_raw_rows(
+        &self,
+        ids: &[u32],
+        out: &mut [u8],
+        check_every: usize,
+    ) -> Result<Residency> {
+        let PagedBacking::Gguf { region, rows, row_bytes, .. } = &self.backing else {
+            anyhow::bail!("stage_raw_rows called on an affine paged n-gram table");
+        };
+        let rb = *row_bytes;
+        let max_rows = *rows;
+        let mut seen = Residency::default();
+        let offset_of = |id: u32| -> Result<usize> {
+            let row = id as usize;
+            ensure!(row < max_rows, "n-gram row {row} out of range ({max_rows})");
+            Ok(region.start + row * rb)
+        };
+        for &id in ids.iter().step_by(check_every) {
+            let off = offset_of(id)?;
+            let (pages, cold) = region.map.prefetch(off, rb);
+            seen.rows += 1;
+            seen.pages += pages;
+            seen.cold += cold;
+        }
+        if check_every > 1 && seen.cold * DENSE_HINT_SHARE >= seen.pages.max(1) {
+            for (i, &id) in ids.iter().enumerate() {
+                if i % check_every != 0 {
+                    let off = offset_of(id)?;
+                    region.map.prefetch(off, rb);
+                    seen.hinted += 1;
+                }
+            }
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let off = offset_of(id)?;
+            out[i * rb..(i + 1) * rb].copy_from_slice(region.map.slice(off, rb));
+        }
+        Ok(seen)
+    }
+
+    /// Reads the raw quantized GGUF rows `ids` into `out` and records gather stats.
+    pub fn gather_raw(&self, ids: &[u32], out: &mut [u8]) -> Result<()> {
+        let PagedBacking::Gguf { row_bytes, .. } = &self.backing else {
+            anyhow::bail!("gather_raw called on an affine paged n-gram table");
+        };
+        let rb = *row_bytes;
+        let started = std::time::Instant::now();
+        ensure!(
+            out.len() == ids.len() * rb,
+            "raw staging buffer of {} does not match {} rows of {rb}",
+            out.len(),
+            ids.len()
+        );
+        let seen = if ids.len() < PARALLEL_ROWS {
+            self.stage_raw_rows(ids, out, 1)?
+        } else {
+            let threads = 8usize.min(ids.len() / 64).max(1);
+            let per = ids.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                let mut rest = (ids, out);
+                loop {
+                    let n = per.min(rest.0.len());
+                    if n == 0 {
+                        break;
+                    }
+                    let (ids_a, ids_b) = rest.0.split_at(n);
+                    let (out_a, out_b) = rest.1.split_at_mut(n * rb);
+                    rest = (ids_b, out_b);
+                    handles.push(scope.spawn(move || {
+                        self.stage_raw_rows(ids_a, out_a, PREFILL_CHECK_EVERY)
+                    }));
+                }
+                let mut seen = Residency::default();
+                for handle in handles {
+                    let part = handle.join().map_err(|_| {
+                        anyhow::anyhow!("n-gram copy thread panicked")
+                    })??;
+                    seen.rows += part.rows;
+                    seen.pages += part.pages;
+                    seen.cold += part.cold;
+                    seen.hinted += part.hinted;
+                }
+                Ok::<_, anyhow::Error>(seen)
+            })?
+        };
+        let secs = started.elapsed().as_secs_f64();
+        crate::stats::record(|c| {
+            c.gather.batches += 1;
+            c.gather.rows += ids.len() as u64;
+            c.gather.checked_rows += seen.rows;
+            c.gather.pages += seen.pages;
+            c.gather.cold_pages += seen.cold;
+            c.gather.hinted_rows += seen.hinted;
+            c.gather.secs += secs;
+        });
+        Ok(())
+    }
+
+    fn all_parts(&self) -> Vec<(&Region, usize)> {
+        match &self.backing {
+            PagedBacking::Affine { regions, .. } => {
+                let (cb, gb) = (self.codes_bytes(), self.group_bytes());
+                let mut parts = Vec::with_capacity(regions.len() * 3);
+                for r in regions {
+                    parts.push((&r.codes, r.rows * cb));
+                    parts.push((&r.scales, r.rows * gb));
+                    parts.push((&r.biases, r.rows * gb));
+                }
+                parts
+            }
+            PagedBacking::Gguf { region, rows, row_bytes, .. } => {
+                vec![(region, rows * row_bytes)]
+            }
+        }
+    }
+
     /// Reads the whole table once so its pages are resident, and pins them
     /// with `mlock` when `lock` is set (each tensor right after it was
     /// read). Reads go through `pread` in [`PRELOAD_CHUNK`] pieces, which
@@ -684,38 +897,31 @@ impl PagedTable {
     /// afterwards (from `mincore`), which is what the log should show.
     pub fn preload(&self, lock: bool, stop: &AtomicBool) -> Result<Preloaded> {
         use std::os::unix::fs::FileExt as _;
-        let (cb, gb) = (self.codes_bytes(), self.group_bytes());
         let mut buf = vec![0u8; PRELOAD_CHUNK];
         let mut read = 0u64;
         let mut stopped = false;
-        'parts: for region in &self.regions {
-            for (part, len) in [
-                (&region.codes, region.rows * cb),
-                (&region.scales, region.rows * gb),
-                (&region.biases, region.rows * gb),
-            ] {
-                let file = File::open(&part.map.path).with_context(|| {
-                    format!("opening {} for the preload", part.map.path.display())
-                })?;
-                let mut offset = part.start;
-                let end = part.start + len;
-                while offset < end {
-                    if stop.load(Ordering::Relaxed) {
-                        stopped = true;
-                        break 'parts;
-                    }
-                    let n = PRELOAD_CHUNK.min(end - offset);
-                    if !part.map.all_resident(offset, n) {
-                        file.read_exact_at(&mut buf[..n], offset as u64).with_context(
-                            || format!("reading {}", part.map.path.display()),
-                        )?;
-                        read += n as u64;
-                    }
-                    offset += n;
+        'parts: for (part, len) in self.all_parts() {
+            let file = File::open(&part.map.path).with_context(|| {
+                format!("opening {} for the preload", part.map.path.display())
+            })?;
+            let mut offset = part.start;
+            let end = part.start + len;
+            while offset < end {
+                if stop.load(Ordering::Relaxed) {
+                    stopped = true;
+                    break 'parts;
                 }
-                if lock {
-                    part.map.lock(part.start, len)?;
+                let n = PRELOAD_CHUNK.min(end - offset);
+                if !part.map.all_resident(offset, n) {
+                    file.read_exact_at(&mut buf[..n], offset as u64).with_context(
+                        || format!("reading {}", part.map.path.display()),
+                    )?;
+                    read += n as u64;
                 }
+                offset += n;
+            }
+            if lock {
+                part.map.lock(part.start, len)?;
             }
         }
         Ok(Preloaded { read, resident: self.resident_bytes()?, stopped })
@@ -750,16 +956,9 @@ impl PagedTable {
 
     /// Bytes of the table currently resident in memory.
     pub fn resident_bytes(&self) -> Result<u64> {
-        let (cb, gb) = (self.codes_bytes(), self.group_bytes());
         let mut total = 0u64;
-        for region in &self.regions {
-            for (part, len) in [
-                (&region.codes, region.rows * cb),
-                (&region.scales, region.rows * gb),
-                (&region.biases, region.rows * gb),
-            ] {
-                total += part.map.resident(part.start, len)? as u64;
-            }
+        for (part, len) in self.all_parts() {
+            total += part.map.resident(part.start, len)? as u64;
         }
         Ok(total)
     }
@@ -815,14 +1014,27 @@ impl NgramTable {
     }
 }
 
-/// Staging for gathered rows in the same affine layout as the table, plus the
-/// sequential ids the gather kernel reads them with.
+enum StagedBacking {
+    Affine {
+        codes: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+        seq_ids: Tensor,
+        group_size: usize,
+    },
+    Gguf {
+        raw: Tensor,
+        ty: GgmlType,
+        cols: usize,
+        row_bytes: usize,
+    },
+}
+
+/// Staging for gathered rows in the same layout as the paged table (affine
+/// codes/scales/biases with sequential ids, or raw GGUF blocks to dequantize
+/// on the GPU).
 pub struct StagedRows {
-    codes: Tensor,
-    scales: Tensor,
-    biases: Tensor,
-    seq_ids: Tensor,
-    group_size: usize,
+    backing: StagedBacking,
     capacity: usize,
 }
 
@@ -833,20 +1045,34 @@ impl StagedRows {
         capacity: usize,
     ) -> Result<Self> {
         ensure!(capacity > 0, "staging capacity must be nonzero");
-        let seq: Vec<u32> = (0..capacity as u32).collect();
-        Ok(Self {
-            codes: Tensor::zeros(ctx, &[capacity, table.words], DType::U32)?,
-            scales: Tensor::zeros(ctx, &[capacity, table.groups], DType::BF16)?,
-            biases: Tensor::zeros(ctx, &[capacity, table.groups], DType::BF16)?,
-            seq_ids: Tensor::from_bytes(
-                ctx,
-                bytemuck::cast_slice(&seq),
-                &[capacity],
-                DType::U32,
-            )?,
-            group_size: table.group_size,
-            capacity,
-        })
+        let backing = match &table.backing {
+            PagedBacking::Affine { words, groups, group_size, .. } => {
+                let seq: Vec<u32> = (0..capacity as u32).collect();
+                StagedBacking::Affine {
+                    codes: Tensor::zeros(ctx, &[capacity, *words], DType::U32)?,
+                    scales: Tensor::zeros(ctx, &[capacity, *groups], DType::BF16)?,
+                    biases: Tensor::zeros(ctx, &[capacity, *groups], DType::BF16)?,
+                    seq_ids: Tensor::from_bytes(
+                        ctx,
+                        bytemuck::cast_slice(&seq),
+                        &[capacity],
+                        DType::U32,
+                    )?,
+                    group_size: *group_size,
+                }
+            }
+            PagedBacking::Gguf { cols, row_bytes, ty, .. } => StagedBacking::Gguf {
+                raw: Tensor::zeros(ctx, &[capacity * *row_bytes], DType::I8)?,
+                ty: *ty,
+                cols: *cols,
+                row_bytes: *row_bytes,
+            },
+        };
+        Ok(Self { backing, capacity })
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        matches!(self.backing, StagedBacking::Gguf { .. })
     }
 
     /// Reads rows `ids` from `table` into the staging buffers. The GPU must
@@ -859,36 +1085,65 @@ impl StagedRows {
             self.capacity
         );
         let n = ids.len();
-        let cb = table.codes_bytes();
-        let gb = table.group_bytes();
-        // SAFETY: shared-storage buffers owned by this struct; the caller
-        // guarantees the GPU is idle on them, and the ranges are in bounds.
-        let (codes, scales, biases) = unsafe {
-            (
-                core::slice::from_raw_parts_mut(self.codes.contents_ptr(), n * cb),
-                core::slice::from_raw_parts_mut(self.scales.contents_ptr(), n * gb),
-                core::slice::from_raw_parts_mut(self.biases.contents_ptr(), n * gb),
-            )
-        };
-        table.gather(ids, codes, scales, biases)
+        match &self.backing {
+            StagedBacking::Affine { codes, scales, biases, .. } => {
+                let cb = table.codes_bytes();
+                let gb = table.group_bytes();
+                // SAFETY: shared-storage buffers owned by this struct; the caller
+                // guarantees the GPU is idle on them, and the ranges are in bounds.
+                let (c, s, b) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(codes.contents_ptr(), n * cb),
+                        core::slice::from_raw_parts_mut(scales.contents_ptr(), n * gb),
+                        core::slice::from_raw_parts_mut(biases.contents_ptr(), n * gb),
+                    )
+                };
+                table.gather(ids, c, s, b)
+            }
+            StagedBacking::Gguf { raw, row_bytes, .. } => {
+                let rb = *row_bytes;
+                // SAFETY: shared-storage buffer owned by this struct; GPU idle.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(raw.contents_ptr(), n * rb)
+                };
+                table.gather_raw(ids, dst)
+            }
+        }
     }
 
-    /// The first `rows` staged rows as a table the gather kernel can read
-    /// with `seq_ids(rows)`.
+    /// The first `rows` staged rows as a table the affine gather kernel can
+    /// read with `seq_ids(rows)`.
     pub fn as_table(&self, rows: usize) -> Result<QuantWeights> {
-        let words = self.codes.shape()[1];
-        let groups = self.scales.shape()[1];
+        let StagedBacking::Affine { codes, scales, biases, group_size, .. } =
+            &self.backing
+        else {
+            anyhow::bail!("as_table called on GGUF staged n-gram rows");
+        };
+        let words = codes.shape()[1];
+        let groups = scales.shape()[1];
         Ok(QuantWeights {
-            codes: self.codes.view(0, &[rows, words])?,
-            scales: self.scales.view(0, &[rows, groups])?,
-            biases: self.biases.view(0, &[rows, groups])?,
-            group_size: self.group_size,
+            codes: codes.view(0, &[rows, words])?,
+            scales: scales.view(0, &[rows, groups])?,
+            biases: biases.view(0, &[rows, groups])?,
+            group_size: *group_size,
             bits: PagedTable::BITS,
         })
     }
 
+    /// The first `rows` staged rows as a [`QWeight`] for `qwen_gguf::dequant_bf16`.
+    pub fn as_qweight(&self, rows: usize) -> Result<QWeight> {
+        let StagedBacking::Gguf { raw, ty, cols, row_bytes } = &self.backing else {
+            anyhow::bail!("as_qweight called on affine staged n-gram rows");
+        };
+        let view = raw.view(0, &[rows * *row_bytes])?;
+        QWeight::new(view, *ty, *cols, rows)
+    }
+
     pub fn seq_ids(&self, rows: usize) -> Result<Tensor> {
-        self.seq_ids.view(0, &[rows])
+        let StagedBacking::Affine { seq_ids, .. } = &self.backing else {
+            anyhow::bail!("seq_ids called on GGUF staged n-gram rows");
+        };
+        seq_ids.view(0, &[rows])
     }
 }
 

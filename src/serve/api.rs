@@ -901,12 +901,15 @@ pub fn template_effort(value: &str) -> Option<&'static str> {
     }
 }
 
-fn map_reasoning_effort(value: &str) -> Result<Option<Option<String>>> {
+fn map_reasoning_effort(
+    value: &str,
+    tokenizer: &Tokenizer,
+) -> Result<Option<Option<String>>> {
     // Outer None: no opinion. Some(None): thinking off. Some(Some(e)): effort.
     if matches!(value, "none" | "minimal" | "off") {
         return Ok(Some(None));
     }
-    match template_effort(value) {
+    match tokenizer.template_effort(value) {
         Some(effort) => Ok(Some(Some(effort.to_owned()))),
         None => {
             bail!("unknown reasoning_effort {value:?}; use none, low, medium or high")
@@ -934,7 +937,13 @@ fn template_message(index: usize, message: InMessage, text: Value) -> Result<Val
             }
             v
         }
-        "tool" => serde_json::json!({"role": "tool", "content": text}),
+        "tool" => {
+            let mut v = serde_json::json!({"role": "tool", "content": text});
+            if let Some(id) = message.tool_call_id {
+                v["tool_call_id"] = Value::String(id);
+            }
+            v
+        }
         other => bail!("message {index}: unsupported role {other:?}"),
     };
     if let Some(name) = message.name {
@@ -998,7 +1007,7 @@ pub fn prepare_chat(
     let mut enable_thinking = defaults.thinking;
     let mut effort = defaults.reasoning_effort.clone();
     if let Some(value) = &request.reasoning_effort {
-        match map_reasoning_effort(value)? {
+        match map_reasoning_effort(value, tokenizer)? {
             Some(None) => enable_thinking = false,
             Some(Some(e)) => {
                 enable_thinking = true;
@@ -1016,7 +1025,7 @@ pub fn prepare_chat(
             enable_thinking = flag;
         }
         if let Some(value) = kwargs.get("reasoning_effort").and_then(Value::as_str) {
-            match map_reasoning_effort(value)? {
+            match map_reasoning_effort(value, tokenizer)? {
                 Some(None) => enable_thinking = false,
                 Some(Some(e)) => effort = Some(e),
                 None => {}

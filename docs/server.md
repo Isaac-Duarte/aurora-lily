@@ -366,7 +366,12 @@ above.
 
 A Qwen3.8-Flash-Next GGUF (ds4's Q2, [qwen38-q2.md](qwen38-q2.md)) pages its
 n-gram table from a lily checkpoint of the model, `--ngram-checkpoint <dir>`
-(`LILY_NGRAM_TABLE` when not given). Under `--memory-limit-gb` it fits its context
+(`LILY_NGRAM_TABLE` when not given). A Qwen4-35B-A3B 2-file GGUF
+([qwen4-35b-a3b.md](qwen4-35b-a3b.md)) automatically discovers its sibling
+`*-00002-of-00002.gguf` engram file and pages it directly from disk (`BF16`,
+`Q8_0`, `Q5_1` or `IQ4_NL`); `--ngram-checkpoint <file>` overrides it with
+another engram GGUF (such as Unsloth's standalone `engram-BF16.gguf_file`).
+Under `--memory-limit-gb` it fits its context
 to the limit (weights, a full-chunk scratch and one session at its largest, with
 its checkpoints), which caps `--max-seq`; it then serves one request at a time,
 and the session cache, which takes what is left, keeps that session free before
@@ -378,8 +383,9 @@ preloads regardless.
 ## Thinking
 
 Thinking is on by default. `reasoning_effort` (`none`, `low`, `medium`,
-`high`) sets it per request; `--thinking` and `--reasoning-effort` set the
-server's default. A checkpoint whose vocabulary has no `</think>` (Gemma 4's
+`high`, `xhigh`) sets it per request; `--thinking` and `--reasoning-effort` set
+the server's default. On models whose chat template uses `('xhigh', 'high',
+'low', 'off')` (Qwen4-35B-A3B), `medium` maps to `high`. A checkpoint whose vocabulary has no `</think>` (Gemma 4's
 GGUFs) gets none of the thinking controls below, so no budget can end its
 reasoning. A request bounded by `max_tokens` could then spend all of it
 reasoning and return an empty `content`. There thinking is off by default:

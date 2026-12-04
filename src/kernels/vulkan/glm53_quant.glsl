@@ -26,6 +26,7 @@ float glm53_precise_mul(float a, float b) {
 #define GLM53_F32 0u
 #define GLM53_F16 1u
 #define GLM53_Q4_0 2u
+#define GLM53_Q5_1 7u
 #define GLM53_Q8_0 8u
 #define GLM53_Q2_K 10u
 #define GLM53_Q4_K 12u
@@ -38,6 +39,7 @@ float glm53_precise_mul(float a, float b) {
 #define GLM53_IQ4_NL 20u
 #define GLM53_IQ2_S 22u
 #define GLM53_IQ4_XS 23u
+#define GLM53_IQ1_M 29u
 #define GLM53_BF16 30u
 #define GLM53_MXFP4 39u
 #define GLM53_NVFP4 40u
@@ -481,6 +483,60 @@ void glm53_decode_iq1_s(uint64_t row, uint t, out float w[32]) {
         }
     }
 }
+
+// --- IQ1_M: 32 low grid bytes, 16 high+delta bytes, 8 scale bytes whose top
+// nibbles pack the f16 super-scale d (56-byte blocks, 8-byte aligned). ---
+void glm53_decode_iq1_m(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t >> 3u) * 56u;
+    const uint ib = t & 7u;
+    const uint s0 = uint(U16(b + 48u).v[0]);
+    const uint s1 = uint(U16(b + 48u).v[1]);
+    const uint s2 = uint(U16(b + 48u).v[2]);
+    const uint s3 = uint(U16(b + 48u).v[3]);
+    const uint dbits = (s0 >> 12u) | ((s1 >> 8u) & 0x00f0u) | ((s2 >> 4u) & 0x0f00u) | (s3 & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(U16(b + 48u).v[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u);
+    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint nib = (qh >> (4u * l)) & 0xfu;
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+        const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
+        const float dl = l < 2u ? dl1 : dl2;
+        const uint lo = glm53_iq1s_grid[2u * idx];
+        const uint hi = glm53_iq1s_grid[2u * idx + 1u];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            const int g = bitfieldExtract(int(k < 4u ? lo : hi), int(8u * (k & 3u)), 8);
+            w[8u * l + k] = dl * (float(g) + delta);
+        }
+    }
+}
+
+// --- Q5_1: f16 d, f16 m, 4 bytes of 5th bits (qh), 16 nibble bytes (24-byte
+// blocks, 8-byte aligned). ---
+void glm53_decode_q5_1(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t) * 24u;
+    const uint dm = U32(b).v[0];
+    const float d = glm53_h2f(dm & 0xffffu);
+    const float m = glm53_h2f(dm >> 16u);
+    const uint qh = U32(b + 4u).v[0];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint word = U32(b + 8u).v[c];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const uint j = 4u * c + k;
+            const uint byte = (word >> (8u * k)) & 0xffu;
+            const uint x0 = (byte & 0xfu) | (((qh >> j) & 1u) << 4u);
+            const uint x1 = (byte >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u);
+            GLM53_PRECISE_MUL(p0, float(x0), d);
+            GLM53_PRECISE_MUL(p1, float(x1), d);
+            w[j] = p0 + m;
+            w[j + 16u] = p1 + m;
+        }
+    }
+}
 #endif
 
 // --- BF16, F16 and F32 rows (16-byte aligned here). ---
@@ -533,6 +589,8 @@ void glm53_decode(uint ty, uint64_t row, uint t, out float w[32]) {
     else if (ty == GLM53_IQ2_XS) glm53_decode_iq2_xs(row, t, w);
     else if (ty == GLM53_IQ3_XXS) glm53_decode_iq3_xxs(row, t, w);
     else if (ty == GLM53_IQ1_S) glm53_decode_iq1_s(row, t, w);
+    else if (ty == GLM53_IQ1_M) glm53_decode_iq1_m(row, t, w);
+    else if (ty == GLM53_Q5_1) glm53_decode_q5_1(row, t, w);
     else if (ty == GLM53_IQ4_XS) glm53_decode_iq4_xs(row, t, w);
 #endif
     else if (ty == GLM53_Q2_K) glm53_decode_q2_k(row, t, w);

@@ -48,7 +48,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                 let v = half::f16::from_f32(rng.gen_range(-0.1..0.1));
                 blk.copy_from_slice(&v.to_bits().to_le_bytes());
             }
-            GgmlType::I32 => unreachable!(),
+            GgmlType::I32 | GgmlType::Q5_1 | GgmlType::Iq1M => unreachable!(),
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
                 for b in &mut blk[..4] {

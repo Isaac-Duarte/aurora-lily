@@ -430,3 +430,61 @@ fn inkling2_quant_types_row_bytes_and_values() {
     assert_eq!(out[0], 1.5);
     assert_eq!(out[8], 6.0);
 }
+
+#[test]
+fn q5_1_and_iq1_m_dequant_and_row_bytes() {
+    assert_eq!(GgmlType::from_id(7).unwrap(), GgmlType::Q5_1);
+    assert_eq!(GgmlType::from_id(29).unwrap(), GgmlType::Iq1M);
+    assert_eq!(GgmlType::Q5_1.row_bytes(2048).unwrap(), 1536);
+    assert_eq!(GgmlType::Iq1M.row_bytes(2048).unwrap(), 448);
+
+    // Q5_1: d=0.5, m=-1.25, qh sets bit 0 (val 0 hi-bit=1) and bit 17 (val 17 hi-bit=1),
+    // qs[0] = 0x35 (lo=5 -> 5+16=21, hi=3 -> 3+0=3), qs[1] = 0xA2 (lo=2 -> 2, hi=10 -> 10+16=26).
+    let mut q51 = vec![0u8; 24];
+    q51[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+    q51[2..4].copy_from_slice(&half::f16::from_f32(-1.25).to_bits().to_le_bytes());
+    let qh: u32 = (1u32 << 0) | (1u32 << 17);
+    q51[4..8].copy_from_slice(&qh.to_le_bytes());
+    q51[8] = 0x35;
+    q51[9] = 0xA2;
+    let mut out32 = vec![0.0f32; 32];
+    dequantize(GgmlType::Q5_1, &q51, &mut out32).unwrap();
+    assert_eq!(out32[0], 21.0 * 0.5 - 1.25);
+    assert_eq!(out32[16], 3.0 * 0.5 - 1.25);
+    assert_eq!(out32[1], 2.0 * 0.5 - 1.25);
+    assert_eq!(out32[17], 26.0 * 0.5 - 1.25);
+
+    // IQ1_M: 56 bytes = 32 qs + 16 qh + 8 scales (4 u16s).
+    // Pack f16 d = 1.0 (0x3C00) into the top 4 bits of sc[0..4], with 3-bit scales
+    // sc[0] low 12 bits = (s0=2) | (s1=5 << 3) | (s2=0 << 6) | (s3=7 << 9).
+    let mut iq1m = vec![0u8; 56];
+    let d_bits = half::f16::from_f32(1.0).to_bits();
+    let sc0 = 2u16 | (5u16 << 3) | (7u16 << 9) | ((d_bits & 0xf) << 12);
+    let sc1 = ((d_bits >> 4) & 0xf) << 12;
+    let sc2 = ((d_bits >> 8) & 0xf) << 12;
+    let sc3 = ((d_bits >> 12) & 0xf) << 12;
+    for (i, sc) in [sc0, sc1, sc2, sc3].into_iter().enumerate() {
+        iq1m[48 + 2 * i..48 + 2 * i + 2].copy_from_slice(&sc.to_le_bytes());
+    }
+    // Block 0, sub-pair 0 (values 0..16): qs[0]=0x23, qs[1]=0x45, qh[0] = (0b1_011) | (0b0_101 << 4).
+    // Grid 0: idx = 0x23 | (3 << 8) = 0x323, delta = -0.125 (bit 3 of lo nibble = 1), dl = 1.0 * (2*2 + 1) = 5.0.
+    // Grid 1: idx = 0x45 | (5 << 8) = 0x545, delta = +0.125 (bit 3 of hi nibble = 0), dl = 5.0.
+    iq1m[0] = 0x23;
+    iq1m[1] = 0x45;
+    iq1m[32] = 0x0b | (0x05 << 4);
+    let mut out256 = vec![0.0f32; 256];
+    dequantize(GgmlType::Iq1M, &iq1m, &mut out256).unwrap();
+    let grid0 = crate::gguf_tables::IQ1S_GRID[0x323];
+    let grid1 = crate::gguf_tables::IQ1S_GRID[0x545];
+    for j in 0..8 {
+        let g0 = (((grid0 >> (8 * j)) & 0xff) as u8 as i8) as f32;
+        let g1 = (((grid1 >> (8 * j)) & 0xff) as u8 as i8) as f32;
+        assert_eq!(out256[j].to_bits(), (5.0f32 * (g0 - 0.125)).to_bits(), "val {j}");
+        assert_eq!(
+            out256[8 + j].to_bits(),
+            (5.0f32 * (g1 + 0.125)).to_bits(),
+            "val {}",
+            8 + j
+        );
+    }
+}

@@ -96,8 +96,9 @@ pub enum MslVersion {
 /// Largest `params` slice any dispatch passes.
 const MAX_KERNEL_PARAMS: usize = 16;
 
-/// The arguments of a dispatch (Metal allows 31; the kernels use at most
-/// 20): what the push constants hold beside the grid.
+/// The arguments of a dispatch (Metal allows 31; the kernels use up to
+/// 30, e.g. `gemv_cmat_bf16_sets_x3`): what the push constants hold beside
+/// the grid.
 const MAX_BUFFER_BINDINGS: usize = 30;
 
 /// Alignment of every inline param and address table in the arena.
@@ -110,6 +111,180 @@ const ARENA_CHUNK: usize = 1 << 20;
 /// reserved word (zero), and the arguments.
 const PUSH_HEADER: usize = 16;
 const PUSH_BYTES: u32 = (PUSH_HEADER + 8 * MAX_BUFFER_BINDINGS) as u32;
+
+/// Total size of the static IQ lookup-table buffer uploaded once per device
+/// (`glm53_quant.glsl`, `GLM53_LUT_*` offsets).
+const IQ_LUTS_BYTES: usize = 45_056;
+
+/// Static read-only GPU buffer holding ggml's IQ lookup tables, owned by
+/// [`Dev`] and passed to shaders via specialization constants 3 and 4
+/// (`LILY_IQ_LUTS_LO` / `LILY_IQ_LUTS_HI` in `common.glsl`).
+struct IqLuts {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// 16-byte-aligned device address of the packed IQ lookup tables.
+    address: u64,
+}
+
+impl IqLuts {
+    /// Allocates and uploads the static IQ lookup tables on `device`. Adds up
+    /// to 16 bytes of leading padding so `address` is guaranteed 16-byte
+    /// aligned even on Vulkan implementations whose minimum buffer device
+    /// address alignment is below 16 bytes.
+    unsafe fn new(device: &ash::Device, memory_type: u32) -> Result<Self> {
+        let alloc_size = (IQ_LUTS_BYTES + 16) as u64;
+        // SAFETY: plain Vulkan calls; every error path cleans up handles made so far.
+        unsafe {
+            let buffer = device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(alloc_size)
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .context("creating IQ LUT buffer")?;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let memory = match device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type)
+                    .push_next(&mut flags),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    bail!("allocating {alloc_size}-byte IQ LUT buffer: {e}");
+                }
+            };
+            if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+                bail!("binding IQ LUT buffer memory: {e}");
+            }
+            let raw_addr = device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+            );
+            let align_pad = ((16 - (raw_addr % 16)) % 16) as usize;
+            let address = raw_addr + align_pad as u64;
+            debug_assert!(address.is_multiple_of(16));
+            let ptr = match device.map_memory(
+                memory,
+                0,
+                alloc_size,
+                vk::MemoryMapFlags::empty(),
+            ) {
+                Ok(ptr) => ptr.cast::<u8>(),
+                Err(e) => {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                    bail!("mapping IQ LUT buffer memory: {e}");
+                }
+            };
+            let lut_bytes = build_iq_luts();
+            std::ptr::copy_nonoverlapping(
+                lut_bytes.as_ptr(),
+                ptr.add(align_pad),
+                lut_bytes.len(),
+            );
+            device.unmap_memory(memory);
+            Ok(Self { buffer, memory, address })
+        }
+    }
+}
+
+/// Packs ggml's IQ lookup tables at the fixed 16-byte-aligned offsets expected
+/// by `src/kernels/vulkan/glm53_quant.glsl`.
+fn build_iq_luts() -> Vec<u8> {
+    let mut out = Vec::with_capacity(IQ_LUTS_BYTES);
+    // 0..2048: IQ2_XXS grid (512 x u32).
+    for &entry in &crate::gguf::IQ2XXS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 2048);
+    // 2048..6144: IQ2_XXS f16 grid (256 x uvec4: value p in low f16, p+4 in high f16).
+    for &entry in &crate::gguf::IQ2XXS_GRID {
+        let bytes = entry.to_le_bytes();
+        for p in 0..4 {
+            let lo = half::f16::from_f32(f32::from(bytes[p])).to_bits() as u32;
+            let hi = half::f16::from_f32(f32::from(bytes[p + 4])).to_bits() as u32;
+            out.extend_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), 6144);
+    // 6144..8192: IQ2_XXS f16 sign masks (128 x uvec4).
+    for &signs in &crate::gguf::KSIGNS_IQ2XS {
+        for p in 0..4 {
+            let lo = if (signs >> p) & 1 != 0 { 0x8000u32 } else { 0 };
+            let hi = if (signs >> (p + 4)) & 1 != 0 { 0x8000u32 } else { 0 };
+            out.extend_from_slice(&(lo | (hi << 16)).to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), 8192);
+    // 8192..12288: IQ2_XS grid (1024 x u32).
+    for &entry in &crate::gguf_tables::IQ2XS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 12288);
+    // 12288..20480: IQ2_S grid (2048 x u32).
+    for &entry in &crate::gguf::IQ2S_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 20480);
+    // 20480..21504: IQ3_XXS grid (256 x u32).
+    for &entry in &crate::gguf_tables::IQ3XXS_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 21504);
+    // 21504..37888: IQ1_S grid (4096 x u32).
+    for &entry in &crate::gguf_tables::IQ1S_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 37888);
+    // 37888..41984: packed 2-bit signed ternary IQ1_S grid (1024 x u32).
+    for pair in crate::gguf_tables::IQ1S_GRID.chunks_exact(2) {
+        let pack16 = |entry: u64| -> u32 {
+            let mut bits = 0u32;
+            for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                bits |= u32::from(b & 3) << (2 * k);
+            }
+            bits
+        };
+        let word = pack16(pair[0]) | (pack16(pair[1]) << 16);
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 41984);
+    fn push_iq2_packed(out: &mut Vec<u8>, grid: &[u64]) {
+        for pair in grid.chunks_exact(2) {
+            let mut word = 0u32;
+            for (h, &entry) in pair.iter().enumerate() {
+                for (k, b) in entry.to_le_bytes().into_iter().enumerate() {
+                    debug_assert!(matches!(b, 8 | 25 | 43));
+                    let code: u32 = match b {
+                        8 => 0,
+                        25 => 1,
+                        _ => 2,
+                    };
+                    word |= code << (16 * h + 2 * k);
+                }
+            }
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    // 41984..44032: packed 2-bit IQ2_S grid (512 x u32).
+    push_iq2_packed(&mut out, &crate::gguf::IQ2S_GRID);
+    debug_assert_eq!(out.len(), 44032);
+    // 44032..45056: packed 2-bit IQ2_XS grid (256 x u32).
+    push_iq2_packed(&mut out, &crate::gguf_tables::IQ2XS_GRID);
+    debug_assert_eq!(out.len(), IQ_LUTS_BYTES);
+    out
+}
 
 /// Dispatches per command buffer of a serial and of a concurrent pass
 /// (`LILY_VK_BATCH` sets both), and command buffers in flight
@@ -486,6 +661,8 @@ struct Dev {
     calibrated: Option<ash::khr::calibrated_timestamps::Device>,
     /// `limits.maxComputeWorkGroupInvocations` (capped by `maxComputeWorkGroupSize[0]`).
     max_workgroup_invocations: usize,
+    /// Static read-only GPU buffer holding ggml's IQ lookup tables.
+    iq_luts: IqLuts,
 }
 
 /// How the device imports host memory.
@@ -548,6 +725,10 @@ impl Drop for Dev {
                 for &module in modules.values() {
                     self.device.destroy_shader_module(module, None);
                 }
+            }
+            if !self.queue_unconfirmed.load(Ordering::Acquire) {
+                self.device.destroy_buffer(self.iq_luts.buffer, None);
+                self.device.free_memory(self.iq_luts.memory, None);
             }
             self.device.destroy_semaphore(self.completed, None);
             self.device.destroy_pipeline_layout(self.layout, None);
@@ -914,6 +1095,17 @@ impl Dev {
                  for the 32 lily's kernels are written for"
             );
 
+            let iq_luts = match IqLuts::new(&device, memory_type) {
+                Ok(luts) => luts,
+                Err(e) => {
+                    device.destroy_semaphore(completed, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                    return Err(e);
+                }
+            };
+
             Ok(Arc::new(Self {
                 _entry: entry,
                 instance,
@@ -942,6 +1134,7 @@ impl Dev {
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
+                iq_luts,
             }))
         }
     }
@@ -1012,10 +1205,17 @@ impl Dev {
         }
         let started = Instant::now();
         let module = self.module(name)?;
-        let entries = [0u32, 1, 2].map(|i| {
+        let entries = [0u32, 1, 2, 3, 4].map(|i| {
             vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4)
         });
-        let data: Vec<u8> = local.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let spec = [
+            local[0],
+            local[1],
+            local[2],
+            self.iq_luts.address as u32,
+            (self.iq_luts.address >> 32) as u32,
+        ];
+        let data: Vec<u8> = spec.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let specialization =
             vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let mut width =

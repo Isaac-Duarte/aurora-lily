@@ -95,8 +95,8 @@ https://github.com/antirez/ds4
   lily serves GLM 5.3 Flash from ds4's published GGUF and follows ds4's
   implementation of the model: the graph (src/glm53/), the GGUF block
   formats and their value formulas including the IQ2_XXS grid and sign
-  tables (src/gguf.rs, src/kernels/vulkan/glm53_quant.glsl,
-  glm53_iq2xxs_grid.glsl), and these kernels in
+  tables (src/gguf.rs, src/vulkan.rs, src/kernels/vulkan/glm53_quant.glsl),
+  and these kernels in
   src/kernels/vulkan/glm53.comp, ported from ds4's Metal sources:
 
     glm53_kda_decode, glm53_kda_prefill_prepare / _recurrence / _output
@@ -212,8 +212,8 @@ https://github.com/ggml-org/llama.cpp
   common/speculative.cpp), the tokenizer's pre-tokenization
   (src/gemma4/tokenizer.rs), and ggml's GGUF block formats Q4_0, Q5_K, Q6_K,
   IQ4_NL and IQ2_S with their value formulas, the IQ4_NL values and the
-  IQ2_S grid (src/gguf.rs, src/kernels/vulkan/glm53_quant.glsl,
-  glm53_iq2s_grid.glsl, from ggml/src/ggml-quants.c and ggml-common.h).
+  IQ2_S grid (src/gguf.rs, src/vulkan.rs, src/kernels/vulkan/glm53_quant.glsl,
+  from ggml/src/ggml-quants.c and ggml-common.h).
   tools/reference/gemma4/gguf_dequant_golden.c and llama_score.c link
   ggml and llama.cpp to compute reference values.
 

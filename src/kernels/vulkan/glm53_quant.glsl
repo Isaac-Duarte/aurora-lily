@@ -119,12 +119,37 @@ void glm53_decode_q2_k(uint64_t row, uint t, out float w[32]) {
     }
 }
 
+// Byte offsets into the device's static read-only IQ lookup-table buffer
+// (`lily_iq_luts()`, uploaded once in src/vulkan.rs, 16-byte aligned). Storing
+// these tables in GPU memory rather than GLSL global array initializers
+// prevents `glslc -O` (`private-to-local`) from lowering each table into a
+// Function-scope copy (`OpVariable ... Function` + `OpStore`), which causes
+// 2-8 KB/thread of scratch-memory spills on Mesa AGX1 (M1).
+#define GLM53_LUT_IQ2XXS_GRID    0u      // 512 x u32   (2048 B)
+#define GLM53_LUT_IQ2XXS_GRID_H  2048u   // 256 x uvec4 (4096 B)
+#define GLM53_LUT_IQ2XXS_SIGNS_H 6144u   // 128 x uvec4 (2048 B)
+#define GLM53_LUT_IQ2XS_GRID     8192u   // 1024 x u32  (4096 B)
+#define GLM53_LUT_IQ2S_GRID      12288u  // 2048 x u32  (8192 B)
+#define GLM53_LUT_IQ3XXS_GRID    20480u  // 256 x u32   (1024 B)
+#define GLM53_LUT_IQ1S_GRID      21504u  // 4096 x u32  (16384 B)
+#define GLM53_LUT_IQ1S_GRID_P    37888u  // 1024 x u32  (4096 B)
+#define GLM53_LUT_IQ2S_GRID_P    41984u  // 512 x u32   (2048 B)
+#define GLM53_LUT_IQ2XS_GRID_P   44032u  // 256 x u32   (1024 B)
+
+#define glm53_iq2xxs_grid    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID).v)
+#define glm53_iq2xxs_grid_h  (RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID_H).v)
+#define glm53_iq2xxs_signs_h (RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_SIGNS_H).v)
+#define glm53_iq2xs_grid     (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XS_GRID).v)
+#define glm53_iq2s_grid      (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2S_GRID).v)
+#define glm53_iq3xxs_grid    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ3XXS_GRID).v)
+#define glm53_iq1s_grid      (RO_U32(lily_iq_luts() + GLM53_LUT_IQ1S_GRID).v)
+#define glm53_iq1s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ1S_GRID_P).v)
+#define glm53_iq2s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2S_GRID_P).v)
+#define glm53_iq2xs_grid_p   (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XS_GRID_P).v)
+
 // --- IQ2_XXS: f16 d, then per 32 values two words: four grid indices and
 // four 7-bit sign indices plus a 4-bit scale (66-byte blocks, 2-byte
 // aligned). The sign byte of index s is s with an even-parity eighth bit. ---
-uint glm53_iq2xxs_grid[512] = uint[512](
-#include "glm53_iq2xxs_grid.glsl"
-);
 
 void glm53_decode_iq2_xxs(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 66u;
@@ -273,9 +298,6 @@ void glm53_decode_q6_k(uint64_t row, uint t, out float w[32]) {
 // t / 8, group ib = t % 8: values 8 l + j (l < 4) are grid vector qs[4 ib +
 // l] | ((qh[ib] << (8 - 2 l)) & 0x300) times d (0.5 + scale nibble l / 2)
 // / 4, negated by bit j of sign byte 4 ib + l. ---
-uint glm53_iq2s_grid[2048] = uint[2048](
-#include "glm53_iq2s_grid.glsl"
-);
 
 void glm53_decode_iq2_s(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 82u;
@@ -395,9 +417,6 @@ void glm53_decode_iq4_xs(uint64_t row, uint t, out float w[32]) {
 }
 
 // --- IQ2_XS: f16 d, 32 u16 grid+sign words, 8 scale bytes (74-byte blocks). ---
-uint glm53_iq2xs_grid[1024] = uint[1024](
-#include "glm53_iq2xs_grid.glsl"
-);
 
 void glm53_decode_iq2_xs(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 74u;
@@ -422,9 +441,6 @@ void glm53_decode_iq2_xs(uint64_t row, uint t, out float w[32]) {
 }
 
 // --- IQ3_XXS: f16 d, 64 grid bytes, 32 scale+sign bytes (98-byte blocks). ---
-uint glm53_iq3xxs_grid[256] = uint[256](
-#include "glm53_iq3xxs_grid.glsl"
-);
 
 void glm53_decode_iq3_xxs(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 98u;
@@ -448,10 +464,6 @@ void glm53_decode_iq3_xxs(uint64_t row, uint t, out float w[32]) {
 }
 
 // --- IQ1_S: f16 d, 32 low grid bytes, 8 u16 high+scale+delta words (50-byte blocks). ---
-uint glm53_iq1s_grid[4096] = uint[4096](
-#include "glm53_iq1s_grid.glsl"
-);
-
 void glm53_decode_iq1_s(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 50u;
     const uint ib = t & 7u;
@@ -462,10 +474,9 @@ void glm53_decode_iq1_s(uint64_t row, uint t, out float w[32]) {
     const uint qs = uint(U16(b + 2u).v[2u * ib]) | (uint(U16(b + 2u).v[2u * ib + 1u]) << 16u);
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
-        const uint lo = glm53_iq1s_grid[2u * idx];
-        const uint hi = glm53_iq1s_grid[2u * idx + 1u];
+        const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            const int g = bitfieldExtract(int(k < 4u ? lo : hi), int(8u * (k & 3u)), 8);
+            const int g = bitfieldExtract(int(p16), int(2u * k), 2);
             w[8u * l + k] = dl * (float(g) + delta);
         }
     }
@@ -551,15 +562,8 @@ float glm53_task_dot(in float w[32], uint64_t x) {
 // adds (`precise`). The products round in another order than
 // glm53_decode + glm53_task_dot; the decoded values are the same.
 // ---------------------------------------------------------------------------
-// A dynamically indexed table must be a plain global with an initializer
-// (the compiler then reads it from the shader's constant data); a `const`
-// array is copied to per-thread scratch first.
-uvec4 glm53_iq2xxs_grid_h[256] = uvec4[256](
-#include "glm53_iq2xxs_grid_h.glsl"
-);
-uvec4 glm53_iq2xxs_signs_h[128] = uvec4[128](
-#include "glm53_iq2xxs_signs_h.glsl"
-);
+// IQ2_XXS f16 grid and sign tables live in `lily_iq_luts()` (see
+// GLM53_LUT_IQ2XXS_GRID_H / GLM53_LUT_IQ2XXS_SIGNS_H above).
 
 #ifndef GLM53_NO_IQ2_XXS_DOT
 // The block scale of an IQ2_XXS task, 0.125 d (2 s + 1), pinned.

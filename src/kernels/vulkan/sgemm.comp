@@ -324,19 +324,9 @@ uint64_t sg_y_row(uint i) {
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgU16x2 { u16vec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgU16x4 { u16vec4 v[]; };
 
-#if defined(KERNEL_sgemm_moe_iq2_s)
-uint sg_iq2s_grid_p[512] = uint[512](
-#include "glm53_iq2s_grid_p.glsl"
-);
-#elif defined(KERNEL_sgemm_moe_iq2_xs)
-uint sg_iq2xs_grid_p[256] = uint[256](
-#include "glm53_iq2xs_grid_p.glsl"
-);
-#elif defined(KERNEL_sgemm_moe_iq1_s)
-uint sg_iq1s_grid_p[1024] = uint[1024](
-#include "glm53_iq1s_grid_p.glsl"
-);
-#endif
+#define sg_iq2s_grid_p glm53_iq2s_grid_p
+#define sg_iq2xs_grid_p glm53_iq2xs_grid_p
+#define sg_iq1s_grid_p glm53_iq1s_grid_p
 
 #if defined(KERNEL_sgemm_moe_iq2_s) || defined(KERNEL_sgemm_moe_iq2_xs)
 uint16_t sg_iq2_mag_h(uint c) {

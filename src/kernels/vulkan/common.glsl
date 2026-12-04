@@ -19,6 +19,17 @@
 // The threadgroup size of the dispatch (Metal's threadsPerThreadgroup).
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+// Static device address of the context's read-only IQ lookup-table buffer
+// (uploaded once in src/vulkan.rs, 16-byte aligned). Passed as specialization
+// constants so IQ quant decoders read tables from GPU memory without consuming
+// a push-constant slot or lowering global array initializers to Function-scope
+// stack copies under `glslc -O`.
+layout(constant_id = 3) const uint LILY_IQ_LUTS_LO = 0u;
+layout(constant_id = 4) const uint LILY_IQ_LUTS_HI = 0u;
+uint64_t lily_iq_luts() {
+    return uint64_t(LILY_IQ_LUTS_LO) | (uint64_t(LILY_IQ_LUTS_HI) << 32u);
+}
+
 // `precise` and glslang: glslang follows a precise value back through every
 // object it depends on, and it takes all buffer_reference accesses
 // (`F32(a).v[i]`, `U16(b).v[j]`, ...) for one object. So a precise value
@@ -47,8 +58,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) buffer BF16x2 { bf1
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer BF16x4 { bf16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RO_U32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32x2 { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RO_U32x4 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };

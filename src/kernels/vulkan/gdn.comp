@@ -23,7 +23,7 @@ float gate_activation(float gate, uint gate_act) {
 // One GDN decode step per value head with the gated RMSNorm of its output;
 // one threadgroup of DIM threads per head.
 #ifdef KERNEL_gdn_step_gated
-shared bfloat16_t raw[DIM];
+shared uint16_t raw[DIM];
 shared float norm_part[DIM / 32];
 shared float inv_rms;
 void main() {
@@ -31,11 +31,11 @@ void main() {
     uint vpk = arg_u32(12), gate_act = arg_u32(14);
     uint h = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    float o = gdn_step_body(BF16(arg(0)), BF16(arg(1)), BF16(arg(2)), BF16(arg(3)), BF16(arg(4)),
-                            F32(arg(5)), BF16(arg(6)), arg(7), scale, vpk, h, tid, sg, lane);
-    raw[tid] = bfloat16_t(o);
+    float o = gdn_step_body(U16(arg(0)), U16(arg(1)), U16(arg(2)), U16(arg(3)), U16(arg(4)),
+                            F32(arg(5)), U16(arg(6)), arg(7), scale, vpk, h, tid, sg, lane);
+    raw[tid] = bf16_bits(o);
     barrier();
-    float rv = float(raw[tid]);
+    float rv = bf16_value(raw[tid]);
     float ss = subgroupAdd(rv * rv);
     if (lane == 0) norm_part[sg] = ss;
     barrier();
@@ -45,9 +45,9 @@ void main() {
         inv_rms = inversesqrt(total / float(DIM) + eps);
     }
     barrier();
-    float gate = float(BF16(arg(8)).v[h * DIM + tid]);
+    float gate = bf16_value(U16(arg(8)).v[h * DIM + tid]);
     float act = gate_activation(gate, gate_act);
-    BF16(arg(10)).v[h * DIM + tid] = bfloat16_t(F32(arg(9)).v[tid] * rv * inv_rms * act);
+    U16(arg(10)).v[h * DIM + tid] = bf16_bits(F32(arg(9)).v[tid] * rv * inv_rms * act);
 }
 #endif
 
@@ -58,14 +58,14 @@ void main() {
     float scale = arg_f32(2);
     uint HK = arg_u32(3), H = arg_u32(4);
     uint hk = thread_position_in_grid.y, lane = thread_index_in_simdgroup;
-    BF16 row = BF16(arg(0) + 2 * (uint64_t(thread_position_in_grid.z) * ((2 * HK + H) * DIM)));
-    BF16 out_row = BF16(arg(1) + 2 * (uint64_t(thread_position_in_grid.z) * (2 * HK * DIM)));
+    U16 row = U16(arg(0) + 2 * (uint64_t(thread_position_in_grid.z) * ((2 * HK + H) * DIM)));
+    U16 out_row = U16(arg(1) + 2 * (uint64_t(thread_position_in_grid.z) * (2 * HK * DIM)));
     float qv[DIM / 32], kv[DIM / 32];
     float sq = 0.0, sk = 0.0;
     for (uint i = 0; i < DIM / 32; ++i) {
         uint d = lane + 32 * i;
-        qv[i] = float(row.v[hk * DIM + d]);
-        kv[i] = float(row.v[(HK + hk) * DIM + d]);
+        qv[i] = bf16_value(row.v[hk * DIM + d]);
+        kv[i] = bf16_value(row.v[(HK + hk) * DIM + d]);
         sq += qv[i] * qv[i];
         sk += kv[i] * kv[i];
     }
@@ -73,8 +73,8 @@ void main() {
     float inv_k = 1.0 / max(sqrt(subgroupAdd(sk)), 1e-12);
     for (uint i = 0; i < DIM / 32; ++i) {
         uint d = lane + 32 * i;
-        out_row.v[hk * DIM + d] = bfloat16_t(qv[i] * inv_q * scale);
-        out_row.v[(HK + hk) * DIM + d] = bfloat16_t(kv[i] * inv_k);
+        out_row.v[hk * DIM + d] = bf16_bits(qv[i] * inv_q * scale);
+        out_row.v[(HK + hk) * DIM + d] = bf16_bits(kv[i] * inv_k);
     }
 }
 #endif
@@ -83,42 +83,49 @@ void main() {
 #ifdef KERNEL_gdn_gates
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    BF16 a = BF16(arg(0)), b = BF16(arg(1)), dt_bias = BF16(arg(3));
+    U16 a = U16(arg(0)), b = U16(arg(1)), dt_bias = U16(arg(3));
     F32 a_log = F32(arg(2));
     uint H = arg_u32(6), gid = thread_position_in_grid.x;
     uint h = gid % H;
-    float x = float(a.v[gid]) + float(dt_bias.v[h]);
+    float x = bf16_value(a.v[gid]) + bf16_value(dt_bias.v[h]);
     float softplus = x > 20.0 ? x : log(1.0 + exp(x));
     F32(arg(4)).v[gid] = exp(-exp(a_log.v[h]) * softplus);
-    F32(arg(5)).v[gid] = 1.0 / (1.0 + exp(-float(b.v[gid])));
+    F32(arg(5)).v[gid] = 1.0 / (1.0 + exp(-bf16_value(b.v[gid])));
 }
 #endif
 
 // Register-resident prefill scan over tokens: a subgroup owns CS value
 // columns of one head's state (four in the shipped scan, two and one in the
-// comparison kernels), each lane NK rows of them. The Metal kernels hold a
-// column in scalars; here the lane's NK k and q values, and its CS columns
-// of a row, are one vector each, loaded and stored whole, with the Metal
-// arithmetic per column in its order.
+// comparison kernels), each lane NK rows of them.
 #if defined(KERNEL_gdn_prefill_regscan) || defined(KERNEL_gdn_prefill_regscan_c2) || defined(KERNEL_gdn_prefill_regscan_c1)
+vec4 gdn_load_bf4(uint64_t p) {
+    uvec2 u = U32x2(p).v[0];
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
 #if defined(KERNEL_gdn_prefill_regscan)
 #define CS 4
 #define COLS vec4
-#define COLS_TO_BF(o) bf16(o)
-#define COLS_BF16 BF16x4
+#define COLS_LOAD_BF(p) gdn_load_bf4(p)
+#define COLS_STORE_BF(p, o)                                                                          \
+    U32x2(p).v[0] = uvec2(uint(bf16_bits((o).x)) | (uint(bf16_bits((o).y)) << 16u),                  \
+                          uint(bf16_bits((o).z)) | (uint(bf16_bits((o).w)) << 16u))
 #define COLS_F32 F32x4
 #elif defined(KERNEL_gdn_prefill_regscan_c2)
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x2 { vec2 v[]; };
+vec2 gdn_load_bf2(uint64_t p) {
+    uint u = U32(p).v[0];
+    return uintBitsToFloat(uvec2(u << 16u, u & 0xffff0000u));
+}
 #define CS 2
 #define COLS vec2
-#define COLS_TO_BF(o) bf16vec2(bf16(o.x), bf16(o.y))
-#define COLS_BF16 BF16x2
+#define COLS_LOAD_BF(p) gdn_load_bf2(p)
+#define COLS_STORE_BF(p, o) U32(p).v[0] = uint(bf16_bits((o).x)) | (uint(bf16_bits((o).y)) << 16u)
 #define COLS_F32 F32x2
 #else
 #define CS 1
 #define COLS float
-#define COLS_TO_BF(o) bf16(o)
-#define COLS_BF16 BF16
+#define COLS_LOAD_BF(p) bf16_value(U16(p).v[0])
+#define COLS_STORE_BF(p, o) U16(p).v[0] = bf16_bits(o)
 #define COLS_F32 F32
 #endif
 void main() {
@@ -143,11 +150,11 @@ void main() {
     uint64_t o_row = arg(5) + 2 * (h * DIM + dv);
     uint64_t qk_step = 2 * uint64_t(2 * HK * DIM), v_step = 2 * uint64_t(C), o_step = 2 * uint64_t(H * DIM);
     for (uint t = 0; t < M; ++t) {
-        vec4 kh = vec4(BF16x4(k_row).v[0]);
-        vec4 qh = vec4(BF16x4(q_row).v[0]);
+        vec4 kh = gdn_load_bf4(k_row);
+        vec4 qh = gdn_load_bf4(q_row);
         float g = decay.v[t * H + h];
         float b = beta.v[t * H + h];
-        COLS v = COLS(COLS_BF16(v_row).v[0]);
+        COLS v = COLS_LOAD_BF(v_row);
         COLS kv = COLS(0.0);
         for (uint i = 0; i < NK; ++i) {
             s[i] *= g;
@@ -160,7 +167,7 @@ void main() {
             o += qh[i] * s[i];
         }
         o = subgroupAdd(o);
-        if (lane == 0) COLS_BF16(o_row).v[0] = COLS_TO_BF(o);
+        if (lane == 0) COLS_STORE_BF(o_row, o);
         if (t < mid_count) {
             COLS_F32 md = COLS_F32(arg(6) + 4 * (uint64_t(t) * H * (DIM * DIM)) + cell);
             for (uint i = 0; i < NK; ++i) md.v[i * (DIM / CS)] = s[i];
@@ -178,16 +185,17 @@ void main() {
 #ifdef KERNEL_conv1d_step_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    BF16 window = BF16(arg(0)), x = BF16(arg(1)), w = BF16(arg(2)), dst = BF16(arg(3));
+    U16 window = U16(arg(0)), x = U16(arg(1)), w = U16(arg(2)), dst = U16(arg(3));
     uint C = arg_u32(4), KD = arg_u32(5), c = thread_position_in_grid.x;
     uint taps = KD - 1;
     float acc = 0.0;
-    for (uint t = 0; t < taps; ++t) acc += float(window.v[c * taps + t]) * float(w.v[t * C + c]);
-    float xc = float(x.v[c]);
-    acc += xc * float(w.v[taps * C + c]);
-    dst.v[c] = bfloat16_t(acc / (1.0 + exp(-acc)));
+    for (uint t = 0; t < taps; ++t) acc += bf16_value(window.v[c * taps + t]) * bf16_value(w.v[t * C + c]);
+    uint16_t xc_bits = x.v[c];
+    float xc = bf16_value(xc_bits);
+    acc += xc * bf16_value(w.v[taps * C + c]);
+    dst.v[c] = bf16_bits(acc / (1.0 + exp(-acc)));
     for (uint t = 0; t + 1 < taps; ++t) window.v[c * taps + t] = window.v[c * taps + t + 1];
-    window.v[c * taps + taps - 1] = bfloat16_t(xc);  // exact: a bf16 value
+    window.v[c * taps + taps - 1] = xc_bits;  // exact: a bf16 value
 }
 #endif
 
@@ -196,13 +204,13 @@ void main() {
 #ifdef KERNEL_conv_window_rollback_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    BF16 win_in = BF16(arg(0)), win_out = BF16(arg(2));
+    U16 win_in = U16(arg(0)), win_out = U16(arg(2));
     uint C = arg_u32(3), S = arg_u32(4), n = arg_u32(5), c = thread_position_in_grid.x;
     for (uint s = 0; s < S; ++s) {
         uint i = n + s;  // index into win_in ++ x[0..n]
-        bfloat16_t value;
+        uint16_t value;
         if (i < S) value = win_in.v[c * S + i];
-        else value = BF16(arg(1) + 2 * (uint64_t(i - S) * C)).v[c];
+        else value = U16(arg(1) + 2 * (uint64_t(i - S) * C)).v[c];
         win_out.v[c * S + s] = value;
     }
 }
@@ -213,30 +221,25 @@ void main() {
 #define CONV_TILE 64  // must match CONV1D_PREFILL_TILE in kernels/gdn.rs
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    BF16 win_in = BF16(arg(0)), win_out = BF16(arg(1)), w = BF16(arg(3));
+    U16 win_in = U16(arg(0)), win_out = U16(arg(1)), w = U16(arg(3));
     uint64_t x = arg(2), dst = arg(4);
     uint C = arg_u32(5), KD = arg_u32(6), M = arg_u32(7);
     uint c = thread_position_in_grid.x;
     uint m0 = thread_position_in_grid.y * CONV_TILE;
     uint m1 = min(m0 + CONV_TILE, M);
     uint taps = KD - 1;
-    // The register window (KD <= 9) and the taps' weights. The loops over
-    // the taps run to the window's size with the tap count as a condition:
-    // a count known only at run time would leave the window an array in
-    // memory here, not registers. The weights are loaded once (the Metal
-    // kernel reloads them for every row).
     float win[8], wt[8];
     for (uint t = 0; t < 8; ++t) {
         win[t] = 0.0;
         wt[t] = 0.0;
         if (t < taps) {
             uint i = m0 + t;
-            if (i >= taps) win[t] = float(BF16(x + 2 * (uint64_t(i - taps) * C)).v[c]);
-            else win[t] = float(win_in.v[c * taps + i]);
-            wt[t] = float(w.v[t * C + c]);
+            if (i >= taps) win[t] = bf16_value(U16(x + 2 * (uint64_t(i - taps) * C)).v[c]);
+            else win[t] = bf16_value(win_in.v[c * taps + i]);
+            wt[t] = bf16_value(w.v[t * C + c]);
         }
     }
-    float w_x = float(w.v[taps * C + c]);
+    float w_x = bf16_value(w.v[taps * C + c]);
     uint64_t row = 2 * (uint64_t(m0) * C);
     for (uint m = m0; m < m1; ++m) {
         // Bit-identical to the serial kernel of the unit tests.
@@ -244,10 +247,10 @@ void main() {
         for (uint t = 0; t < 8; ++t) {
             if (t < taps) acc += win[t] * wt[t];
         }
-        float xc = float(BF16(x + row).v[c]);
+        float xc = bf16_value(U16(x + row).v[c]);
         acc += xc * w_x;
         precise float y = acc / (1.0 + exp(-acc));
-        BF16(dst + row).v[c] = bfloat16_t(y);
+        U16(dst + row).v[c] = bf16_bits(y);
         for (uint t = 0; t < 7; ++t) {
             if (t + 1 < taps) win[t] = win[t + 1];
         }
@@ -259,7 +262,7 @@ void main() {
     // The final tile writes the post-chunk window.
     if (m1 == M) {
         for (uint t = 0; t < 8; ++t) {
-            if (t < taps) win_out.v[c * taps + t] = bfloat16_t(win[t]);  // exact: bf16 values
+            if (t < taps) win_out.v[c * taps + t] = bf16_bits(win[t]);  // exact: bf16 values
         }
     }
 }
@@ -271,7 +274,7 @@ void main() {
 shared float partial[TG / 32];
 shared float inv_rms;
 void main() {
-    BF16 x = BF16(arg(0)), gate = BF16(arg(1)), dst = BF16(arg(3));
+    U16 x = U16(arg(0)), gate = U16(arg(1)), dst = U16(arg(3));
     F32 w = F32(arg(2));
     uint D = arg_u32(4), gate_act = arg_u32(6);
     float eps = arg_f32(5);
@@ -280,7 +283,7 @@ void main() {
 
     float acc = 0.0;
     for (uint i = tid; i < D; i += TG) {
-        float v = float(x.v[row * D + i]);
+        float v = bf16_value(x.v[row * D + i]);
         acc += v * v;
     }
     acc = subgroupAdd(acc);
@@ -293,9 +296,9 @@ void main() {
     }
     barrier();
     for (uint i = tid; i < D; i += TG) {
-        float g = float(gate.v[row * D + i]);
+        float g = bf16_value(gate.v[row * D + i]);
         float s = gate_activation(g, gate_act);
-        dst.v[row * D + i] = bfloat16_t(w.v[i] * float(x.v[row * D + i]) * inv_rms * s);
+        dst.v[row * D + i] = bf16_bits(w.v[i] * bf16_value(x.v[row * D + i]) * inv_rms * s);
     }
 }
 #endif

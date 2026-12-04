@@ -183,7 +183,7 @@ fn shapes_the_kernels_do_not_take_are_refused() {
     ] {
         assert!(
             err(&with(&k(key), Value::U32(v)))
-                .contains("supported Qwen3.8-Flash-Next shape"),
+                .contains("supported Qwen3.8-Flash-Next or Qwen4-35B-A3B shape"),
             "{key}"
         );
     }
@@ -475,4 +475,397 @@ fn compression_ratios_and_rope_scaling_the_graph_does_not_take_are_refused() {
         Value::Array([11, 11, 10, 0].map(Value::U64).to_vec()),
     );
     config_from_metadata(&ok, 768).unwrap();
+}
+
+fn qwen4_35b_meta() -> BTreeMap<String, Value> {
+    let mut m = BTreeMap::new();
+    m.insert("general.architecture".to_string(), Value::Str(ARCH.into()));
+    for (key, v) in [
+        ("block_count", 41u64),
+        ("nextn_predict_layers", 1),
+        ("context_length", 262144),
+        ("embedding_length", 2048),
+        ("vocab_size", 248320),
+        ("attention.head_count", 16),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 256),
+        ("attention.value_length", 256),
+        ("attention.indexer.head_count", 4),
+        ("attention.indexer.key_length", 128),
+        ("attention.indexer.top_k", 2048),
+        ("expert_count", 256),
+        ("expert_used_count", 8),
+        ("expert_feed_forward_length", 512),
+        ("expert_shared_feed_forward_length", 512),
+        ("ssm.conv_kernel", 4),
+        ("ssm.state_size", 128),
+        ("ssm.group_count", 16),
+        ("ssm.time_step_rank", 32),
+        ("ssm.inner_size", 4096),
+        ("full_attention_interval", 4),
+        ("hyper_connection.count", 4),
+        ("hyper_connection.low_rank", 256),
+        ("rope.dimension_count", 64),
+        ("ple.ngram_size", 3),
+        ("ple.heads_per_ngram", 8),
+        ("ple.conv_kernel", 4),
+        ("ple.eos_token_id", 248044),
+        ("embedding_length_per_layer_input", 128),
+    ] {
+        m.insert(format!("{ARCH}.{key}"), Value::U32(v as u32));
+    }
+    m.insert(format!("{ARCH}.rope.freq_base"), Value::F32(1e7));
+    m.insert(format!("{ARCH}.attention.layer_norm_rms_epsilon"), Value::F32(1e-6));
+    let arr = |v: &[u64]| Value::Array(v.iter().map(|&x| Value::U64(x)).collect());
+    let ratios: Vec<u64> =
+        (0..41).map(|i| if i == 40 || i % 4 == 3 { 4 } else { 0 }).collect();
+    m.insert(format!("{ARCH}.attention.compress_ratios"), arr(&ratios));
+    m.insert(format!("{ARCH}.ple.layers"), arr(&[1]));
+    m.insert(
+        format!("{ARCH}.ple.layer_multipliers"),
+        arr(&[23703573157769, 20109073645365, 8052911324071]),
+    );
+    let sizes = [10_000_019u64; 16];
+    let mut offsets = vec![0u64];
+    for s in &sizes[..15] {
+        offsets.push(offsets.last().unwrap() + s);
+    }
+    m.insert(format!("{ARCH}.ple.head_vocab_sizes"), arr(&sizes));
+    m.insert(format!("{ARCH}.ple.head_offsets"), arr(&offsets));
+    m.insert("tokenizer.ggml.eos_token_id".to_string(), Value::U32(248046));
+    m.insert("tokenizer.ggml.padding_token_id".to_string(), Value::U32(248044));
+    m
+}
+
+/// Qwen4-35B-A3B metadata (Unsloth GGUF layout: 40 trunk + 1 MTP, H=2048,
+/// E=256, k=8, F=512, nq=16, n_v=32, hc_lr=256, ple_head_dim=128, no
+/// `ple.row_count` key) and merged GGUF tensors across all four RAM tiers.
+#[test]
+fn qwen4_35b_a3b_header_and_merged_tensors_pass() {
+    use GgmlType::*;
+    let m = qwen4_35b_meta();
+
+    let c = config_from_metadata(&m, 512).unwrap();
+    assert_eq!(c.num_hidden_layers, 40);
+    assert_eq!(c.hidden_size, 2048);
+    assert_eq!(c.num_experts, 256);
+    assert_eq!(c.num_experts_per_tok, 8);
+    assert_eq!(c.moe_intermediate_size, 512);
+    assert_eq!(c.hc_lowrank, 256);
+    assert_eq!(
+        c.ple.as_ref().map(|p| (p.embed_dim, p.head_dim(), p.padded_vocab_size)),
+        Some((2048, 128, 16 * 10_000_019))
+    );
+
+    // Build merged-tensor tables for all four RAM tiers (16 / 32 / 64 / 128 GB).
+    for (embed_ty, dense_ty, gu_ty, down_ty) in [
+        (Q4K, Q4K, Iq1M, Iq2Xxs),   // 16 GB UD-IQ1_M
+        (Iq4Nl, Q5K, Iq4Nl, Iq4Nl), // 32 GB UD-IQ4_NL
+        (Q6K, Q6K, Q6K, Q6K),       // 64 GB UD-Q6_K_XL
+        (Bf16, Bf16, Q8_0, Q8_0),   // 128 GB UD-Q8_K_XL
+    ] {
+        let mut t = BTreeMap::new();
+        let mut put = |name: String, ty: GgmlType, dims: &[usize]| {
+            t.insert(name, (ty, dims.iter().map(|&d| d as u64).collect()));
+        };
+        let (h, wide, v, e, f, fs) = (2048, 8192, 248320, 256, 512, 512);
+        let (nq, nkv, hd, lr, hc_c) = (16, 2, 256, 256, 4);
+        put("token_embd.weight".into(), embed_ty, &[h, v]);
+        put("output_norm.weight".into(), F32, &[h]);
+        put("output.weight".into(), dense_ty, &[h, v]);
+        let hc = |put: &mut dyn FnMut(String, GgmlType, &[usize]),
+                  p: &str,
+                  inject: bool| {
+            put(format!("{p}_norm.weight"), F32, &[wide]);
+            put(format!("{p}_up.weight"), dense_ty, &[lr, wide]);
+            if inject {
+                put(format!("{p}_down_inject.weight"), dense_ty, &[wide, lr + hc_c]);
+            } else {
+                put(format!("{p}_down.weight"), dense_ty, &[wide, lr]);
+            }
+        };
+        hc(&mut put, "output_hc", false);
+        for l in 0..=40 {
+            let b = format!("blk.{l}.");
+            hc(&mut put, &format!("{b}hc_attn"), true);
+            hc(&mut put, &format!("{b}hc_ffn"), true);
+            if l == 40 || l % 4 == 3 {
+                put(format!("{b}attn_q.weight"), dense_ty, &[h, 2 * nq * hd]);
+                put(format!("{b}attn_k.weight"), dense_ty, &[h, nkv * hd]);
+                put(format!("{b}attn_v.weight"), dense_ty, &[h, nkv * hd]);
+                put(format!("{b}attn_output.weight"), dense_ty, &[nq * hd, h]);
+                put(format!("{b}attn_q_norm.weight"), F32, &[hd]);
+                put(format!("{b}attn_k_norm.weight"), F32, &[hd]);
+                put(format!("{b}indexer.q_proj.weight"), dense_ty, &[h, 4 * 128]);
+                put(format!("{b}indexer.k_proj.weight"), dense_ty, &[h, 128]);
+                put(format!("{b}indexer.q_norm.weight"), F32, &[128]);
+                put(format!("{b}indexer.k_norm.weight"), F32, &[128]);
+            } else {
+                // Merged attn_qkv_gate + merged ssm_beta_alpha (quantized Q8_0).
+                put(format!("{b}attn_qkv_gate.weight"), dense_ty, &[h, 8192 + 4096]);
+                put(format!("{b}ssm_out.weight"), dense_ty, &[4096, h]);
+                put(format!("{b}ssm_beta_alpha.weight"), Q8_0, &[h, 64]);
+                put(format!("{b}ssm_a"), F32, &[32]);
+                put(format!("{b}ssm_dt.bias"), F32, &[32]);
+                put(format!("{b}ssm_conv1d.weight"), F32, &[4, 8192]);
+                put(format!("{b}ssm_norm.weight"), F32, &[128]);
+            }
+            put(format!("{b}ffn_gate_inp.weight"), F32, &[h, e]);
+            put(format!("{b}ffn_gate_exps.weight"), gu_ty, &[h, f, e]);
+            put(format!("{b}ffn_up_exps.weight"), gu_ty, &[h, f, e]);
+            put(format!("{b}ffn_down_exps.weight"), down_ty, &[f, h, e]);
+            put(format!("{b}ffn_gate_shexp.weight"), dense_ty, &[h, fs]);
+            put(format!("{b}ffn_up_shexp.weight"), dense_ty, &[h, fs]);
+            put(format!("{b}ffn_down_shexp.weight"), dense_ty, &[fs, h]);
+            let shexp_dims: &[usize] =
+                if dense_ty == Bf16 && l == 0 { &[h, 1] } else { &[h] };
+            put(format!("{b}ffn_gate_inp_shexp.weight"), F32, shexp_dims);
+            if l == 1 {
+                put(format!("{b}ple_key.weight"), dense_ty, &[h, wide]);
+                put(format!("{b}ple_value.weight"), dense_ty, &[h, h]);
+                for n in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                    put(format!("{b}{n}.weight"), F32, &[wide]);
+                }
+                put(format!("{b}ple_conv1d.weight"), F16, &[4, wide]);
+            }
+        }
+        let b = "blk.40.nextn.";
+        put(format!("{b}eh_proj.weight"), dense_ty, &[2 * h, h]);
+        put(format!("{b}enorm.weight"), F32, &[h]);
+        put(format!("{b}hnorm.weight"), F32, &[wide]);
+        hc(&mut put, &format!("{b}hc_head"), false);
+        schema(&t, &c).unwrap_or_else(|e| {
+            panic!("tier ({embed_ty:?}, {dense_ty:?}, {gu_ty:?}, {down_ty:?}): {e:#}")
+        });
+    }
+}
+
+/// Split 2-file Unsloth GGUF auto-discovers sibling `*-00002-of-00002.gguf`,
+/// and an explicit `--ngram-checkpoint` overrides it.
+#[test]
+fn resolve_ngram_source_auto_discovers_split_file2_and_respects_override() {
+    fn tiny_gguf(has_engram: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(b"GGUF");
+        out.extend(3u32.to_le_bytes());
+        out.extend((u64::from(has_engram)).to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        if has_engram {
+            let name = NGRAM_TABLE.as_bytes();
+            out.extend((name.len() as u64).to_le_bytes());
+            out.extend(name);
+            out.extend(2u32.to_le_bytes());
+            out.extend(32u64.to_le_bytes());
+            out.extend(2u64.to_le_bytes());
+            out.extend((GgmlType::Bf16 as u32).to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        if has_engram {
+            out.extend(vec![0u8; 2 * 32 * 2]);
+        }
+        out
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("lily-ngram-resolve-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf");
+    let f2 = dir.join("Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf");
+    let custom = dir.join("engram-BF16.gguf");
+    std::fs::write(&f1, tiny_gguf(false)).unwrap();
+    std::fs::write(&f2, tiny_gguf(true)).unwrap();
+    std::fs::write(&custom, tiny_gguf(true)).unwrap();
+
+    let g1 = Gguf::open(&f1).unwrap();
+    assert_eq!(resolve_ngram_source(&f1, &g1, None).unwrap(), f2);
+    assert_eq!(resolve_ngram_source(&f1, &g1, Some(&custom)).unwrap(), custom);
+    // Single-file GGUF carrying its own engram resolves to itself.
+    let g2 = Gguf::open(&f2).unwrap();
+    assert_eq!(resolve_ngram_source(&f2, &g2, None).unwrap(), f2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Unsloth Qwen4-35B-A3B GGUFs omit `qwen4exp.vocab_size`; the loader falls
+/// back to `tokenizer.ggml.tokens.len()`.
+#[test]
+fn vocab_size_falls_back_to_tokenizer_tokens_len() {
+    let mut m = qwen4_35b_meta();
+    m.remove("qwen4exp.vocab_size");
+    m.insert(
+        "tokenizer.ggml.tokens".into(),
+        Value::Array(vec![Value::Str(String::new()); 248_320]),
+    );
+    let c = config_from_metadata(&m, 512).unwrap();
+    assert_eq!(c.vocab_size, 248_320);
+}
+
+/// Zero-sized PLE heads (which would panic on `% size`) and declared
+/// `ple.row_count` smaller than `offset + size` are rejected on load.
+#[test]
+fn zero_sized_or_out_of_bounds_ple_head_is_refused() {
+    let mut zero_head = qwen4_35b_meta();
+    let mut sizes = vec![Value::U64(10_000_019); 16];
+    sizes[3] = Value::U64(0);
+    zero_head.insert(format!("{ARCH}.ple.head_vocab_sizes"), Value::Array(sizes));
+    let err = config_from_metadata(&zero_head, 512).unwrap_err().to_string();
+    assert!(err.contains("zero vocab size"), "{err}");
+
+    let mut short_rows = qwen4_35b_meta();
+    short_rows.insert(format!("{ARCH}.ple.row_count"), Value::U32(1000));
+    let err = config_from_metadata(&short_rows, 512).unwrap_err().to_string();
+    assert!(err.contains("smaller than head range"), "{err}");
+}
+
+/// Column-regrouping a K-quant `ssm_out` tensor whose 256-value super-blocks
+/// span two 128-wide value heads dequantizes, regroups, and repacks to Q8_0.
+#[test]
+fn regrouped_columns_repacks_kquant_heads_to_q8_0() {
+    let ctx = MetalContext::new().unwrap();
+    let cols = 512usize; // 4 heads * 128 values, 2 Q4_K blocks per row
+    let rows = 3usize;
+    let n_k = 2usize;
+    let r = 2usize;
+    let head = 128usize;
+
+    // Synthesize deterministic valid Q4_K blocks (144 bytes each).
+    let q4k_rb = GgmlType::Q4K.row_bytes(cols).unwrap();
+    let mut raw = vec![0u8; rows * q4k_rb];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = ((i * 73 + 19) % 251) as u8;
+    }
+    for blk in raw.chunks_exact_mut(144) {
+        blk[0..2].copy_from_slice(&f16::from_f32(0.05).to_le_bytes());
+        blk[2..4].copy_from_slice(&f16::from_f32(0.02).to_le_bytes());
+    }
+
+    let mut file = Vec::from(&b"GGUF"[..]);
+    file.extend(3u32.to_le_bytes());
+    file.extend(1u64.to_le_bytes());
+    file.extend(0u64.to_le_bytes());
+    let name = b"blk.0.ssm_out.weight";
+    file.extend((name.len() as u64).to_le_bytes());
+    file.extend(name);
+    file.extend(2u32.to_le_bytes());
+    file.extend((cols as u64).to_le_bytes());
+    file.extend((rows as u64).to_le_bytes());
+    file.extend((GgmlType::Q4K as u32).to_le_bytes());
+    file.extend(0u64.to_le_bytes());
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(&raw);
+
+    let path = std::env::temp_dir()
+        .join(format!("lily-regroup-q4k-{}.gguf", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let g = Gguf::open(&path).unwrap();
+    let qw =
+        regrouped(&ctx, &g, "blk.0.ssm_out.weight", 0, head, n_k, r, true).unwrap();
+    std::fs::remove_file(&path).ok();
+
+    assert_eq!(qw.ty, GgmlType::Q8_0);
+    assert_eq!(qw.cols, cols);
+    assert_eq!(qw.rows, rows);
+    let got_raw = qw.t.raw_bytes();
+    let q8_rb = GgmlType::Q8_0.row_bytes(cols).unwrap();
+    for row in 0..rows {
+        let mut src_f = vec![0f32; cols];
+        crate::gguf::dequantize(
+            GgmlType::Q4K,
+            &raw[row * q4k_rb..(row + 1) * q4k_rb],
+            &mut src_f,
+        )
+        .unwrap();
+        let mut want = vec![0f32; cols];
+        regroup(
+            bytemuck::cast_slice(&src_f),
+            4 * head,
+            n_k,
+            r,
+            bytemuck::cast_slice_mut(&mut want),
+        );
+        let mut got = vec![0f32; cols];
+        crate::gguf::dequantize(
+            GgmlType::Q8_0,
+            &got_raw[row * q8_rb..(row + 1) * q8_rb],
+            &mut got,
+        )
+        .unwrap();
+        for (b, (wb, gb)) in want.chunks_exact(32).zip(got.chunks_exact(32)).enumerate()
+        {
+            let amax = wb.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let tol = (amax / 127.0) * 0.55 + 1e-4;
+            for (j, (&w, &v)) in wb.iter().zip(gb).enumerate() {
+                assert!(
+                    (w - v).abs() <= tol,
+                    "row {row} col {}: want {w}, got {v} (diff {}, amax {amax})",
+                    b * 32 + j,
+                    (w - v).abs()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
+    use crate::qwen4exp::model::{GPU_WORKING_SET_HEADROOM, cap_limit_to_working_set};
+
+    const GIB: u64 = 1 << 30;
+    // 64 GB Linux with default 50% gpu_mem_limit_pct (~32.45 GB working set):
+    // a 44.7 GiB request is lowered to working_set - headroom.
+    let working_set = 32_449_232_896u64;
+    let requested = (44.7 * GIB as f64) as u64;
+    assert_eq!(
+        cap_limit_to_working_set(requested, working_set),
+        working_set - GPU_WORKING_SET_HEADROOM,
+    );
+    // A request already within working_set - headroom is preserved verbatim.
+    let smaller = (29.5 * GIB as f64) as u64;
+    assert_eq!(cap_limit_to_working_set(smaller, working_set), smaller);
+    // Raised GPU heap (e.g. 84% of 64 GB) leaves 44.7 GiB untouched.
+    let raised = 54_500_000_000u64;
+    assert_eq!(cap_limit_to_working_set(requested, raised), requested);
+    // Unknown / degenerate working set does not clamp to zero.
+    assert_eq!(cap_limit_to_working_set(requested, 0), requested);
+    assert_eq!(
+        cap_limit_to_working_set(requested, GPU_WORKING_SET_HEADROOM),
+        requested
+    );
+}
+
+/// Auto memory limit activates on 16–32 GB machines where unconstrained GGUF
+/// serving would OOM, honors `LILY_MEMORY_GB` simulations, and leaves 128 GB
+/// machines unconstrained.
+#[test]
+fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
+    use crate::qwen4exp::model::auto_gguf_memory_limit;
+
+    const GB: u64 = 1_000_000_000;
+    const GIB: u64 = 1 << 30;
+
+    // 16 GB M1 Air (16.19 GB RAM, 13.6 GB working set) + UD-IQ1_M (10.81 GB):
+    // auto-derives ~12.1 GB (11.27 GiB), matching the verified J313 fit.
+    let m1_16 =
+        auto_gguf_memory_limit(10_810_000_000, Some(16_190_000_000), 13_600_000_000, false);
+    assert_eq!(m1_16, Some(12_100_000_000));
+
+    // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives ~25.3 GB.
+    let m_32 = auto_gguf_memory_limit(21_570_000_000, Some(32 * GIB), 26_800_000_000, false);
+    assert_eq!(m_32, Some(25_300_000_000));
+
+    // 64 GB Mac + UD-Q6_K_XL (30.45 GB): fits comfortably unconstrained.
+    let m_64 = auto_gguf_memory_limit(30_450_000_000, Some(64 * GIB), 53 * GB, false);
+    assert_eq!(m_64, None);
+
+    // 128 GB Mac + UD-Q8_K_XL (40.53 GB): stays unconstrained.
+    let m_128 = auto_gguf_memory_limit(40_530_000_000, Some(128 * GIB), 103 * GB, false);
+    assert_eq!(m_128, None);
+
+    // Simulated 16 GB via LILY_MEMORY_GB on a 128 GB host ignores the host's
+    // 103 GB working set and caps at 75% of simulated RAM (12 GiB).
+    let sim_16 = auto_gguf_memory_limit(10_810_000_000, Some(16 * GIB), 103 * GB, true);
+    assert_eq!(sim_16, Some(12 * GIB));
 }

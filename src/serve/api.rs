@@ -903,14 +903,19 @@ pub fn template_effort(value: &str) -> Option<&'static str> {
 
 fn map_reasoning_effort(value: &str) -> Result<Option<Option<String>>> {
     // Outer None: no opinion. Some(None): thinking off. Some(Some(e)): effort.
-    if matches!(value, "none" | "minimal" | "off") {
-        return Ok(Some(None));
-    }
-    match template_effort(value) {
-        Some(effort) => Ok(Some(Some(effort.to_owned()))),
-        None => {
-            bail!("unknown reasoning_effort {value:?}; use none, low, medium or high")
-        }
+    // Keep the canonical API effort level so ThinkingBudgets::at agrees with
+    // the CLI default (`--reasoning-effort medium` -> medium budget);
+    // `Tokenizer` maps to the model template's vocabulary (e.g. Qwen4's
+    // `high`) when rendering the prompt.
+    match value {
+        "none" | "minimal" | "off" => Ok(Some(None)),
+        "low" => Ok(Some(Some("low".into()))),
+        "medium" => Ok(Some(Some("medium".into()))),
+        "high" => Ok(Some(Some("high".into()))),
+        "xhigh" | "max" => Ok(Some(Some("xhigh".into()))),
+        _ => bail!(
+            "unknown reasoning_effort {value:?}; use none, low, medium, high or xhigh"
+        ),
     }
 }
 
@@ -934,7 +939,13 @@ fn template_message(index: usize, message: InMessage, text: Value) -> Result<Val
             }
             v
         }
-        "tool" => serde_json::json!({"role": "tool", "content": text}),
+        "tool" => {
+            let mut v = serde_json::json!({"role": "tool", "content": text});
+            if let Some(id) = message.tool_call_id {
+                v["tool_call_id"] = Value::String(id);
+            }
+            v
+        }
         other => bail!("message {index}: unsupported role {other:?}"),
     };
     if let Some(name) = message.name {

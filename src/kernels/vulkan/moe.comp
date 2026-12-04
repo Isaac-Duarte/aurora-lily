@@ -43,13 +43,15 @@ void main() {
 #ifdef ROUTER_ROWS
     uint64_t row = threadgroup_position_in_grid.x;
     uint64_t logits_at = arg(0) + 2 * row * E;
-    BF16 row_logits = BF16(logits_at);
+    U16 row_logits = U16(logits_at);
     U32 out_idx = U32(arg(1) + 4 * row * K);
     F32 out_scores = F32(arg(2) + 4 * row * K);
+#define ROUTER_VAL(i) bf16_value(row_logits.v[i])
 #else
     F32 row_logits = F32(arg(0));
     U32 out_idx = U32(arg(1));
     F32 out_scores = F32(arg(2));
+#define ROUTER_VAL(i) row_logits.v[i]
 #endif
 
     // Metal holds expert lane + 32 * j in v[j]; here a lane holds EPL
@@ -81,12 +83,12 @@ void main() {
         } else {
             [[unroll]] for (uint j = 0; j < EPL; ++j) {
                 v[j] = MOE_NAN;
-                if (base + j < E) v[j] = float(row_logits.v[base + j]);
+                if (base + j < E) v[j] = ROUTER_VAL(base + j);
             }
         }
     } else {
         float local_max = MOE_NEG_INFINITY;
-        for (uint i = tid; i < E; i += tg_size) local_max = max(local_max, float(row_logits.v[i]));
+        for (uint i = tid; i < E; i += tg_size) local_max = max(local_max, ROUTER_VAL(i));
         local_max = subgroupMax(local_max);
         if (lane == 0) red[sg] = local_max;
         barrier();
@@ -100,7 +102,7 @@ void main() {
 
         precise float local_sum = 0.0;
         for (uint i = tid; i < E; i += tg_size) {
-            precise float e = exp(float(row_logits.v[i]) - gmax);
+            precise float e = exp(ROUTER_VAL(i) - gmax);
             probs[i] = e;
             local_sum += e;
         }
@@ -687,10 +689,10 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint H = arg_u32(3), col = thread_position_in_grid.x, r = thread_position_in_grid.y;
     if (col >= H) return;
-    precise float g = 1.0 / (1.0 + exp(-float(BF16(arg(1)).v[r])));
-    BF16 dst = BF16(arg(2) + 2 * (uint64_t(r) * H));
-    precise float v = float(dst.v[col]) + g * float(BF16(arg(0) + 2 * (uint64_t(r) * H)).v[col]);
-    dst.v[col] = bfloat16_t(v);
+    precise float g = 1.0 / (1.0 + exp(-bf16_value(U16(arg(1)).v[r])));
+    U16 dst = U16(arg(2) + 2 * (uint64_t(r) * H));
+    precise float v = bf16_value(dst.v[col]) + g * bf16_value(U16(arg(0) + 2 * (uint64_t(r) * H)).v[col]);
+    dst.v[col] = bf16_bits(v);
 }
 #endif
 
@@ -713,15 +715,40 @@ void main() {
     for (uint k = 0; k < TOPK; ++k) {
         uint slot = slots.v[row * TOPK + k];
         float s = scores.v[row * TOPK + k];
-        acc += s * vec4(BF16x4(ed + 2 * (uint64_t(slot) * H)).v[c4]);
+        uvec2 p = U32x2(ed + 2 * (uint64_t(slot) * H)).v[c4];
+        vec4 e = vec4(
+            bf16_value(uint16_t(p.x & 0xFFFFu)),
+            bf16_value(uint16_t(p.x >> 16)),
+            bf16_value(uint16_t(p.y & 0xFFFFu)),
+            bf16_value(uint16_t(p.y >> 16))
+        );
+        acc += s * e;
     }
 #ifdef KERNEL_moe_combine_rows_gate_add
-    precise float g = 1.0 / (1.0 + exp(-float(BF16(arg(4)).v[row])));
-    vec4 src = vec4(BF16x4(arg(3) + 2 * (uint64_t(row) * H)).v[c4]);
-    precise vec4 v = vec4(bf16(acc)) + g * src;
-    BF16x4(arg(5) + 2 * (uint64_t(row) * H)).v[c4] = bf16(v);
+    precise float g = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[row])));
+    uvec2 sp = U32x2(arg(3) + 2 * (uint64_t(row) * H)).v[c4];
+    vec4 src = vec4(
+        bf16_value(uint16_t(sp.x & 0xFFFFu)),
+        bf16_value(uint16_t(sp.x >> 16)),
+        bf16_value(uint16_t(sp.y & 0xFFFFu)),
+        bf16_value(uint16_t(sp.y >> 16))
+    );
+    vec4 rounded = vec4(
+        bf16_value(bf16_bits(acc.x)),
+        bf16_value(bf16_bits(acc.y)),
+        bf16_value(bf16_bits(acc.z)),
+        bf16_value(bf16_bits(acc.w))
+    );
+    precise vec4 v = rounded + g * src;
+    U32x2(arg(5) + 2 * (uint64_t(row) * H)).v[c4] = uvec2(
+        uint(bf16_bits(v.x)) | (uint(bf16_bits(v.y)) << 16),
+        uint(bf16_bits(v.z)) | (uint(bf16_bits(v.w)) << 16)
+    );
 #else
-    BF16x4(arg(3) + 2 * (uint64_t(row) * H)).v[c4] = bf16(acc);
+    U32x2(arg(3) + 2 * (uint64_t(row) * H)).v[c4] = uvec2(
+        uint(bf16_bits(acc.x)) | (uint(bf16_bits(acc.y)) << 16),
+        uint(bf16_bits(acc.z)) | (uint(bf16_bits(acc.w)) << 16)
+    );
 #endif
 }
 #endif

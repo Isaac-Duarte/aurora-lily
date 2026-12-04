@@ -42,14 +42,18 @@ pub fn gemm_bf16_nt(
     ensure!(b.shape() == [n, k], "B shape {:?} != [{n}, {k}]", b.shape());
     // Output shape is arbitrary but must contain M*N contiguous elements.
     ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
-    let pipeline = ctx.pipeline("gemm_bf16_nt_nax", SOURCE, nax_version(ctx)?)?;
+    let (pipeline, tg) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
+        (ctx.pipeline("gemm_bf16_nt_scalar", SOURCE, MslVersion::V3_1)?, 256)
+    } else {
+        (ctx.pipeline("gemm_bf16_nt_nax", SOURCE, nax_version(ctx)?)?, TILE_THREADS)
+    };
     pass.dispatch_at(
         &pipeline,
         &[a.binding(), b.binding(), c.binding()],
         &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(m)],
         Grid::Threadgroups {
             groups: (n.div_ceil(64), m.div_ceil(64), 1),
-            threadgroup: (TILE_THREADS, 1, 1),
+            threadgroup: (tg, 1, 1),
         },
     )
 }
@@ -69,14 +73,21 @@ pub fn gemm_bf16_nt_bias(
     ensure!(b.shape() == [n, k], "B shape {:?} != [{n}, {k}]", b.shape());
     ensure!(bias.numel() == n, "bias numel {} != N {n}", bias.numel());
     ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
-    let pipeline = ctx.pipeline("gemm_bf16_nt_bias_nax", SOURCE, nax_version(ctx)?)?;
+    let (pipeline, tg) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
+        (ctx.pipeline("gemm_bf16_nt_bias_scalar", SOURCE, MslVersion::V3_1)?, 256)
+    } else {
+        (
+            ctx.pipeline("gemm_bf16_nt_bias_nax", SOURCE, nax_version(ctx)?)?,
+            TILE_THREADS,
+        )
+    };
     pass.dispatch_at(
         &pipeline,
         &[a.binding(), b.binding(), c.binding(), bias.binding()],
         &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(m)],
         Grid::Threadgroups {
             groups: (n.div_ceil(64), m.div_ceil(64), 1),
-            threadgroup: (TILE_THREADS, 1, 1),
+            threadgroup: (tg, 1, 1),
         },
     )
 }

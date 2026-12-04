@@ -355,7 +355,11 @@ pub fn qsa_scores<'t>(
         "scores must be F32 [QB, nb_max]"
     );
     let inv_sqrt_d = 1.0 / (d as f32).sqrt();
-    if n_heads == 4 && qb >= SCORE_NAX_MIN_ROWS && score_route_nax() {
+    if ctx.matrix_units()
+        && n_heads == 4
+        && qb >= SCORE_NAX_MIN_ROWS
+        && score_route_nax()
+    {
         let pipeline = ctx.pipeline("qsa_scores_nax", SOURCE, MslVersion::V4_0)?;
         return pass.dispatch_with(
             &pipeline,
@@ -576,9 +580,14 @@ pub fn qsa_attention_named<'t, 'c>(
             && scratch.stats.dtype() == DType::F32,
         "sparse stats scratch too small"
     );
+    let combine = if cfg!(target_os = "linux") && !ctx.matrix_units() {
+        "sdpa_decode_combine_bits"
+    } else {
+        "sdpa_decode_combine"
+    };
     let (split_name, combine_name) = names.unwrap_or(match format {
-        KvFormat::Bf16 => ("qsa_attn_split_bf16", "sdpa_decode_combine"),
-        KvFormat::Q8 => ("qsa_attn_split_q8", "sdpa_decode_combine"),
+        KvFormat::Bf16 => ("qsa_attn_split_bf16", combine),
+        KvFormat::Q8 => ("qsa_attn_split_q8", combine),
     });
     let stage1 = ctx.pipeline(split_name, SOURCE, MslVersion::V3_1)?;
     let scales;

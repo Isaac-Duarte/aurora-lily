@@ -90,6 +90,10 @@ pub struct Tokenizer {
     tool_grammar: crate::serve::tools::ToolGrammar,
     /// The template's `bos_token` (Gemma's starts the prompt with it).
     bos_token: Option<String>,
+    /// Whether the chat template's `reasoning_effort` enum uses `'high'`
+    /// instead of `'medium'` (Qwen4's `('xhigh', 'high', 'low', 'off')`,
+    /// where `'medium'` raises an exception).
+    effort_has_high: bool,
 }
 
 /// Everything a chat prompt render needs, in the template's own vocabulary.
@@ -243,7 +247,7 @@ impl Tokenizer {
 
     /// The tokenizer from its parts: the loaded `tokenizer.json`, the parsed
     /// `tokenizer_config.json` (`Null` when absent) and the template source.
-    fn new(
+    pub(crate) fn new(
         inner: tokenizers::Tokenizer,
         config: &serde_json::Value,
         template: String,
@@ -282,6 +286,8 @@ impl Tokenizer {
         text.set_encode_special_tokens(true);
 
         let legacy_nothink_rewrite = !template.contains("preserve_thinking");
+        let effort_has_high =
+            template.contains("'high'") && !template.contains("'medium'");
         let mut env = Environment::new();
         // HF templates are written against Python's `str`; minijinja only
         // ships the Jinja builtins, so string methods arrive through this
@@ -335,6 +341,7 @@ impl Tokenizer {
             legacy_nothink_rewrite,
             tool_grammar: Default::default(),
             bos_token: None,
+            effort_has_high,
         })
     }
 
@@ -456,6 +463,7 @@ impl Tokenizer {
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
         if let Some(effort) = chat.reasoning_effort {
+            let effort = self.template_effort(effort).unwrap_or(effort);
             extra.insert(
                 "reasoning_effort".into(),
                 serde_json::Value::String(effort.into()),
@@ -482,6 +490,23 @@ impl Tokenizer {
     /// The syntax the model writes tool calls in.
     pub fn tool_grammar(&self) -> crate::serve::tools::ToolGrammar {
         self.tool_grammar
+    }
+
+    /// Maps a client `reasoning_effort` string (`low`, `medium`, `high`,
+    /// `xhigh`, `max`) to the level name this template accepts. Qwen3.8
+    /// accepts `low`/`medium`/`xhigh` (`high` -> `xhigh`); Qwen4 accepts
+    /// `low`/`high`/`xhigh` (`medium` -> `high`, `high` -> `high`).
+    pub fn template_effort(&self, value: &str) -> Option<&'static str> {
+        if self.effort_has_high {
+            match value {
+                "low" => Some("low"),
+                "medium" | "high" => Some("high"),
+                "xhigh" | "max" => Some("xhigh"),
+                _ => None,
+            }
+        } else {
+            crate::serve::api::template_effort(value)
+        }
     }
 
     /// The id of the token spelled `text` (an added token such as

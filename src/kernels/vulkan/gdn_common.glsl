@@ -16,11 +16,11 @@ shared float gates[4];
 
 // One GDN decode step of value head h; each thread owns one state column.
 // `state` is the address of the fp32 [H, DIM, DIM] state.
-float gdn_step_body(BF16 q, BF16 k, BF16 v, BF16 a, BF16 b, F32 a_log, BF16 dt_bias, uint64_t state,
+float gdn_step_body(U16 q, U16 k, U16 v, U16 a, U16 b, F32 a_log, U16 dt_bias, uint64_t state,
                     float scale, uint vpk, uint h, uint tid, uint sg, uint lane) {
     uint hk = h / vpk;
-    float qv = float(q.v[hk * DIM + tid]);
-    float kv = float(k.v[hk * DIM + tid]);
+    float qv = bf16_value(q.v[hk * DIM + tid]);
+    float kv = bf16_value(k.v[hk * DIM + tid]);
     float sq = subgroupAdd(qv * qv);
     float sk = subgroupAdd(kv * kv);
     if (lane == 0) {
@@ -37,10 +37,10 @@ float gdn_step_body(BF16 q, BF16 k, BF16 v, BF16 a, BF16 b, F32 a_log, BF16 dt_b
         }
         gates[0] = 1.0 / max(sqrt(tq), 1e-12);
         gates[1] = 1.0 / max(sqrt(tk), 1e-12);
-        float x = float(a.v[h]) + float(dt_bias.v[h]);
+        float x = bf16_value(a.v[h]) + bf16_value(dt_bias.v[h]);
         float softplus = x > 20.0 ? x : log(1.0 + exp(x));
         gates[2] = exp(-exp(a_log.v[h]) * softplus);
-        gates[3] = 1.0 / (1.0 + exp(-float(b.v[h])));
+        gates[3] = 1.0 / (1.0 + exp(-bf16_value(b.v[h])));
     }
     barrier();
     q_norm[tid] = qv * gates[0] * scale;
@@ -57,7 +57,7 @@ float gdn_step_body(BF16 q, BF16 k, BF16 v, BF16 a, BF16 b, F32 a_log, BF16 dt_b
         for (uint j = 0; j < GDN_STEP_RB; ++j) sv[j] = st.v[(k0 + j) * DIM + tid];
         for (uint j = 0; j < GDN_STEP_RB; ++j) kv_pred += k_norm[k0 + j] * sv[j] * decay;
     }
-    float v_new = (float(v.v[h * DIM + tid]) - kv_pred) * beta;
+    float v_new = (bf16_value(v.v[h * DIM + tid]) - kv_pred) * beta;
     float o = 0.0;
     for (uint k0 = 0; k0 < DIM; k0 += GDN_STEP_RB) {
         float sv[GDN_STEP_RB];

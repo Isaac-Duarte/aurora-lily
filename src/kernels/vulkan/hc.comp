@@ -7,6 +7,8 @@
 
 #define TG 256
 
+uint16_t hc_bf16(float f) { return uint16_t(bf16_rne_bits(floatBitsToUint(f))); }
+
 #ifdef KERNEL_rmsnorm_grouped_bf16
 shared float partial[TG / 32];
 shared float inv_rms;
@@ -15,12 +17,12 @@ void main() {
     float eps = arg_f32(5), w_bias = arg_f32(6);
     uint seg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    BF16 x = BF16(arg(0) + 2 * uint64_t(seg) * H), out_ = BF16(arg(2) + 2 * uint64_t(seg) * H);
-    BF16 w = BF16(arg(1) + 2 * ((seg % G) * H));
+    U16 x = U16(arg(0) + 2 * uint64_t(seg) * H), out_ = U16(arg(2) + 2 * uint64_t(seg) * H);
+    U16 w = U16(arg(1) + 2 * ((seg % G) * H));
 
     float acc = 0.0;
     for (uint i = tid; i < H; i += TG) {
-        float v = float(x.v[i]);
+        float v = bf16_value(x.v[i]);
         acc += v * v;
     }
     acc = subgroupAdd(acc);
@@ -33,8 +35,8 @@ void main() {
     }
     barrier();
     for (uint i = tid; i < H; i += TG) {
-        float gain = w_bias + float(w.v[i]);
-        out_.v[i] = bf16_rne(float(x.v[i]) * inv_rms * gain);
+        float gain = w_bias + bf16_value(w.v[i]);
+        out_.v[i] = hc_bf16(bf16_value(x.v[i]) * inv_rms * gain);
     }
 }
 #endif
@@ -43,8 +45,8 @@ void main() {
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint gid = thread_position_in_grid.x;
-    float v = float(BF16(arg(0)).v[gid]) * arg_f32(2);
-    BF16(arg(1)).v[gid] = bf16_rne(v / (1.0 + exp(-v)));
+    float v = bf16_value(U16(arg(0)).v[gid]) * arg_f32(2);
+    U16(arg(1)).v[gid] = hc_bf16(v / (1.0 + exp(-v)));
 }
 #endif
 
@@ -53,18 +55,18 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint H = arg_u32(3), G = arg_u32(4);
     uint i = thread_position_in_grid.x, r = thread_position_in_grid.y;
-    BF16 up = BF16(arg(0) + 2 * uint64_t(r) * G * H), hn = BF16(arg(1) + 2 * uint64_t(r) * G * H);
+    U16 up = U16(arg(0) + 2 * uint64_t(r) * G * H), hn = U16(arg(1) + 2 * uint64_t(r) * G * H);
     // `precise` and an explicit fma: the order the fused up kernels' gate
     // epilogue writes out too, so that both give the same bits (this is
     // how the compiler built this loop already; it built the fused
     // epilogue with a separate multiply and add in some instantiations).
     precise float acc = 0.0;
     for (uint g = 0; g < G; ++g) {
-        float logit = float(up.v[g * H + i]);
+        float logit = bf16_value(up.v[g * H + i]);
         float gate = 1.0 / (1.0 + exp(-logit));
-        acc = fma(gate, float(hn.v[g * H + i]), acc);
+        acc = fma(gate, bf16_value(hn.v[g * H + i]), acc);
     }
-    BF16(arg(2) + 2 * uint64_t(r) * H).v[i] = bf16_rne(acc / float(G));
+    U16(arg(2) + 2 * uint64_t(r) * H).v[i] = hc_bf16(acc / float(G));
 }
 #endif
 
@@ -75,10 +77,10 @@ void main() {
     float inv_g = arg_f32(5);
     uint col = thread_position_in_grid.x, r = thread_position_in_grid.y;
     uint g = col / H, i = col % H;
-    float logit = float(BF16(arg(2)).v[r * G + g]) * inv_g;
+    float logit = bf16_value(U16(arg(2)).v[r * G + g]) * inv_g;
     float weight = 2.0 / (1.0 + exp(-logit));
-    BF16 hyper = BF16(arg(0) + 2 * uint64_t(r) * G * H);
-    hyper.v[col] = bf16_rne(float(hyper.v[col]) + float(BF16(arg(1) + 2 * uint64_t(r) * H).v[i]) * weight);
+    U16 hyper = U16(arg(0) + 2 * uint64_t(r) * G * H);
+    hyper.v[col] = hc_bf16(bf16_value(hyper.v[col]) + bf16_value(U16(arg(1) + 2 * uint64_t(r) * H).v[i]) * weight);
 }
 #endif
 
@@ -87,7 +89,7 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint H = arg_u32(2), G = arg_u32(3);
     uint col = thread_position_in_grid.x, r = thread_position_in_grid.y;
-    BF16(arg(1) + 2 * uint64_t(r) * G * H).v[col] = BF16(arg(0) + 2 * uint64_t(r) * H).v[col % H];
+    U16(arg(1) + 2 * uint64_t(r) * G * H).v[col] = U16(arg(0) + 2 * uint64_t(r) * H).v[col % H];
 }
 #endif
 

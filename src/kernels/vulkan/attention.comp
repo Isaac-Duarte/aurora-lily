@@ -50,15 +50,15 @@ uint mrope_axis(uint j, uint sec_h_end, uint sec_w_end) {
 // Pair j of a row, (lo, hi), rotated to `position`: the one copy of what
 // each RoPE kernel computes, so that those the tests hold bit-identical are.
 void rope_rotate(float position, uint j, uint rot, float theta, float lo, float hi,
-                 out bfloat16_t out_lo, out bfloat16_t out_hi) {
+                 out uint16_t out_lo, out uint16_t out_hi) {
     float inv_freq = pow(theta, -2.0 * float(j) / float(rot));
     float ang = position * inv_freq;
     float c = cos(ang);
     float s = sin(ang);
     precise float r_lo = lo * c - hi * s;
     precise float r_hi = hi * c + lo * s;
-    out_lo = bfloat16_t(r_lo);
-    out_hi = bfloat16_t(r_hi);
+    out_lo = bf16_bits(r_lo);
+    out_hi = bf16_bits(r_hi);
 }
 
 #if defined(KERNEL_rope_neox_bf16) || defined(KERNEL_rope_neox_mrope_bf16)
@@ -86,9 +86,9 @@ void main() {
 #else
     float position = rope_position(base_pos + gid.y, rope_delta);
 #endif
-    BF16 x = BF16(arg(0) + 2 * (uint64_t(gid.y) * row_elems + uint64_t(h) * D));
-    bfloat16_t lo, hi;
-    rope_rotate(position, j, rot, theta, float(x.v[j]), float(x.v[half_rot + j]), lo, hi);
+    U16 x = U16(arg(0) + 2 * (uint64_t(gid.y) * row_elems + uint64_t(h) * D));
+    uint16_t lo, hi;
+    rope_rotate(position, j, rot, theta, bf16_value(x.v[j]), bf16_value(x.v[half_rot + j]), lo, hi);
     x.v[j] = lo;
     x.v[half_rot + j] = hi;
 }
@@ -100,9 +100,9 @@ void main() {
     uint D = arg_u32(3), gid = thread_position_in_grid.x;
     uint h = gid / D;
     uint d = gid % D;
-    BF16 qg = BF16(arg(0) + 2 * (uint64_t(h) * 2 * D));
-    BF16(arg(1)).v[gid] = qg.v[d];
-    BF16(arg(2)).v[gid] = qg.v[D + d];
+    U16 qg = U16(arg(0) + 2 * (uint64_t(h) * 2 * D));
+    U16(arg(1)).v[gid] = qg.v[d];
+    U16(arg(2)).v[gid] = qg.v[D + d];
 }
 #endif
 
@@ -149,7 +149,7 @@ void main() {
     uint m = gid / (D * kvh);
     uint64_t row = uint64_t(h) * max_seq + base_pos + m;
     uint scale;
-    I8(arg(0) + row * D).v[d] = kv_q8(float(BF16(arg(2)).v[gid]), scale);
+    I8(arg(0) + row * D).v[d] = kv_q8(bf16_value(U16(arg(2)).v[gid]), scale);
     if (lane == 0) U16(arg(1) + 2 * (row * (D / KV_Q8_GROUP))).v[d / KV_Q8_GROUP] = uint16_t(scale);
 }
 #endif
@@ -165,7 +165,7 @@ void main() {
     uint64_t row = uint64_t(h) * max_seq + t;
     float x = float(I8(arg(0) + row * D).v[d]) *
         float(F16(arg(1) + 2 * (row * (D / KV_Q8_GROUP))).v[d / KV_Q8_GROUP]);
-    BF16(arg(2) + 2 * ((uint64_t(h) * out_cap + t) * D)).v[d] = bfloat16_t(x);
+    U16(arg(2) + 2 * ((uint64_t(h) * out_cap + t) * D)).v[d] = bf16_bits(x);
 }
 #endif
 
@@ -174,11 +174,11 @@ void main() {
     defined(KERNEL_k_norm_rope_scatter_decode_q8)
 shared float partial[8];
 shared float inv_rms;
-shared bfloat16_t normed[256];
+shared uint16_t normed[256];
 
 // The RMSNorm of the threadgroup's row, of which this thread holds `value`,
 // into normed[].
-void prep_norm(float value, BF16 w, uint D, float eps) {
+void prep_norm(float value, U16 w, uint D, float eps) {
     uint tid = thread_index_in_threadgroup;
     float acc = value * value;
     acc = subgroupAdd(acc);
@@ -190,8 +190,8 @@ void prep_norm(float value, BF16 w, uint D, float eps) {
         inv_rms = inversesqrt(total / float(D) + eps);
     }
     barrier();
-    precise float n = value * inv_rms * (1.0 + float(w.v[tid]));
-    normed[tid] = bfloat16_t(n);
+    precise float n = value * inv_rms * (1.0 + bf16_value(w.v[tid]));
+    normed[tid] = bf16_bits(n);
     barrier();
 }
 
@@ -201,9 +201,9 @@ void prep_norm(float value, BF16 w, uint D, float eps) {
     {                                                                               \
         uint half_rot = rot / 2;                                                    \
         if (tid < half_rot) {                                                       \
-            bfloat16_t lo, hi;                                                      \
+            uint16_t lo, hi;                                                        \
             rope_rotate(rope_position(pos, rope_delta), tid, rot, theta,            \
-                        float(normed[tid]), float(normed[half_rot + tid]), lo, hi); \
+                        bf16_value(normed[tid]), bf16_value(normed[half_rot + tid]), lo, hi); \
             DST(tid) = lo;                                                          \
             DST(half_rot + tid) = hi;                                               \
         } else if (tid >= rot) {                                                    \
@@ -218,12 +218,12 @@ void main() {
     float theta = arg_f32(7), eps = arg_f32(8);
     int rope_delta = arg_i32(9);
     uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    BF16 qg = BF16(arg(0) + 2 * (uint64_t(head) * 2 * D));
-    BF16 q = BF16(arg(2) + 2 * (uint64_t(head) * D));
-    BF16 gate = BF16(arg(3) + 2 * (uint64_t(head) * D));
-    float value = float(qg.v[tid]);
+    U16 qg = U16(arg(0) + 2 * (uint64_t(head) * 2 * D));
+    U16 q = U16(arg(2) + 2 * (uint64_t(head) * D));
+    U16 gate = U16(arg(3) + 2 * (uint64_t(head) * D));
+    float value = bf16_value(qg.v[tid]);
     gate.v[tid] = qg.v[D + tid];
-    prep_norm(value, BF16(arg(1)), D, eps);
+    prep_norm(value, U16(arg(1)), D, eps);
 #define Q_AT(i) q.v[i]
     PREP_ROPE(Q_AT)
 }
@@ -236,30 +236,30 @@ void main() {
     uint max_seq = arg_u32(8);
     int rope_delta = arg_i32(9);
     uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    BF16 k = BF16(arg(0) + 2 * (uint64_t(head) * D));
-    BF16 cache = BF16(arg(2) + 2 * ((uint64_t(head) * max_seq + pos) * D));
-    prep_norm(float(k.v[tid]), BF16(arg(1)), D, eps);
+    U16 k = U16(arg(0) + 2 * (uint64_t(head) * D));
+    U16 cache = U16(arg(2) + 2 * ((uint64_t(head) * max_seq + pos) * D));
+    prep_norm(bf16_value(k.v[tid]), U16(arg(1)), D, eps);
 #define CACHE_AT(i) cache.v[i]
     PREP_ROPE(CACHE_AT)
 }
 #endif
 
 #ifdef KERNEL_k_norm_rope_scatter_decode_q8
-shared bfloat16_t roped[256];
+shared uint16_t roped[256];
 void main() {
     uint D = arg_u32(4), rot = arg_u32(5), pos = arg_u32(6);
     float theta = arg_f32(7), eps = arg_f32(8);
     uint max_seq = arg_u32(9);
     int rope_delta = arg_i32(10);
     uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    BF16 k = BF16(arg(0) + 2 * (uint64_t(head) * D));
+    U16 k = U16(arg(0) + 2 * (uint64_t(head) * D));
     uint64_t row = uint64_t(head) * max_seq + pos;
-    prep_norm(float(k.v[tid]), BF16(arg(1)), D, eps);
+    prep_norm(bf16_value(k.v[tid]), U16(arg(1)), D, eps);
 #define ROPED_AT(i) roped[i]
     PREP_ROPE(ROPED_AT)
     barrier();
     uint scale;
-    I8(arg(2) + row * D).v[tid] = kv_q8(float(roped[tid]), scale);
+    I8(arg(2) + row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
     if (thread_index_in_simdgroup == 0) {
         U16(arg(3) + 2 * (row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
     }
@@ -676,16 +676,16 @@ void main() {
     uint hq = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 
-    BF16 k_head = BF16(arg(1) + 2 * (uint64_t(hq / group) * max_seq * D));
-    BF16 v_head = BF16(arg(2) + 2 * (uint64_t(hq / group) * max_seq * D));
+    U16 k_head = U16(arg(1) + 2 * (uint64_t(hq / group) * max_seq * D));
+    U16 v_head = U16(arg(2) + 2 * (uint64_t(hq / group) * max_seq * D));
 
-    if (tid < D) q_s[tid] = float(BF16(arg(0)).v[hq * D + tid]);
+    if (tid < D) q_s[tid] = bf16_value(U16(arg(0)).v[hq * D + tid]);
     barrier();
 
     float local_max = NEG_INFINITY;
     for (uint pos = tid; pos < len; pos += TG) {
         float dp = 0.0;
-        for (uint d = 0; d < D; ++d) dp += q_s[d] * float(k_head.v[pos * D + d]);
+        for (uint d = 0; d < D; ++d) dp += q_s[d] * bf16_value(k_head.v[pos * D + d]);
         float s = dp * scale;
         scores[pos] = s;
         local_max = max(local_max, s);
@@ -722,8 +722,8 @@ void main() {
 
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
-        for (uint pos = 0; pos < len; ++pos) acc += scores[pos] * float(v_head.v[pos * D + d]);
-        BF16(arg(3)).v[hq * D + d] = bfloat16_t(acc * inv_sum);
+        for (uint pos = 0; pos < len; ++pos) acc += scores[pos] * bf16_value(v_head.v[pos * D + d]);
+        U16(arg(3)).v[hq * D + d] = bf16_bits(acc * inv_sum);
     }
 }
 #endif
@@ -921,7 +921,7 @@ void main() {
         return;
     }
 
-    if (tid < D) q_s[tid] = float(BF16(arg(0)).v[hq * D + tid]);
+    if (tid < D) q_s[tid] = bf16_value(U16(arg(0)).v[hq * D + tid]);
     barrier();
 
     float local_max = NEG_INFINITY;

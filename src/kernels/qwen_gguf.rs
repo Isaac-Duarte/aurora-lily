@@ -30,8 +30,16 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
             ]
         };
     }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 5] =
-        [rows!("q8_0"), rows!("f16"), rows!("f32"), rows!("bf16"), rows!("q4_k")];
+    const NAMES: [[&str; GEMV_MAX_ROWS]; 8] = [
+        rows!("q8_0"),
+        rows!("f16"),
+        rows!("f32"),
+        rows!("bf16"),
+        rows!("q4_k"),
+        rows!("q5_k"),
+        rows!("q6_k"),
+        rows!("iq4_nl"),
+    ];
     ensure!((1..=GEMV_MAX_ROWS).contains(&m), "GEMV of {m} rows");
     let t = match ty {
         GgmlType::Q8_0 => 0,
@@ -39,6 +47,9 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::F32 => 2,
         GgmlType::Bf16 => 3,
         GgmlType::Q4K => 4,
+        GgmlType::Q5K => 5,
+        GgmlType::Q6K => 6,
+        GgmlType::Iq4Nl => 7,
         other => anyhow::bail!("no Qwen GGUF GEMV over {other:?}"),
     };
     Ok(NAMES[t][m - 1])
@@ -154,6 +165,11 @@ pub fn dequant_bf16(
         GgmlType::F16 => "qg_dequant_f16",
         GgmlType::F32 => "qg_dequant_f32",
         GgmlType::Bf16 => "qg_dequant_bf16",
+        GgmlType::Q4K => "qg_dequant_q4_k",
+        GgmlType::Q5K => "qg_dequant_q5_k",
+        GgmlType::Q6K => "qg_dequant_q6_k",
+        GgmlType::Iq4Nl => "qg_dequant_iq4_nl",
+        GgmlType::Q5_1 => "qg_dequant_q5_1",
         other => anyhow::bail!("no GGUF dequant of {other:?}"),
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
@@ -198,7 +214,8 @@ pub fn copy_cols_bf16(
     )
 }
 
-/// `out[r] = table[ids[r]]` for `m` ids: rows of a BF16 embedding.
+/// `out[r] = table[ids[r]]` for `m` ids: rows of a BF16 or quantized
+/// embedding decoded to BF16.
 pub fn embed_bf16(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -207,18 +224,36 @@ pub fn embed_bf16(
     out: &Tensor,
     m: usize,
 ) -> Result<()> {
-    ensure!(table.ty == GgmlType::Bf16, "embedding of {:?}", table.ty);
     ensure!(ids.dtype() == DType::U32 && ids.numel() >= m, "embedding ids");
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * table.cols,
         "embedding output"
     );
-    let pipeline = ctx.pipeline("qg_embed_bf16", SOURCE, MslVersion::V3_1)?;
+    if table.ty == GgmlType::Bf16 {
+        let pipeline = ctx.pipeline("qg_embed_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[table.t.binding(), ids.binding(), out.binding()],
+            &[&u32_bytes(table.cols), &u32_bytes(table.rows)],
+            Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    ensure!(table.cols.is_multiple_of(32), "embedding width {}", table.cols);
+    let name = match table.ty {
+        GgmlType::Q8_0 => "qg_embed_q8_0",
+        GgmlType::Q6K => "qg_embed_q6_k",
+        GgmlType::Q5K => "qg_embed_q5_k",
+        GgmlType::Q4K => "qg_embed_q4_k",
+        GgmlType::Iq4Nl => "qg_embed_iq4_nl",
+        other => anyhow::bail!("embedding of {other:?}"),
+    };
+    let tasks = table.cols / 32;
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[table.t.binding(), ids.binding(), out.binding()],
-        &[&u32_bytes(table.cols), &u32_bytes(table.rows)],
-        Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        &[&u32_bytes(table.cols), &u32_bytes(table.rows), &u32_bytes(table.row_bytes)],
+        Grid::Threads { grid: (tasks, m, 1), threadgroup: (256.min(tasks), 1, 1) },
     )
 }
 
@@ -236,19 +271,49 @@ pub fn embed_narrow_bf16(
     out: &Tensor,
     m: usize,
 ) -> Result<()> {
-    ensure!(table.ty == GgmlType::Bf16, "embedding of {:?}", table.ty);
     ensure!(low <= table.rows && low <= spec, "narrow table of {} rows", table.rows);
     ensure!(ids.dtype() == DType::U32 && ids.numel() >= m, "embedding ids");
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * table.cols,
         "embedding output"
     );
-    let pipeline = ctx.pipeline("qg_embed_narrow_bf16", SOURCE, MslVersion::V3_1)?;
+    if table.ty == GgmlType::Bf16 {
+        let pipeline =
+            ctx.pipeline("qg_embed_narrow_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[table.t.binding(), ids.binding(), out.binding()],
+            &[
+                &u32_bytes(table.cols),
+                &u32_bytes(low),
+                &u32_bytes(spec),
+                &u32_bytes(table.rows),
+            ],
+            Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    ensure!(table.cols.is_multiple_of(32), "embedding width {}", table.cols);
+    let name = match table.ty {
+        GgmlType::Q8_0 => "qg_embed_narrow_q8_0",
+        GgmlType::Q6K => "qg_embed_narrow_q6_k",
+        GgmlType::Q5K => "qg_embed_narrow_q5_k",
+        GgmlType::Q4K => "qg_embed_narrow_q4_k",
+        GgmlType::Iq4Nl => "qg_embed_narrow_iq4_nl",
+        other => anyhow::bail!("embedding of {other:?}"),
+    };
+    let tasks = table.cols / 32;
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[table.t.binding(), ids.binding(), out.binding()],
-        &[&u32_bytes(table.cols), &u32_bytes(low), &u32_bytes(spec), &u32_bytes(table.rows)],
-        Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        &[
+            &u32_bytes(table.cols),
+            &u32_bytes(low),
+            &u32_bytes(spec),
+            &u32_bytes(table.rows),
+            &u32_bytes(table.row_bytes),
+        ],
+        Grid::Threads { grid: (tasks, m, 1), threadgroup: (256.min(tasks), 1, 1) },
     )
 }
 
@@ -269,7 +334,6 @@ pub fn embed_draws_bf16(
     out: &Tensor,
     m: usize,
 ) -> Result<()> {
-    ensure!(table.ty == GgmlType::Bf16, "embedding of {:?}", table.ty);
     ensure!(low <= table.rows && low <= spec, "narrow table of {} rows", table.rows);
     ensure!(
         draws.dtype() == DType::U32
@@ -285,7 +349,38 @@ pub fn embed_draws_bf16(
             && staged.numel() >= m * table.cols,
         "embedding rows"
     );
-    let pipeline = ctx.pipeline("qg_embed_draws_bf16", SOURCE, MslVersion::V3_1)?;
+    if table.ty == GgmlType::Bf16 {
+        let pipeline = ctx.pipeline("qg_embed_draws_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                table.t.binding(),
+                draws.binding(),
+                out.binding(),
+                inputs.binding(),
+                staged.binding(),
+            ],
+            &[
+                &u32_bytes(table.cols),
+                &u32_bytes(low),
+                &u32_bytes(spec),
+                &u32_bytes(table.rows),
+                &u32_bytes(m),
+            ],
+            Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    ensure!(table.cols.is_multiple_of(32), "embedding width {}", table.cols);
+    let name = match table.ty {
+        GgmlType::Q8_0 => "qg_embed_draws_q8_0",
+        GgmlType::Q6K => "qg_embed_draws_q6_k",
+        GgmlType::Q5K => "qg_embed_draws_q5_k",
+        GgmlType::Q4K => "qg_embed_draws_q4_k",
+        GgmlType::Iq4Nl => "qg_embed_draws_iq4_nl",
+        other => anyhow::bail!("embedding of {other:?}"),
+    };
+    let tasks = table.cols / 32;
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -301,8 +396,9 @@ pub fn embed_draws_bf16(
             &u32_bytes(spec),
             &u32_bytes(table.rows),
             &u32_bytes(m),
+            &u32_bytes(table.row_bytes),
         ],
-        Grid::Threads { grid: (table.cols, m, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (tasks, m, 1), threadgroup: (256.min(tasks), 1, 1) },
     )
 }
 
@@ -340,8 +436,30 @@ pub fn moe_gate_up(
     let name = match (gate.ty, pair) {
         (GgmlType::Iq2Xxs, false) => "qg_moe_gate_up_iq2_xxs",
         (GgmlType::Q4K, false) => "qg_moe_gate_up_q4_k",
+        (GgmlType::Q8_0, false) => "qg_moe_gate_up_q8_0",
+        (GgmlType::Q6K, false) => "qg_moe_gate_up_q6_k",
+        (GgmlType::Q5K, false) => "qg_moe_gate_up_q5_k",
+        (GgmlType::Iq4Xs, false) => "qg_moe_gate_up_iq4_xs",
+        (GgmlType::Iq4Nl, false) => "qg_moe_gate_up_iq4_nl",
+        (GgmlType::Iq3Xxs, false) => "qg_moe_gate_up_iq3_xxs",
+        (GgmlType::Iq2S, false) => "qg_moe_gate_up_iq2_s",
+        (GgmlType::Iq2Xs, false) => "qg_moe_gate_up_iq2_xs",
+        (GgmlType::Iq1M, false) => "qg_moe_gate_up_iq1_m",
+        (GgmlType::Iq1S, false) => "qg_moe_gate_up_iq1_s",
+        (GgmlType::Bf16, false) => "qg_moe_gate_up_bf16",
         (GgmlType::Iq2Xxs, true) => "qg_moe_gate_up2_iq2_xxs",
         (GgmlType::Q4K, true) => "qg_moe_gate_up2_q4_k",
+        (GgmlType::Q8_0, true) => "qg_moe_gate_up2_q8_0",
+        (GgmlType::Q6K, true) => "qg_moe_gate_up2_q6_k",
+        (GgmlType::Q5K, true) => "qg_moe_gate_up2_q5_k",
+        (GgmlType::Iq4Xs, true) => "qg_moe_gate_up2_iq4_xs",
+        (GgmlType::Iq4Nl, true) => "qg_moe_gate_up2_iq4_nl",
+        (GgmlType::Iq3Xxs, true) => "qg_moe_gate_up2_iq3_xxs",
+        (GgmlType::Iq2S, true) => "qg_moe_gate_up2_iq2_s",
+        (GgmlType::Iq2Xs, true) => "qg_moe_gate_up2_iq2_xs",
+        (GgmlType::Iq1M, true) => "qg_moe_gate_up2_iq1_m",
+        (GgmlType::Iq1S, true) => "qg_moe_gate_up2_iq1_s",
+        (GgmlType::Bf16, true) => "qg_moe_gate_up2_bf16",
         (other, _) => anyhow::bail!("no Qwen expert gate/up over {other:?}"),
     };
     let rows_per_group = if pair { 16 } else { 8 };
@@ -406,17 +524,57 @@ pub fn moe_down(
     ensure!(sel.dtype() == DType::U32 && sel.numel() >= m * used, "selection");
     ensure!(scores.dtype() == DType::F32 && scores.numel() >= m * used, "scores");
     ensure!(out.dtype() == DType::BF16 && out.numel() >= m * hidden, "down output");
-    // 640 activations (Qwen3.8's experts): every row's slots in one
-    // subgroup, three a round.
-    let packed = ff == 640 && m <= 4 && !old_moe();
-    let name = match (down.ty, packed) {
-        (GgmlType::Q2K, false) => "qg_moe_down_q2_k",
-        (GgmlType::Mxfp4, false) => "qg_moe_down_mxfp4",
-        (GgmlType::Q8_0, false) => "qg_moe_down_q8_0",
-        (GgmlType::Q2K, true) => "qg_moe_down3_q2_k",
-        (GgmlType::Mxfp4, true) => "qg_moe_down3_mxfp4",
-        (GgmlType::Q8_0, true) => "qg_moe_down3_q8_0",
-        (other, _) => anyhow::bail!("no Qwen expert down over {other:?}"),
+    // 640 activations (Qwen3.8): three slots a round where down3 exists.
+    // 512 activations (Qwen4-35B-A3B): two slots a round (16 lanes each,
+    // zero idle lanes) for every down type.
+    let (name, packed) = if ff == 640
+        && m <= 4
+        && !old_moe()
+        && matches!(down.ty, GgmlType::Q2K | GgmlType::Mxfp4 | GgmlType::Q8_0)
+    {
+        let n = match down.ty {
+            GgmlType::Q2K => "qg_moe_down3_q2_k",
+            GgmlType::Mxfp4 => "qg_moe_down3_mxfp4",
+            GgmlType::Q8_0 => "qg_moe_down3_q8_0",
+            _ => unreachable!(),
+        };
+        (n, true)
+    } else if ff == 512 && m <= 4 && !old_moe() {
+        let n = match down.ty {
+            GgmlType::Q2K => "qg_moe_down2_q2_k",
+            GgmlType::Mxfp4 => "qg_moe_down2_mxfp4",
+            GgmlType::Q8_0 => "qg_moe_down2_q8_0",
+            GgmlType::Q6K => "qg_moe_down2_q6_k",
+            GgmlType::Q5K => "qg_moe_down2_q5_k",
+            GgmlType::Q4K => "qg_moe_down2_q4_k",
+            GgmlType::Iq4Xs => "qg_moe_down2_iq4_xs",
+            GgmlType::Iq4Nl => "qg_moe_down2_iq4_nl",
+            GgmlType::Iq3Xxs => "qg_moe_down2_iq3_xxs",
+            GgmlType::Iq2S => "qg_moe_down2_iq2_s",
+            GgmlType::Iq2Xs => "qg_moe_down2_iq2_xs",
+            GgmlType::Iq2Xxs => "qg_moe_down2_iq2_xxs",
+            GgmlType::Bf16 => "qg_moe_down2_bf16",
+            other => anyhow::bail!("no Qwen expert down over {other:?}"),
+        };
+        (n, true)
+    } else {
+        let n = match down.ty {
+            GgmlType::Q2K => "qg_moe_down_q2_k",
+            GgmlType::Mxfp4 => "qg_moe_down_mxfp4",
+            GgmlType::Q8_0 => "qg_moe_down_q8_0",
+            GgmlType::Q6K => "qg_moe_down_q6_k",
+            GgmlType::Q5K => "qg_moe_down_q5_k",
+            GgmlType::Q4K => "qg_moe_down_q4_k",
+            GgmlType::Iq4Xs => "qg_moe_down_iq4_xs",
+            GgmlType::Iq4Nl => "qg_moe_down_iq4_nl",
+            GgmlType::Iq3Xxs => "qg_moe_down_iq3_xxs",
+            GgmlType::Iq2S => "qg_moe_down_iq2_s",
+            GgmlType::Iq2Xs => "qg_moe_down_iq2_xs",
+            GgmlType::Iq2Xxs => "qg_moe_down_iq2_xxs",
+            GgmlType::Bf16 => "qg_moe_down_bf16",
+            other => anyhow::bail!("no Qwen expert down over {other:?}"),
+        };
+        (n, false)
     };
     let mut flags = 0usize;
     let (sh_out, sh_gate) = match &shared {
@@ -476,6 +634,7 @@ pub struct MoeGroupScratch {
     /// `[pairs][hidden]` bfloat down outputs.
     pub down: Tensor,
     capacity: usize,
+    down_cols: usize,
 }
 
 impl MoeGroupScratch {
@@ -494,19 +653,93 @@ impl MoeGroupScratch {
             act: Tensor::zeros(ctx, &[pairs * down_cols], DType::BF16)?,
             down: Tensor::zeros(ctx, &[pairs * hidden], DType::BF16)?,
             capacity: pairs,
+            down_cols,
         })
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    pub fn down_cols(&self) -> usize {
+        self.down_cols
+    }
+}
+
+fn grouped_gate_up_name(ty: GgmlType, r128: bool) -> Option<&'static str> {
+    Some(match (ty, r128) {
+        (GgmlType::Iq2Xxs, false) => "qg_gemm_moe_gate_up_iq2_xxs",
+        (GgmlType::Q8_0, false) => "qg_gemm_moe_gate_up_q8_0",
+        (GgmlType::Q6K, false) => "qg_gemm_moe_gate_up_q6_k",
+        (GgmlType::Q5K, false) => "qg_gemm_moe_gate_up_q5_k",
+        (GgmlType::Q4K, false) => "qg_gemm_moe_gate_up_q4_k",
+        (GgmlType::Iq4Xs, false) => "qg_gemm_moe_gate_up_iq4_xs",
+        (GgmlType::Iq4Nl, false) => "qg_gemm_moe_gate_up_iq4_nl",
+        (GgmlType::Iq3Xxs, false) => "qg_gemm_moe_gate_up_iq3_xxs",
+        (GgmlType::Iq2S, false) => "qg_gemm_moe_gate_up_iq2_s",
+        (GgmlType::Iq2Xs, false) => "qg_gemm_moe_gate_up_iq2_xs",
+        (GgmlType::Iq1M, false) => "qg_gemm_moe_gate_up_iq1_m",
+        (GgmlType::Iq1S, false) => "qg_gemm_moe_gate_up_iq1_s",
+        (GgmlType::Bf16, false) => "qg_gemm_moe_gate_up_bf16",
+        (GgmlType::Iq2Xxs, true) => "qg_gemm_moe_gate_up_iq2_xxs_r128",
+        (GgmlType::Q8_0, true) => "qg_gemm_moe_gate_up_q8_0_r128",
+        (GgmlType::Q6K, true) => "qg_gemm_moe_gate_up_q6_k_r128",
+        (GgmlType::Q5K, true) => "qg_gemm_moe_gate_up_q5_k_r128",
+        (GgmlType::Q4K, true) => "qg_gemm_moe_gate_up_q4_k_r128",
+        (GgmlType::Iq4Xs, true) => "qg_gemm_moe_gate_up_iq4_xs_r128",
+        (GgmlType::Iq4Nl, true) => "qg_gemm_moe_gate_up_iq4_nl_r128",
+        (GgmlType::Iq3Xxs, true) => "qg_gemm_moe_gate_up_iq3_xxs_r128",
+        (GgmlType::Iq2S, true) => "qg_gemm_moe_gate_up_iq2_s_r128",
+        (GgmlType::Iq2Xs, true) => "qg_gemm_moe_gate_up_iq2_xs_r128",
+        (GgmlType::Iq1M, true) => "qg_gemm_moe_gate_up_iq1_m_r128",
+        (GgmlType::Iq1S, true) => "qg_gemm_moe_gate_up_iq1_s_r128",
+        (GgmlType::Bf16, true) => "qg_gemm_moe_gate_up_bf16_r128",
+        _ => return None,
+    })
+}
+
+fn grouped_down_name(ty: GgmlType, r128: bool) -> Option<&'static str> {
+    Some(match (ty, r128) {
+        (GgmlType::Q2K, false) => "qg_gemm_moe_down_q2_k",
+        (GgmlType::Q8_0, false) => "qg_gemm_moe_down_q8_0",
+        (GgmlType::Q6K, false) => "qg_gemm_moe_down_q6_k",
+        (GgmlType::Q5K, false) => "qg_gemm_moe_down_q5_k",
+        (GgmlType::Q4K, false) => "qg_gemm_moe_down_q4_k",
+        (GgmlType::Iq4Xs, false) => "qg_gemm_moe_down_iq4_xs",
+        (GgmlType::Iq4Nl, false) => "qg_gemm_moe_down_iq4_nl",
+        (GgmlType::Iq3Xxs, false) => "qg_gemm_moe_down_iq3_xxs",
+        (GgmlType::Iq2S, false) => "qg_gemm_moe_down_iq2_s",
+        (GgmlType::Iq2Xs, false) => "qg_gemm_moe_down_iq2_xs",
+        (GgmlType::Iq2Xxs, false) => "qg_gemm_moe_down_iq2_xxs",
+        (GgmlType::Mxfp4, false) => "qg_gemm_moe_down_mxfp4",
+        (GgmlType::Bf16, false) => "qg_gemm_moe_down_bf16",
+        (GgmlType::Q2K, true) => "qg_gemm_moe_down_q2_k_r128",
+        (GgmlType::Q8_0, true) => "qg_gemm_moe_down_q8_0_r128",
+        (GgmlType::Q6K, true) => "qg_gemm_moe_down_q6_k_r128",
+        (GgmlType::Q5K, true) => "qg_gemm_moe_down_q5_k_r128",
+        (GgmlType::Q4K, true) => "qg_gemm_moe_down_q4_k_r128",
+        (GgmlType::Iq4Xs, true) => "qg_gemm_moe_down_iq4_xs_r128",
+        (GgmlType::Iq4Nl, true) => "qg_gemm_moe_down_iq4_nl_r128",
+        (GgmlType::Iq3Xxs, true) => "qg_gemm_moe_down_iq3_xxs_r128",
+        (GgmlType::Iq2S, true) => "qg_gemm_moe_down_iq2_s_r128",
+        (GgmlType::Iq2Xs, true) => "qg_gemm_moe_down_iq2_xs_r128",
+        (GgmlType::Iq2Xxs, true) => "qg_gemm_moe_down_iq2_xxs_r128",
+        (GgmlType::Mxfp4, true) => "qg_gemm_moe_down_mxfp4_r128",
+        (GgmlType::Bf16, true) => "qg_gemm_moe_down_bf16_r128",
+        _ => return None,
+    })
+}
+
+/// Whether [`moe_grouped`] has matrix-unit kernels for `(gate, down)`.
+pub fn moe_grouped_supports(gate: GgmlType, down: GgmlType) -> bool {
+    grouped_gate_up_name(gate, false).is_some()
+        && grouped_down_name(down, false).is_some()
 }
 
 /// Routed experts over a run of `m` rows grouped by expert, on the matrix
 /// units (`vulkan/qwen_gguf_gemm.comp`, GLM's grouped GEMMs): the same
 /// output as [`moe_gate_up`] then [`moe_down`] with the shared expert,
-/// up to the operands' rounding to bfloat. IQ2_XXS gate/up and Q2_K down
-/// (the draft head's types take the gathers).
+/// up to the operands' rounding to bfloat.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped(
     ctx: &MetalContext,
@@ -527,17 +760,23 @@ pub fn moe_grouped(
     experts: usize,
 ) -> Result<()> {
     ensure!(
-        gate.ty == GgmlType::Iq2Xxs
-            && up.ty == GgmlType::Iq2Xxs
-            && down.ty == GgmlType::Q2K,
-        "grouped Qwen experts are IQ2_XXS gate/up and Q2_K down"
+        gate.ty == up.ty,
+        "grouped Qwen gate ({:?}) and up ({:?}) differ",
+        gate.ty,
+        up.ty
+    );
+    ensure!(
+        moe_grouped_supports(gate.ty, down.ty),
+        "no grouped Qwen expert kernels for gate/up {:?} and down {:?}",
+        gate.ty,
+        down.ty
     );
     let pairs = m * used;
     ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
     ensure!(experts <= 512, "grouping of {experts} experts");
     ensure!(
-        gate.cols.is_multiple_of(256)
-            && down.cols.is_multiple_of(256)
+        gate.cols.is_multiple_of(64)
+            && down.cols.is_multiple_of(64)
             && ff.is_multiple_of(32)
             && hidden.is_multiple_of(64)
             && ff <= down.cols,
@@ -549,7 +788,12 @@ pub fn moe_grouped(
         x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
         "grouped MoE input"
     );
-    ensure!(sc.act.numel() >= pairs * down.cols, "grouped MoE activations");
+    ensure!(
+        down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
+        "grouped MoE activations: down.cols {} != scratch down_cols {}",
+        down.cols,
+        sc.down_cols
+    );
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
         "grouped MoE output"
@@ -572,15 +816,9 @@ pub fn moe_grouped(
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(tile_rows) + experts;
-    let gate_up = ctx.pipeline(
-        if r128 {
-            "qg_gemm_moe_gate_up_iq2_xxs_r128"
-        } else {
-            "qg_gemm_moe_gate_up_iq2_xxs"
-        },
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
+    let gu_name = grouped_gate_up_name(gate.ty, r128)
+        .ok_or_else(|| anyhow::anyhow!("no grouped Qwen gate/up over {:?}", gate.ty))?;
+    let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &gate_up,
         &[
@@ -606,11 +844,9 @@ pub fn moe_grouped(
         },
     )?;
     pass.memory_barrier()?;
-    let down_k = ctx.pipeline(
-        if r128 { "qg_gemm_moe_down_q2_k_r128" } else { "qg_gemm_moe_down_q2_k" },
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
+    let down_name = grouped_down_name(down.ty, r128)
+        .ok_or_else(|| anyhow::anyhow!("no grouped Qwen down over {:?}", down.ty))?;
+    let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &down_k,
         &[

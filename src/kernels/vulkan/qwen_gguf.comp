@@ -1,12 +1,73 @@
 #version 460
-// Qwen3.8-Flash-Next over GGUF weights (src/kernels/qwen_gguf.rs dispatches
-// them): the projections, expert gathers and embedding of the Qwen graph
-// (src/qwen4exp/) when its weights are GGUF blocks read in place, as ds4's
-// Q2 file has them. Activations are lily's Qwen ones, bfloat16; the block
-// decoders are GLM's (glm53_quant.glsl). The CPU reference is
-// crate::gguf::dequantize and tests/support/cpu_ref.rs.
+// Qwen3.8-Flash-Next and Qwen4-35B-A3B over GGUF weights
+// (src/kernels/qwen_gguf.rs dispatches them): the projections, expert
+// gathers and embedding of the Qwen graph (src/qwen4exp/) when its weights
+// are GGUF blocks read in place. Activations are lily's Qwen ones,
+// bfloat16 (accessed as 16-bit words via common.glsl's LILY_BF16_BITS so
+// every kernel here runs on GPUs without VK_KHR_shader_bfloat16 as well as
+// M5); the block decoders are GLM's (glm53_quant.glsl). The CPU reference
+// is crate::gguf::dequantize and tests/support/cpu_ref.rs.
+#define LILY_BF16_BITS
+
+#if defined(KERNEL_qg_gemv_q5_k_m1) || defined(KERNEL_qg_gemv_q5_k_m2) || \
+    defined(KERNEL_qg_gemv_q5_k_m3) || defined(KERNEL_qg_gemv_q5_k_m4) || \
+    defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_q6_k_m2) || \
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_q6_k_m4) || \
+    defined(KERNEL_qg_gemv_iq4_nl_m1) || defined(KERNEL_qg_gemv_iq4_nl_m2) || \
+    defined(KERNEL_qg_gemv_iq4_nl_m3) || defined(KERNEL_qg_gemv_iq4_nl_m4) || \
+    defined(KERNEL_qg_dequant_q5_k) || defined(KERNEL_qg_dequant_q6_k) || \
+    defined(KERNEL_qg_dequant_iq4_nl) || \
+    defined(KERNEL_qg_embed_q5_k) || defined(KERNEL_qg_embed_q6_k) || \
+    defined(KERNEL_qg_embed_iq4_nl) || \
+    defined(KERNEL_qg_embed_narrow_q5_k) || defined(KERNEL_qg_embed_narrow_q6_k) || \
+    defined(KERNEL_qg_embed_narrow_iq4_nl) || \
+    defined(KERNEL_qg_embed_draws_q5_k) || defined(KERNEL_qg_embed_draws_q6_k) || \
+    defined(KERNEL_qg_embed_draws_iq4_nl) || \
+    defined(KERNEL_qg_moe_gate_up_q5_k) || defined(KERNEL_qg_moe_gate_up_q6_k) || \
+    defined(KERNEL_qg_moe_gate_up_iq4_nl) || defined(KERNEL_qg_moe_gate_up_iq2_s) || \
+    defined(KERNEL_qg_moe_gate_up2_q5_k) || defined(KERNEL_qg_moe_gate_up2_q6_k) || \
+    defined(KERNEL_qg_moe_gate_up2_iq4_nl) || defined(KERNEL_qg_moe_gate_up2_iq2_s) || \
+    defined(KERNEL_qg_moe_down_q5_k) || defined(KERNEL_qg_moe_down_q6_k) || \
+    defined(KERNEL_qg_moe_down_iq4_nl) || defined(KERNEL_qg_moe_down_iq2_s) || \
+    defined(KERNEL_qg_moe_down2_q5_k) || defined(KERNEL_qg_moe_down2_q6_k) || \
+    defined(KERNEL_qg_moe_down2_iq4_nl) || defined(KERNEL_qg_moe_down2_iq2_s)
+#define GLM53_EXT_TYPES
+#endif
+
+#if defined(KERNEL_qg_dequant_q5_1) || \
+    defined(KERNEL_qg_moe_gate_up_iq4_xs) || defined(KERNEL_qg_moe_gate_up_iq3_xxs) || \
+    defined(KERNEL_qg_moe_gate_up_iq2_xs) || defined(KERNEL_qg_moe_gate_up_iq1_m) || \
+    defined(KERNEL_qg_moe_gate_up_iq1_s) || \
+    defined(KERNEL_qg_moe_gate_up2_iq4_xs) || defined(KERNEL_qg_moe_gate_up2_iq3_xxs) || \
+    defined(KERNEL_qg_moe_gate_up2_iq2_xs) || defined(KERNEL_qg_moe_gate_up2_iq1_m) || \
+    defined(KERNEL_qg_moe_gate_up2_iq1_s) || \
+    defined(KERNEL_qg_moe_down_iq4_xs) || defined(KERNEL_qg_moe_down_iq3_xxs) || \
+    defined(KERNEL_qg_moe_down_iq2_xs) || \
+    defined(KERNEL_qg_moe_down2_iq4_xs) || defined(KERNEL_qg_moe_down2_iq3_xxs) || \
+    defined(KERNEL_qg_moe_down2_iq2_xs)
+#define GLM53_INKLING_TYPES
+#endif
+
+#if !defined(KERNEL_qg_moe_gate_up_iq2_xxs) && !defined(KERNEL_qg_moe_gate_up2_iq2_xxs)
+#define GLM53_NO_IQ2_XXS_DOT
+#endif
+
 #include "common.glsl"
 #include "glm53_quant.glsl"
+
+// Round to bfloat16 and widen back to f32 without using bfloat16_t.
+float qg_round_bf16(float f) { return bf16_value(bf16_bits(f)); }
+
+// Store 32 floats as bfloat16 at 64-byte aligned `dst`.
+void qg_store32_bf16(uint64_t dst, in float w[32]) {
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        const uint b0 = uint(bf16_bits(w[4u * q]));
+        const uint b1 = uint(bf16_bits(w[4u * q + 1u]));
+        const uint b2 = uint(bf16_bits(w[4u * q + 2u]));
+        const uint b3 = uint(bf16_bits(w[4u * q + 3u]));
+        U32x2(dst).v[q] = uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+    }
+}
 
 // The 32 bfloat16 activations of task t at x (64-byte aligned) as f32.
 void qg_load_x(uint64_t x, uint t, out vec4 xv[8]) {
@@ -142,20 +203,32 @@ uint qg_width(uint tasks) {
 #elif defined(KERNEL_qg_gemv_q4_k_m1) || defined(KERNEL_qg_gemv_q4_k_m2) || \
     defined(KERNEL_qg_gemv_q4_k_m3) || defined(KERNEL_qg_gemv_q4_k_m4)
 #define QG_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_gemv_q5_k_m1) || defined(KERNEL_qg_gemv_q5_k_m2) || \
+    defined(KERNEL_qg_gemv_q5_k_m3) || defined(KERNEL_qg_gemv_q5_k_m4)
+#define QG_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_q6_k_m2) || \
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_q6_k_m4)
+#define QG_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_gemv_iq4_nl_m1) || defined(KERNEL_qg_gemv_iq4_nl_m2) || \
+    defined(KERNEL_qg_gemv_iq4_nl_m3) || defined(KERNEL_qg_gemv_iq4_nl_m4)
+#define QG_TYPE GLM53_IQ4_NL
 #endif
 #ifdef QG_TYPE
 shared float qg_red[8u * 32u * 4u];
 #if defined(KERNEL_qg_gemv_q8_0_m1) || defined(KERNEL_qg_gemv_f16_m1) || \
     defined(KERNEL_qg_gemv_f32_m1) || defined(KERNEL_qg_gemv_bf16_m1) || \
-    defined(KERNEL_qg_gemv_q4_k_m1)
+    defined(KERNEL_qg_gemv_q4_k_m1) || defined(KERNEL_qg_gemv_q5_k_m1) || \
+    defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_iq4_nl_m1)
 #define QG_M 1u
 #elif defined(KERNEL_qg_gemv_q8_0_m2) || defined(KERNEL_qg_gemv_f16_m2) || \
     defined(KERNEL_qg_gemv_f32_m2) || defined(KERNEL_qg_gemv_bf16_m2) || \
-    defined(KERNEL_qg_gemv_q4_k_m2)
+    defined(KERNEL_qg_gemv_q4_k_m2) || defined(KERNEL_qg_gemv_q5_k_m2) || \
+    defined(KERNEL_qg_gemv_q6_k_m2) || defined(KERNEL_qg_gemv_iq4_nl_m2)
 #define QG_M 2u
 #elif defined(KERNEL_qg_gemv_q8_0_m3) || defined(KERNEL_qg_gemv_f16_m3) || \
     defined(KERNEL_qg_gemv_f32_m3) || defined(KERNEL_qg_gemv_bf16_m3) || \
-    defined(KERNEL_qg_gemv_q4_k_m3)
+    defined(KERNEL_qg_gemv_q4_k_m3) || defined(KERNEL_qg_gemv_q5_k_m3) || \
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_iq4_nl_m3)
 #define QG_M 3u
 #else
 #define QG_M 4u
@@ -252,7 +325,7 @@ void main() {
     if (live && sub == 0u) {
         float acc[4] = float[4](acc0, acc1, acc2, acc3);
         [[unroll]] for (uint i = 0u; i < m; i++) {
-            if (out_bf) BF16(Y).v[i * y_row_stride + n] = bfloat16_t(acc[i]);
+            if (out_bf) BF16_STORE(Y, i * y_row_stride + n, acc[i]);
             else F32(Y).v[i * y_row_stride + n] = acc[i];
         }
     }
@@ -261,19 +334,33 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // out[r][n][k] = bfloat16(W[n][k]) for the staged GEMM of a prefill
-// projection: N rows of K values, row_bytes apart. Grid (K / 32 tasks, N).
+// projection or a GGUF-backed engram gather: N rows of K values, row_bytes
+// apart. Grid (K / 32 tasks, N).
 // Buffers: 0 W, 1 out. Params: 2 K, 3 row_bytes, 4 N.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qg_dequant_q8_0) || defined(KERNEL_qg_dequant_f16) || \
-    defined(KERNEL_qg_dequant_f32) || defined(KERNEL_qg_dequant_bf16)
+    defined(KERNEL_qg_dequant_f32) || defined(KERNEL_qg_dequant_bf16) || \
+    defined(KERNEL_qg_dequant_q4_k) || defined(KERNEL_qg_dequant_q5_k) || \
+    defined(KERNEL_qg_dequant_q6_k) || defined(KERNEL_qg_dequant_iq4_nl) || \
+    defined(KERNEL_qg_dequant_q5_1)
 #if defined(KERNEL_qg_dequant_q8_0)
 #define QG_DQ_TYPE GLM53_Q8_0
 #elif defined(KERNEL_qg_dequant_f16)
 #define QG_DQ_TYPE QG_F16
 #elif defined(KERNEL_qg_dequant_f32)
 #define QG_DQ_TYPE GLM53_F32
-#else
+#elif defined(KERNEL_qg_dequant_bf16)
 #define QG_DQ_TYPE GLM53_BF16
+#elif defined(KERNEL_qg_dequant_q4_k)
+#define QG_DQ_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_dequant_q5_k)
+#define QG_DQ_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_dequant_q6_k)
+#define QG_DQ_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_dequant_iq4_nl)
+#define QG_DQ_TYPE GLM53_IQ4_NL
+#else
+#define QG_DQ_TYPE GLM53_Q5_1
 #endif
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
@@ -284,9 +371,7 @@ void main() {
     float w[32];
     qg_decode(QG_DQ_TYPE, arg(0) + uint64_t(n) * row_bytes, t, w);
     const uint64_t dst = arg(1) + 2u * (uint64_t(n) * K + uint64_t(t) * 32u);
-    [[unroll]] for (uint q = 0u; q < 8u; q++) {
-        BF16x4(dst).v[q] = bf16(vec4(w[4u * q], w[4u * q + 1u], w[4u * q + 2u], w[4u * q + 3u]));
-    }
+    qg_store32_bf16(dst, w);
 }
 #endif
 
@@ -350,6 +435,110 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Quantized embedding gathers (Q8_0, Q6_K, Q5_K, Q4_K, IQ4_NL): one thread
+// decodes one 32-value task of a row into bfloat16. Grid (H / 32, m).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_embed_q8_0) || defined(KERNEL_qg_embed_q6_k) || \
+    defined(KERNEL_qg_embed_q5_k) || defined(KERNEL_qg_embed_q4_k) || \
+    defined(KERNEL_qg_embed_iq4_nl)
+#if defined(KERNEL_qg_embed_q8_0)
+#define QG_EMB_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_embed_q6_k)
+#define QG_EMB_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_embed_q5_k)
+#define QG_EMB_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_embed_q4_k)
+#define QG_EMB_TYPE GLM53_Q4_K
+#else
+#define QG_EMB_TYPE GLM53_IQ4_NL
+#endif
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint H = arg_u32(3), rows = arg_u32(4), row_bytes = arg_u32(5);
+    const uint t = gl_GlobalInvocationID.x;
+    const uint r = gl_GlobalInvocationID.y;
+    const uint id = min(U32(arg(1)).v[r], rows - 1u);
+    float w[32];
+    qg_decode(QG_EMB_TYPE, arg(0) + uint64_t(id) * row_bytes, t, w);
+    const uint64_t dst = arg(2) + 2u * (uint64_t(r) * H + uint64_t(t) * 32u);
+    qg_store32_bf16(dst, w);
+}
+#endif
+
+#if defined(KERNEL_qg_embed_narrow_q8_0) || defined(KERNEL_qg_embed_narrow_q6_k) || \
+    defined(KERNEL_qg_embed_narrow_q5_k) || defined(KERNEL_qg_embed_narrow_q4_k) || \
+    defined(KERNEL_qg_embed_narrow_iq4_nl)
+#if defined(KERNEL_qg_embed_narrow_q8_0)
+#define QG_EMB_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_embed_narrow_q6_k)
+#define QG_EMB_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_embed_narrow_q5_k)
+#define QG_EMB_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_embed_narrow_q4_k)
+#define QG_EMB_TYPE GLM53_Q4_K
+#else
+#define QG_EMB_TYPE GLM53_IQ4_NL
+#endif
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint H = arg_u32(3), low = arg_u32(4), spec = arg_u32(5);
+    const uint rows = arg_u32(6), row_bytes = arg_u32(7);
+    const uint t = gl_GlobalInvocationID.x;
+    const uint r = gl_GlobalInvocationID.y;
+    const uint id = U32(arg(1)).v[r];
+    const uint64_t dst = arg(2) + 2u * (uint64_t(r) * H + uint64_t(t) * 32u);
+    const bool held = id < low || (id >= spec && low + (id - spec) < rows);
+    if (!held) {
+        [[unroll]] for (uint q = 0u; q < 4u; q++) U32x4(dst).v[q] = uvec4(0u);
+        return;
+    }
+    const uint row = id < low ? id : low + (id - spec);
+    float w[32];
+    qg_decode(QG_EMB_TYPE, arg(0) + uint64_t(row) * row_bytes, t, w);
+    qg_store32_bf16(dst, w);
+}
+#endif
+
+#if defined(KERNEL_qg_embed_draws_q8_0) || defined(KERNEL_qg_embed_draws_q6_k) || \
+    defined(KERNEL_qg_embed_draws_q5_k) || defined(KERNEL_qg_embed_draws_q4_k) || \
+    defined(KERNEL_qg_embed_draws_iq4_nl)
+#if defined(KERNEL_qg_embed_draws_q8_0)
+#define QG_EMB_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_embed_draws_q6_k)
+#define QG_EMB_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_embed_draws_q5_k)
+#define QG_EMB_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_embed_draws_q4_k)
+#define QG_EMB_TYPE GLM53_Q4_K
+#else
+#define QG_EMB_TYPE GLM53_IQ4_NL
+#endif
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint H = arg_u32(5), low = arg_u32(6), spec = arg_u32(7);
+    const uint rows = arg_u32(8), m = arg_u32(9), row_bytes = arg_u32(10);
+    const uint t = gl_GlobalInvocationID.x;
+    const uint r = gl_GlobalInvocationID.y;
+    const uint id = U32(arg(1)).v[r];
+    const uint64_t dst = arg(2) + 2u * (uint64_t(r) * H + uint64_t(t) * 32u);
+    if (r + 1u < m && id == U32(arg(3)).v[r + 1u]) {
+        const uint64_t src = arg(4) + 2u * (uint64_t(r + 1u) * H + uint64_t(t) * 32u);
+        [[unroll]] for (uint q = 0u; q < 4u; q++) U32x4(dst).v[q] = U32x4(src).v[q];
+        return;
+    }
+    const bool held = id < low || (id >= spec && low + (id - spec) < rows);
+    if (!held) {
+        [[unroll]] for (uint q = 0u; q < 4u; q++) U32x4(dst).v[q] = uvec4(0u);
+        return;
+    }
+    const uint row = id < low ? id : low + (id - spec);
+    float w[32];
+    qg_decode(QG_EMB_TYPE, arg(0) + uint64_t(row) * row_bytes, t, w);
+    qg_store32_bf16(dst, w);
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Routed experts, gate and up with the SwiGLU, lily's Qwen arithmetic
 // (moe.comp's gathers): for slot s of row i (expert sel[i * used + s]),
 // act[i * used + s][r] = bf16(silu(g) * u) with g and u, rows r of the
@@ -362,7 +551,35 @@ void main() {
 // [m * used], 4 act bf16 [m * used][F]. Params: 5 K, 6 F, 7 row_bytes,
 // 8 used, 9 E.
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_qg_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_moe_gate_up_q4_k)
+#if defined(KERNEL_qg_moe_gate_up_iq2_xxs)
+#define QG_GU_TYPE GLM53_IQ2_XXS
+#define QG_GU_DOT_IQ2_XXS 1
+#elif defined(KERNEL_qg_moe_gate_up_q4_k)
+#define QG_GU_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_moe_gate_up_q8_0)
+#define QG_GU_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_moe_gate_up_q6_k)
+#define QG_GU_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_moe_gate_up_q5_k)
+#define QG_GU_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_moe_gate_up_iq4_xs)
+#define QG_GU_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_moe_gate_up_iq4_nl)
+#define QG_GU_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_moe_gate_up_iq3_xxs)
+#define QG_GU_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_gate_up_iq2_s)
+#define QG_GU_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_qg_moe_gate_up_iq2_xs)
+#define QG_GU_TYPE GLM53_IQ2_XS
+#elif defined(KERNEL_qg_moe_gate_up_iq1_m)
+#define QG_GU_TYPE GLM53_IQ1_M
+#elif defined(KERNEL_qg_moe_gate_up_iq1_s)
+#define QG_GU_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_qg_moe_gate_up_bf16)
+#define QG_GU_TYPE GLM53_BF16
+#endif
+#ifdef QG_GU_TYPE
 void main() {
     const uint K = arg_u32(5);
     const uint F = arg_u32(6);
@@ -382,37 +599,65 @@ void main() {
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
         vec4 xv[8];
         qg_load_x(X, t, xv);
-#ifdef KERNEL_qg_moe_gate_up_iq2_xxs
+#ifdef QG_GU_DOT_IQ2_XXS
         ag += glm53_dot_iq2_xxs(gate, t, xv);
         au += glm53_dot_iq2_xxs(up, t, xv);
 #else
         float w[32];
-        glm53_decode(GLM53_Q4_K, gate, t, w);
+        glm53_decode(QG_GU_TYPE, gate, t, w);
         ag += qg_dot32(w, xv);
-        glm53_decode(GLM53_Q4_K, up, t, w);
+        glm53_decode(QG_GU_TYPE, up, t, w);
         au += qg_dot32(w, xv);
 #endif
     }
     ag = subgroupAdd(ag);
     au = subgroupAdd(au);
     if (gl_SubgroupInvocationID == 0u) {
-        const float g = float(bfloat16_t(ag));
-        const float u = float(bfloat16_t(au));
+        const float g = qg_round_bf16(ag);
+        const float u = qg_round_bf16(au);
         precise float sv = g / (1.0 + exp(-g));
         precise float act = sv * u;
-        BF16(arg(4) + 2u * (uint64_t(slot) * F)).v[r] = bfloat16_t(act);
+        BF16_STORE(arg(4) + 2u * (uint64_t(slot) * F), r, act);
     }
 }
 #endif
 
 // ---------------------------------------------------------------------------
 // qg_moe_gate_up2_*: qg_moe_gate_up_* with two expert rows a subgroup, 16
-// lanes each, for K a multiple of 512 (Qwen3.8: K = 2560, 80 tasks: 5 a lane,
-// where 32 lanes on one row took 3 or 2). The halves' sums are two masked
-// subgroup adds. Grid (ceil(F / 16), m * used), 256 threads; same buffers
-// and parameters.
+// lanes each, for K a multiple of 512 (Qwen3.8: K = 2560, 80 tasks: 5 a lane;
+// Qwen4-35B-A3B: K = 2048, 64 tasks: 4 a lane). The halves' sums are two
+// masked subgroup adds. Grid (ceil(F / 16), m * used), 256 threads; same
+// buffers and parameters.
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_qg_moe_gate_up2_iq2_xxs) || defined(KERNEL_qg_moe_gate_up2_q4_k)
+#if defined(KERNEL_qg_moe_gate_up2_iq2_xxs)
+#define QG_GU2_TYPE GLM53_IQ2_XXS
+#define QG_GU2_DOT_IQ2_XXS 1
+#elif defined(KERNEL_qg_moe_gate_up2_q4_k)
+#define QG_GU2_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_moe_gate_up2_q8_0)
+#define QG_GU2_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_moe_gate_up2_q6_k)
+#define QG_GU2_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_moe_gate_up2_q5_k)
+#define QG_GU2_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_moe_gate_up2_iq4_xs)
+#define QG_GU2_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_moe_gate_up2_iq4_nl)
+#define QG_GU2_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_moe_gate_up2_iq3_xxs)
+#define QG_GU2_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_gate_up2_iq2_s)
+#define QG_GU2_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_qg_moe_gate_up2_iq2_xs)
+#define QG_GU2_TYPE GLM53_IQ2_XS
+#elif defined(KERNEL_qg_moe_gate_up2_iq1_m)
+#define QG_GU2_TYPE GLM53_IQ1_M
+#elif defined(KERNEL_qg_moe_gate_up2_iq1_s)
+#define QG_GU2_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_qg_moe_gate_up2_bf16)
+#define QG_GU2_TYPE GLM53_BF16
+#endif
+#ifdef QG_GU2_TYPE
 void main() {
     const uint K = arg_u32(5);
     const uint F = arg_u32(6);
@@ -433,14 +678,14 @@ void main() {
     for (uint t = sub; t < tasks; t += 16u) {
         vec4 xv[8];
         qg_load_x(X, t, xv);
-#ifdef KERNEL_qg_moe_gate_up2_iq2_xxs
+#ifdef QG_GU2_DOT_IQ2_XXS
         ag += glm53_dot_iq2_xxs(gate, t, xv);
         au += glm53_dot_iq2_xxs(up, t, xv);
 #else
         float w[32];
-        glm53_decode(GLM53_Q4_K, gate, t, w);
+        glm53_decode(QG_GU2_TYPE, gate, t, w);
         ag += qg_dot32(w, xv);
-        glm53_decode(GLM53_Q4_K, up, t, w);
+        glm53_decode(QG_GU2_TYPE, up, t, w);
         au += qg_dot32(w, xv);
 #endif
     }
@@ -449,11 +694,11 @@ void main() {
     const float u0 = subgroupAdd(hi == 0u ? au : 0.0);
     const float u1 = subgroupAdd(hi != 0u ? au : 0.0);
     if (sub == 0u && r < F) {
-        const float g = float(bfloat16_t(hi == 0u ? g0 : g1));
-        const float u = float(bfloat16_t(hi == 0u ? u0 : u1));
+        const float g = qg_round_bf16(hi == 0u ? g0 : g1);
+        const float u = qg_round_bf16(hi == 0u ? u0 : u1);
         precise float sv = g / (1.0 + exp(-g));
         precise float act = sv * u;
-        BF16(arg(4) + 2u * (uint64_t(slot) * F)).v[r] = bfloat16_t(act);
+        BF16_STORE(arg(4) + 2u * (uint64_t(slot) * F), r, act);
     }
 }
 #endif
@@ -470,11 +715,11 @@ void main() {
 #if defined(KERNEL_qg_moe_down3_q2_k) || defined(KERNEL_qg_moe_down3_mxfp4) || \
     defined(KERNEL_qg_moe_down3_q8_0)
 #if defined(KERNEL_qg_moe_down3_q2_k)
-#define QG_DOWN_TYPE GLM53_Q2_K
+#define QG_DOWN3_TYPE GLM53_Q2_K
 #elif defined(KERNEL_qg_moe_down3_q8_0)
-#define QG_DOWN_TYPE GLM53_Q8_0
+#define QG_DOWN3_TYPE GLM53_Q8_0
 #else
-#define QG_DOWN_TYPE QG_MXFP4
+#define QG_DOWN3_TYPE QG_MXFP4
 #endif
 #define QG_D3_LANES 10u
 #define QG_D3_GROUPS 3u
@@ -489,7 +734,6 @@ void main() {
     if (r >= H) return;
     const uint lane = gl_SubgroupInvocationID;
     const uint grp = lane / QG_D3_LANES, j = lane % QG_D3_LANES;
-    const uint slots = m * used;
     precise float combined[4] = float[4](0.0, 0.0, 0.0, 0.0);
     // Rounds over each row's slots: a slot's lane group is its index in its
     // row mod 3 whatever the row's place in the pass, so a verify row sums
@@ -504,12 +748,6 @@ void main() {
         const uint64_t X = arg(1) + 2u * uint64_t(slot) * F;
         float acc = 0.0;
 #ifdef KERNEL_qg_moe_down3_q2_k
-        // GLM's Q2_K unit (glm53.comp, glm53_moe_down_q2_k): lane j takes
-        // values 64 j.., block j / 4, half h, code bytes 16 c.. of the half
-        // at their four shifts jj, the 16-value groups 8 h + 2 jj + c (the
-        // contiguous values 256 b + 128 h + 32 jj + 16 c..); the mins
-        // multiply the groups' activation sums. Rows are 4-byte aligned
-        // (84-byte blocks), so codes and scales are word loads.
         {
             const uint b = j >> 2u, h = (j >> 1u) & 1u, c = j & 1u;
             const uint64_t blk = row + 84u * b;
@@ -524,7 +762,6 @@ void main() {
                 const uvec4 xa = U32x4(xb).v[0], xc = U32x4(xb + 16u).v[0];
                 const uint xw[8] = uint[8](xa.x, xa.y, xa.z, xa.w, xc.x, xc.y, xc.z, xc.w);
                 [[unroll]] for (uint w = 0u; w < 4u; w++) {
-                    // Values 4 w .. 4 w + 3 of the run: code bytes 4 w + n.
                     const vec4 x4 = vec4(uintBitsToFloat(xw[2u * w] << 16u),
                                          uintBitsToFloat(xw[2u * w] & 0xffff0000u),
                                          uintBitsToFloat(xw[2u * w + 1u] << 16u),
@@ -536,7 +773,6 @@ void main() {
             }
             const uint dd = U32(blk).v[20];
             const float d = glm53_h2f(dd & 0xffffu), dmin = glm53_h2f(dd >> 16u);
-            // Scale bytes 8 h + 2 jj + c: bytes c and c + 2 of words 2 h, 2 h + 1.
             const uvec2 sw = uvec2(U32(blk).v[2u * h], U32(blk).v[2u * h + 1u]);
             [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
                 const uint sc = (sw[jj >> 1u] >> (8u * (c + 2u * (jj & 1u)))) & 0xffu;
@@ -548,7 +784,7 @@ void main() {
             const uint t = j + q * QG_D3_LANES;
             float w[32];
             vec4 xv[8];
-            qg_decode(QG_DOWN_TYPE, row, t, w);
+            qg_decode(QG_DOWN3_TYPE, row, t, w);
             qg_load_x(X, t, xv);
             acc += qg_dot32(w, xv);
         }
@@ -557,7 +793,7 @@ void main() {
             const float sum = subgroupAdd(grp == g ? acc : 0.0);
             const uint k = k0 + g;
             if (s0 + g < used) {
-                const float v = F32(arg(3)).v[k] * float(bfloat16_t(sum));
+                const float v = F32(arg(3)).v[k] * qg_round_bf16(sum);
                 [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
                     if (ii == ri) combined[ii] += v;
                 }
@@ -569,11 +805,99 @@ void main() {
             if (ii < m) {
                 precise float c = combined[ii];
                 if ((flags & 1u) != 0u) {
-                    const float gl = (flags & 2u) != 0u ? float(BF16(arg(5)).v[ii]) : F32(arg(5)).v[ii];
+                    const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ii) : F32(arg(5)).v[ii];
                     precise float gate = 1.0 / (1.0 + exp(-gl));
-                    c += gate * float(BF16(arg(4)).v[ii * H + r]);
+                    c += gate * BF16_LOAD(arg(4), ii * H + r);
                 }
-                BF16(arg(6)).v[ii * H + r] = bfloat16_t(c);
+                BF16_STORE(arg(6), ii * H + r, c);
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// qg_moe_down2_*: qg_moe_down_* for F = 512 (16 tasks a slot, Qwen4-35B-A3B),
+// all m (<= 4) rows of one output row in one subgroup: 16 lanes a slot, one
+// task each, two slots a round (every lane does work on every round). Each
+// slot's sum is a masked subgroup add; a row's slots are combined in slot
+// order as qg_moe_down_* combines them. Grid (ceil(H / 8), 1), 256 threads;
+// same buffers and parameters as qg_moe_down3_*.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_moe_down2_q2_k)
+#define QG_DOWN2_TYPE GLM53_Q2_K
+#elif defined(KERNEL_qg_moe_down2_mxfp4)
+#define QG_DOWN2_TYPE QG_MXFP4
+#elif defined(KERNEL_qg_moe_down2_q8_0)
+#define QG_DOWN2_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_moe_down2_q6_k)
+#define QG_DOWN2_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_moe_down2_q5_k)
+#define QG_DOWN2_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_moe_down2_q4_k)
+#define QG_DOWN2_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_moe_down2_iq4_xs)
+#define QG_DOWN2_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_moe_down2_iq4_nl)
+#define QG_DOWN2_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_moe_down2_iq3_xxs)
+#define QG_DOWN2_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_down2_iq2_s)
+#define QG_DOWN2_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_qg_moe_down2_iq2_xs)
+#define QG_DOWN2_TYPE GLM53_IQ2_XS
+#elif defined(KERNEL_qg_moe_down2_iq2_xxs)
+#define QG_DOWN2_TYPE GLM53_IQ2_XXS
+#elif defined(KERNEL_qg_moe_down2_bf16)
+#define QG_DOWN2_TYPE GLM53_BF16
+#endif
+#ifdef QG_DOWN2_TYPE
+void main() {
+    const uint F = arg_u32(7);
+    const uint H = arg_u32(8);
+    const uint row_bytes = arg_u32(9);
+    const uint used = arg_u32(10);
+    const uint flags = arg_u32(11);
+    const uint m = arg_u32(13);
+    const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (r >= H) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 4u, t = lane & 15u;
+    precise float combined[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    const uint rounds = (used + 1u) >> 1u;
+    for (uint q = 0u; q < m * rounds; q++) {
+        const uint ri = q / rounds, s0 = (q % rounds) * 2u;
+        const uint k0 = ri * used + s0;
+        const uint slot = ri * used + min(s0 + grp, used - 1u);
+        const uint e = min(U32(arg(2)).v[slot], arg_u32(12) - 1u);
+        const uint64_t row = arg(0) + (uint64_t(e) * H + r) * row_bytes;
+        const uint64_t X = arg(1) + 2u * uint64_t(slot) * F;
+        float w[32];
+        vec4 xv[8];
+        qg_decode(QG_DOWN2_TYPE, row, t, w);
+        qg_load_x(X, t, xv);
+        const float acc = qg_dot32(w, xv);
+        [[unroll]] for (uint g = 0u; g < 2u; g++) {
+            const float sum = subgroupAdd(grp == g ? acc : 0.0);
+            const uint k = k0 + g;
+            if (s0 + g < used) {
+                const float v = F32(arg(3)).v[k] * qg_round_bf16(sum);
+                [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
+                    if (ii == ri) combined[ii] += v;
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
+            if (ii < m) {
+                precise float c = combined[ii];
+                if ((flags & 1u) != 0u) {
+                    const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ii) : F32(arg(5)).v[ii];
+                    precise float gate = 1.0 / (1.0 + exp(-gl));
+                    c += gate * BF16_LOAD(arg(4), ii * H + r);
+                }
+                BF16_STORE(arg(6), ii * H + r, c);
             }
         }
     }
@@ -594,15 +918,34 @@ void main() {
 // 10 used, 11 bit 0: add the shared expert, bit 1: its gate is bf16, 12 E
 // (an expert id past it reads expert E - 1, as the gate/up kernels do).
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_qg_moe_down_q2_k) || defined(KERNEL_qg_moe_down_mxfp4) || \
-    defined(KERNEL_qg_moe_down_q8_0)
 #if defined(KERNEL_qg_moe_down_q2_k)
 #define QG_DOWN_TYPE GLM53_Q2_K
+#elif defined(KERNEL_qg_moe_down_mxfp4)
+#define QG_DOWN_TYPE QG_MXFP4
 #elif defined(KERNEL_qg_moe_down_q8_0)
 #define QG_DOWN_TYPE GLM53_Q8_0
-#else
-#define QG_DOWN_TYPE QG_MXFP4
+#elif defined(KERNEL_qg_moe_down_q6_k)
+#define QG_DOWN_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_moe_down_q5_k)
+#define QG_DOWN_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_moe_down_q4_k)
+#define QG_DOWN_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_moe_down_iq4_xs)
+#define QG_DOWN_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_moe_down_iq4_nl)
+#define QG_DOWN_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_moe_down_iq3_xxs)
+#define QG_DOWN_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_down_iq2_s)
+#define QG_DOWN_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_qg_moe_down_iq2_xs)
+#define QG_DOWN_TYPE GLM53_IQ2_XS
+#elif defined(KERNEL_qg_moe_down_iq2_xxs)
+#define QG_DOWN_TYPE GLM53_IQ2_XXS
+#elif defined(KERNEL_qg_moe_down_bf16)
+#define QG_DOWN_TYPE GLM53_BF16
 #endif
+#ifdef QG_DOWN_TYPE
 void main() {
     const uint F = arg_u32(7);
     const uint H = arg_u32(8);
@@ -628,15 +971,15 @@ void main() {
             acc += qg_dot32(w, xv);
         }
         acc = subgroupAdd(acc);
-        combined += F32(arg(3)).v[slot] * float(bfloat16_t(acc));
+        combined += F32(arg(3)).v[slot] * qg_round_bf16(acc);
     }
     if (gl_SubgroupInvocationID == 0u) {
         if ((flags & 1u) != 0u) {
-            const float gl = (flags & 2u) != 0u ? float(BF16(arg(5)).v[i]) : F32(arg(5)).v[i];
+            const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), i) : F32(arg(5)).v[i];
             precise float gate = 1.0 / (1.0 + exp(-gl));
-            combined += gate * float(BF16(arg(4)).v[i * H + r]);
+            combined += gate * BF16_LOAD(arg(4), i * H + r);
         }
-        BF16(arg(6)).v[i * H + r] = bfloat16_t(combined);
+        BF16_STORE(arg(6), i * H + r, combined);
     }
 }
 #endif
@@ -654,8 +997,8 @@ void main() {
 // rows, then inject rows), subgroup g on stream g, 8 values a lane a step.
 // Buffers: 0 hyper bf16 [G*H], 1 norm bf16 [G*H], 2 down F16 [R][G*H], 3
 // inject F16 [NI][G*H], 4 the up kernel's input bf16(silu(down / G)) [R],
-// 5 inject out bf16 [NI], 6 inv_rms f32 [G]. Params: 7 H, 8 G, 9 R, 10 NI, 11 eps, 12 w_bias, 13 down
-// row bytes, 14 inject row bytes.
+// 5 inject out bf16 [NI], 6 inv_rms f32 [G]. Params: 7 H, 8 G, 9 R, 10 NI,
+// 11 eps, 12 w_bias, 13 down row bytes, 14 inject row bytes.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qg_hc_read_down_f16) || defined(KERNEL_qg_hc_read_down_f16_m2) || \
     defined(KERNEL_qg_hc_read_down_f16_m3) || defined(KERNEL_qg_hc_read_down_f16_m4) || \
@@ -721,13 +1064,13 @@ void main() {
         float total = 0.0;
         for (uint s = 0u; s < G; s++) total += qg_part[tid * 8u + s];
         if (is_inj) {
-            BF16(arg(5)).v[tid * NI + r] = bfloat16_t(total);
+            BF16_STORE(arg(5), tid * NI + r, total);
         } else {
             // The up kernel's input: the scaled SiLU of the bfloat down
             // value, once here instead of in every up lane that reads it.
-            precise float d = float(bfloat16_t(total)) * (1.0 / float(G));
+            precise float d = qg_round_bf16(total) * (1.0 / float(G));
             precise float a = d / (1.0 + exp(-d));
-            BF16(arg(4)).v[tid * R + r] = bfloat16_t(a);
+            BF16_STORE(arg(4), tid * R + r, a);
         }
     }
     if (row == 0u && tid < G * HC_M) F32(arg(6)).v[tid] = qg_rms[(tid / G) * 8u + tid % G];
@@ -770,14 +1113,14 @@ void main() {
             const uint wide = G * H;
             precise float m = 0.0;
             for (uint s = 0u; s < G; s++) {
-                const float logit = float(bfloat16_t(up[s]));
+                const float logit = qg_round_bf16(up[s]);
                 const float gate = 1.0 / (1.0 + exp(-logit));
-                const float x = float(BF16(arg(2) + 2u * uint64_t(i * wide)).v[s * H + c]);
-                const float n = float(BF16(arg(3)).v[s * H + c]);
-                const float hn = float(bfloat16_t(x * F32(arg(4)).v[i * G + s] * (w_bias + n)));
+                const float x = BF16_LOAD(arg(2) + 2u * uint64_t(i * wide), s * H + c);
+                const float n = BF16_LOAD(arg(3), s * H + c);
+                const float hn = qg_round_bf16(x * F32(arg(4)).v[i * G + s] * (w_bias + n));
                 m = fma(gate, hn, m);
             }
-            BF16(arg(5) + 2u * uint64_t(i * H)).v[c] = bfloat16_t(m / float(G));
+            BF16_STORE(arg(5) + 2u * uint64_t(i * H), c, m / float(G));
         }
     }
 }

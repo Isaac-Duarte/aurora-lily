@@ -752,8 +752,9 @@ pub(crate) fn sdpa_prefill_kernel(ctx: &MetalContext) -> &'static str {
     #[cfg(target_os = "linux")]
     {
         static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allowed = *ALLOWED
-            .get_or_init(|| std::env::var("LILY_VK_PREFILL_CM2").is_ok_and(|v| v == "1"));
+        let allowed = *ALLOWED.get_or_init(|| {
+            std::env::var("LILY_VK_PREFILL_CM2").is_ok_and(|v| v == "1")
+        });
         if allowed
             && ctx.cooperative_matrix_register_ops()
             && ctx.has_kernel(SDPA_PREFILL_CM2_KERNEL)
@@ -775,7 +776,12 @@ pub const SDPA_ROWS_SPLIT_MAX_ROWS: usize = SDPA_PREFILL_BQ;
 
 /// F32 elements of the scratch [`sdpa_rows_split`] needs for `m` rows of
 /// `nq` heads of dim `d` at most `max_len` positions after the chunk.
-pub fn sdpa_rows_split_scratch_numel(m: usize, nq: usize, d: usize, max_len: usize) -> usize {
+pub fn sdpa_rows_split_scratch_numel(
+    m: usize,
+    nq: usize,
+    d: usize,
+    max_len: usize,
+) -> usize {
     m * nq * max_len.div_ceil(SDPA_ROWS_SPLIT_KEYS) * (d + 2)
 }
 
@@ -805,17 +811,24 @@ pub fn sdpa_rows_split<'t>(
         Kv::pair_format(&k_cache.into(), &v_cache.into())? == KvFormat::Bf16,
         "the split rows kernel reads bf16 caches (stage a q8 one with kv_dequant_q8)"
     );
-    let (kvh, max_seq, d) = (k_cache.shape()[0], k_cache.shape()[1], k_cache.shape()[2]);
+    let (kvh, max_seq, d) =
+        (k_cache.shape()[0], k_cache.shape()[1], k_cache.shape()[2]);
     ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
     let (m, nq) = (q.shape()[0], q.shape()[1]);
     ensure!(
         (1..=SDPA_ROWS_SPLIT_MAX_ROWS).contains(&m),
         "rows {m} outside 1..={SDPA_ROWS_SPLIT_MAX_ROWS}"
     );
-    ensure!(out.numel() == q.numel() && out.dtype() == DType::BF16, "out shape mismatch");
+    ensure!(
+        out.numel() == q.numel() && out.dtype() == DType::BF16,
+        "out shape mismatch"
+    );
     ensure!(out.binding().1 % 4 == 0, "out must be 4-byte aligned");
     ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
-    ensure!(d == FA_D, "head dim {d} is not the compiled flash-attention head dim {FA_D}");
+    ensure!(
+        d == FA_D,
+        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
+    );
     ensure!(
         base_len.max + m <= max_seq && max_seq <= MAX_SEQ,
         "chunk exceeds kernel MAX_SEQ"
@@ -1037,7 +1050,11 @@ fn sdpa_decode_inner<'c>(
 
         // The combine pass consumes stage-one partials.
         pass.level_barrier(&[partials, stats])?;
-        let stage2 = ctx.pipeline("sdpa_decode_combine", SOURCE, MslVersion::V3_1)?;
+        let stage2 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
         return pass.dispatch_at(
             &stage2,
             &[partials.binding(), stats.binding(), out.binding()],
@@ -1126,7 +1143,17 @@ pub fn sdpa_decode_split64<'c>(
     // they need (the caller's scratch: `sdpa_split64_bits_scratch_splits`).
     let short = len <= SDPA_SPLIT64 && bfloat_kernels(ctx);
     if format != KvFormat::Bf16 || short || !fits || d > 256 {
-        return sdpa_decode(ctx, pass, q, k_kv, v_kv, out, len, scale, Some(split_scratch));
+        return sdpa_decode(
+            ctx,
+            pass,
+            q,
+            k_kv,
+            v_kv,
+            out,
+            len,
+            scale,
+            Some(split_scratch),
+        );
     }
     ensure!(
         partials.dtype() == DType::F32 && stats.dtype() == DType::F32,
@@ -1271,7 +1298,11 @@ fn sdpa_decode_q8_split(
         Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[partials, stats])?;
-    let stage2 = ctx.pipeline("sdpa_decode_combine", SOURCE, MslVersion::V3_1)?;
+    let stage2 = ctx.pipeline(
+        bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
     pass.dispatch_at(
         &stage2,
         &[partials.binding(), stats.binding(), out.binding()],

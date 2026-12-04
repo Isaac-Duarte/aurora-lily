@@ -1,15 +1,39 @@
 #version 460
-// Qwen3.8-Flash-Next's routed experts over a prompt run on the matrix units
-// (src/kernels/qwen_gguf.rs `moe_grouped`), over GGUF blocks read in place:
-// GLM's grouped expert GEMMs (glm53_gemm.comp: the pairs grouped by
-// expert by glm53_moe_group, the layout of quant_grouped.glsl, operands
-// rounded to bfloat) with Qwen's arithmetic around them. A pair p is row
-// p / used, slot p % used (Qwen routes 10 experts, not a power of two);
-// gate and up are rounded to bfloat and the activation bf16(silu(g) u)
-// written at the down rows' stored width (ds4 pads them from 640 to 768
-// values; the padding columns of the activations stay zero); each pair's
-// down output is rounded to bfloat and the combine sums score * value in
-// slot order, then adds the gated shared expert, as the decode kernels do.
+// Qwen3.8-Flash-Next and Qwen4-35B-A3B routed experts over a prompt run on
+// the matrix units (src/kernels/qwen_gguf.rs `moe_grouped`), over GGUF
+// blocks read in place: GLM's grouped expert GEMMs (glm53_gemm.comp: the
+// pairs grouped by expert by qg_moe_group, the layout of quant_grouped.glsl,
+// operands rounded to bfloat) with Qwen's arithmetic around them. A pair p
+// is row p / used, slot p % used; gate and up are rounded to bfloat and the
+// activation bf16(silu(g) u) written at the down rows' stored width (any
+// padding columns stay zero); each pair's down output is rounded to bfloat
+// and the combine sums score * value in slot order, then adds the gated
+// shared expert, as the decode kernels do.
+#define GLM53_NO_IQ2_XXS_DOT
+
+#if defined(KERNEL_qg_gemm_moe_gate_up_q5_k) || defined(KERNEL_qg_gemm_moe_gate_up_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_q6_k) || defined(KERNEL_qg_gemm_moe_gate_up_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq4_nl) || defined(KERNEL_qg_gemm_moe_gate_up_iq4_nl_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq2_s) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q5_k) || defined(KERNEL_qg_gemm_moe_down_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q6_k) || defined(KERNEL_qg_gemm_moe_down_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq4_nl) || defined(KERNEL_qg_gemm_moe_down_iq4_nl_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq2_s) || defined(KERNEL_qg_gemm_moe_down_iq2_s_r128)
+#define GLM53_EXT_TYPES
+#endif
+
+#if defined(KERNEL_qg_gemm_moe_gate_up_iq4_xs) || defined(KERNEL_qg_gemm_moe_gate_up_iq4_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq3_xxs) || defined(KERNEL_qg_gemm_moe_gate_up_iq3_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq2_xs) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq1_m) || defined(KERNEL_qg_gemm_moe_gate_up_iq1_m_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq1_s) || defined(KERNEL_qg_gemm_moe_gate_up_iq1_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq4_xs) || defined(KERNEL_qg_gemm_moe_down_iq4_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq3_xxs) || defined(KERNEL_qg_gemm_moe_down_iq3_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq2_xs) || defined(KERNEL_qg_gemm_moe_down_iq2_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_mxfp4) || defined(KERNEL_qg_gemm_moe_down_mxfp4_r128)
+#define GLM53_INKLING_TYPES
+#endif
+
 #include "common.glsl"
 #include "glm53_quant.glsl"
 #include "matmul.glsl"
@@ -19,33 +43,132 @@ uint qgg_bf16_bits(float f) {
     return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
 }
 
-#if defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_gemm_moe_down_q2_k) || \
-    defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs_r128) || defined(KERNEL_qg_gemm_moe_down_q2_k_r128)
-#if defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs_r128) || defined(KERNEL_qg_gemm_moe_down_q2_k_r128)
+// Gate/up kernels (r64 and r128).
+#if defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs_r128)
+#define GM_TYPE GLM53_IQ2_XXS
+#define GM_GATE_UP 1
+#define GM_FAST_DECODE8 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_q8_0) || defined(KERNEL_qg_gemm_moe_gate_up_q8_0_r128)
+#define GM_TYPE GLM53_Q8_0
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_q6_k) || defined(KERNEL_qg_gemm_moe_gate_up_q6_k_r128)
+#define GM_TYPE GLM53_Q6_K
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_q5_k) || defined(KERNEL_qg_gemm_moe_gate_up_q5_k_r128)
+#define GM_TYPE GLM53_Q5_K
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_q4_k) || defined(KERNEL_qg_gemm_moe_gate_up_q4_k_r128)
+#define GM_TYPE GLM53_Q4_K
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq4_xs) || defined(KERNEL_qg_gemm_moe_gate_up_iq4_xs_r128)
+#define GM_TYPE GLM53_IQ4_XS
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq4_nl) || defined(KERNEL_qg_gemm_moe_gate_up_iq4_nl_r128)
+#define GM_TYPE GLM53_IQ4_NL
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq3_xxs) || defined(KERNEL_qg_gemm_moe_gate_up_iq3_xxs_r128)
+#define GM_TYPE GLM53_IQ3_XXS
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq2_s) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_s_r128)
+#define GM_TYPE GLM53_IQ2_S
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq2_xs) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_xs_r128)
+#define GM_TYPE GLM53_IQ2_XS
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq1_m) || defined(KERNEL_qg_gemm_moe_gate_up_iq1_m_r128)
+#define GM_TYPE GLM53_IQ1_M
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_iq1_s) || defined(KERNEL_qg_gemm_moe_gate_up_iq1_s_r128)
+#define GM_TYPE GLM53_IQ1_S
+#define GM_GATE_UP 1
+#elif defined(KERNEL_qg_gemm_moe_gate_up_bf16) || defined(KERNEL_qg_gemm_moe_gate_up_bf16_r128)
+#define GM_TYPE GLM53_BF16
+#define GM_GATE_UP 1
+// Down kernels (r64 and r128).
+#elif defined(KERNEL_qg_gemm_moe_down_q2_k) || defined(KERNEL_qg_gemm_moe_down_q2_k_r128)
+#define GM_TYPE GLM53_Q2_K
+#define GM_FAST_DECODE8 1
+#elif defined(KERNEL_qg_gemm_moe_down_q8_0) || defined(KERNEL_qg_gemm_moe_down_q8_0_r128)
+#define GM_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_gemm_moe_down_q6_k) || defined(KERNEL_qg_gemm_moe_down_q6_k_r128)
+#define GM_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_gemm_moe_down_q5_k) || defined(KERNEL_qg_gemm_moe_down_q5_k_r128)
+#define GM_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_gemm_moe_down_q4_k) || defined(KERNEL_qg_gemm_moe_down_q4_k_r128)
+#define GM_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_gemm_moe_down_iq4_xs) || defined(KERNEL_qg_gemm_moe_down_iq4_xs_r128)
+#define GM_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_gemm_moe_down_iq4_nl) || defined(KERNEL_qg_gemm_moe_down_iq4_nl_r128)
+#define GM_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_gemm_moe_down_iq3_xxs) || defined(KERNEL_qg_gemm_moe_down_iq3_xxs_r128)
+#define GM_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_gemm_moe_down_iq2_s) || defined(KERNEL_qg_gemm_moe_down_iq2_s_r128)
+#define GM_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_qg_gemm_moe_down_iq2_xs) || defined(KERNEL_qg_gemm_moe_down_iq2_xs_r128)
+#define GM_TYPE GLM53_IQ2_XS
+#elif defined(KERNEL_qg_gemm_moe_down_iq2_xxs) || defined(KERNEL_qg_gemm_moe_down_iq2_xxs_r128)
+#define GM_TYPE GLM53_IQ2_XXS
+#elif defined(KERNEL_qg_gemm_moe_down_mxfp4) || defined(KERNEL_qg_gemm_moe_down_mxfp4_r128)
+#define GM_TYPE GLM53_MXFP4
+#elif defined(KERNEL_qg_gemm_moe_down_bf16) || defined(KERNEL_qg_gemm_moe_down_bf16_r128)
+#define GM_TYPE GLM53_BF16
+#endif
+
+#ifdef GM_TYPE
+#if defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_q8_0_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_q4_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq4_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq4_nl_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq3_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq2_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq2_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq1_m_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_iq1_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_gate_up_bf16_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q2_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q8_0_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_q4_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq4_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq4_nl_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq3_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq2_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq2_xs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_iq2_xxs_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_mxfp4_r128) || \
+    defined(KERNEL_qg_gemm_moe_down_bf16_r128)
 #define GM_SUB 32u
 #else
 #define GM_SUB 16u
 #endif
-#if defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_gemm_moe_gate_up_iq2_xxs_r128)
-#define GM_GATE_UP 1
+
+#ifdef GM_GATE_UP
 #define GM_P 7u
 #else
 #define GM_P 6u
 #endif
 #define GM_STEP 64u
-shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
 uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+
+#ifdef GM_FAST_DECODE8
+shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
             gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2][2u * i]), gm_round_w(w[3][2u * i])),                      \
+            gm_pair(gm_round_w(w[2u][2u * i]), gm_round_w(w[3u][2u * i])),                    \
             gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2][2u * i + 1u]), gm_round_w(w[3][2u * i + 1u])));           \
+            gm_pair(gm_round_w(w[2u][2u * i + 1u]), gm_round_w(w[3u][2u * i + 1u])));         \
     }
+
+uvec4 gm_load_tile(uint idx) { return gm_tile[idx]; }
 
 // Weights k .. k + 8 (k a multiple of 8) of `row`: glm53_gemm.comp's
 // gm_decode8.
@@ -80,15 +203,65 @@ void gm_decode8(uint64_t row, uint k, out float w[8]) {
     }
 #endif
 }
+#else
+// Generic 128-thread tile loader: each thread decodes one 32-value task of
+// one weight row via glm53_decode, pairs adjacent rows across lanes with
+// subgroupShuffleXor(pair_k, 1u), and writes independent 32-bit words into
+// gm_tile_u32 in the exact layout MAT_OF_WORDS expects.
+shared uint gm_tile_u32[2u * GM_STEP * 32u];
+
+uvec4 gm_load_tile(uint idx) {
+    const uint b = 4u * idx;
+    return uvec4(gm_tile_u32[b], gm_tile_u32[b + 1u], gm_tile_u32[b + 2u], gm_tile_u32[b + 3u]);
+}
+
+#if defined(KERNEL_qg_gemm_moe_down_mxfp4) || defined(KERNEL_qg_gemm_moe_down_mxfp4_r128)
+float qgg_mxfp4_value(uint c) {
+    const uint w = c < 8u ? (c < 4u ? 0x03020100u : 0x0C080604u)
+                          : (c < 12u ? 0xFDFEFF00u : 0xF4F8FAFCu);
+    return float(bitfieldExtract(int(w), int(8u * (c & 3u)), 8));
+}
+
+void qgg_decode_mxfp4(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t) * 17u;
+    const uint e = uint(U8(b).v[0]);
+    const bool tiny = e < 2u;
+    const float d = uintBitsToFloat((tiny ? e + 63u : e - 1u) << 23u);
+    const float d2 = tiny ? uintBitsToFloat(63u << 23u) : 1.0;
+    [[unroll]] for (uint j = 0u; j < 16u; j++) {
+        const uint q = uint(U8(b + 1u).v[j]);
+#ifdef LILY_PRECISE_LEGACY
+        precise float lo = qgg_mxfp4_value(q & 15u) * d;
+        precise float hi = qgg_mxfp4_value(q >> 4u) * d;
+        lo = lo * d2;
+        hi = hi * d2;
+#else
+        const float lo = glm53_precise_mul(glm53_precise_mul(qgg_mxfp4_value(q & 15u), d), d2);
+        const float hi = glm53_precise_mul(glm53_precise_mul(qgg_mxfp4_value(q >> 4u), d), d2);
+#endif
+        w[j] = lo;
+        w[j + 16u] = hi;
+    }
+}
+#endif
+
+void qgg_decode(uint ty, uint64_t row, uint t, out float w[32]) {
+#if defined(KERNEL_qg_gemm_moe_down_mxfp4) || defined(KERNEL_qg_gemm_moe_down_mxfp4_r128)
+    qgg_decode_mxfp4(row, t, w);
+#else
+    glm53_decode(ty, row, t, w);
+#endif
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Tile y is tiles[y] = (expert, first, count) of the expert-sorted pair list
-// (glm53_moe_group); its rows are pairs[first ..], X row pairs[k] / x_div
-// (the token for gate/up, the pair for down), Y row pairs[k]. X is bfloat,
-// rows `ldx` elements apart. A threadgroup of four subgroups computes 64 (or
-// 128) rows x 64 weight rows of a 64-deep K step at a time.
+// (qg_moe_group); its rows are pairs[first ..], X row pairs[k] / x_div (the
+// token for gate/up, the pair for down), Y row pairs[k]. X is bfloat, rows
+// `ldx` elements apart. A threadgroup of four subgroups computes 64 (or 128)
+// rows x 64 weight rows of a 64-deep K step at a time.
 // Buffers: 0 X, 1 W, 2 Y, 3 pairs, 4 tiles, 5 tile count. Params (from 6,
-// or 7 in the gate/up form): N (rows per expert), K (a multiple of 256: the
+// or 7 in the gate/up form): N (rows per expert), K (a multiple of 64: the
 // stored row width), row_bytes, x_div, ldx, ldy.
 // The gate/up form takes up at buffer 6, 32 columns of each a tile, grid
 // (N / 32, tiles), and writes bf16(silu(bf16 g) bf16 u) to Y (ldy apart).
@@ -105,18 +278,38 @@ void main() {
     const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
     const uint first = U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
     const uint rows = U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
-    const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
+    // Derive tid from subgroup coordinates so odd = tid & 1u always matches
+    // subgroupShuffleXor(..., 1u) regardless of invocation-to-lane mapping.
+    const uint tid = sg * gl_SubgroupSize + gl_SubgroupInvocationID;
+#ifdef GM_GATE_UP
+    const uint n0 = gl_WorkGroupID.x * 32u;
+#else
+    const uint n0 = gl_WorkGroupID.x * 64u;
+#endif
+#ifdef GM_FAST_DECODE8
     const uint quad = tid & 15u, k8 = tid >> 4u;
     uint64_t wr[4];
 #ifdef GM_GATE_UP
-    const uint n0 = gl_WorkGroupID.x * 32u;
     const uint64_t W = (quad < 8u ? arg(1) : arg(6)) + (uint64_t(expert) * N + n0) * row_bytes;
     [[unroll]] for (uint r = 0u; r < 4u; r++) wr[r] = W + uint64_t(min(4u * (quad & 7u) + r, N - 1u - n0)) * row_bytes;
 #else
-    const uint n0 = gl_WorkGroupID.x * 64u;
     const uint64_t W = arg(1) + (uint64_t(expert) * N + n0) * row_bytes;
     [[unroll]] for (uint r = 0u; r < 4u; r++) wr[r] = W + uint64_t(min(4u * quad + r, N - 1u - n0)) * row_bytes;
+#endif
+#else
+    const uint r_local = tid & 63u;
+    const uint t_local = tid >> 6u;
+    const uint quad_g = r_local >> 2u;
+    const uint half_q = (r_local >> 1u) & 1u;
+    const uint odd = r_local & 1u;
+#ifdef GM_GATE_UP
+    const uint64_t w_row = (r_local < 32u ? arg(1) : arg(6))
+        + (uint64_t(expert) * N + n0 + min(r_local & 31u, N - 1u - n0)) * row_bytes;
+#else
+    const uint64_t w_row = arg(1)
+        + (uint64_t(expert) * N + n0 + min(r_local, N - 1u - n0)) * row_bytes;
+#endif
 #endif
     const uint row0 = GM_SUB * sg;
     const bool working = row0 < rows;
@@ -135,11 +328,29 @@ void main() {
     }
     for (uint k0 = 0u; k0 < K; k0 += GM_STEP) {
         const uint tile_at = ((k0 / GM_STEP) & 1u) * (GM_STEP * 8u);
+#ifdef GM_FAST_DECODE8
         {
             float w[4][8];
             [[unroll]] for (uint r = 0u; r < 4u; r++) gm_decode8(wr[r], k0 + 8u * k8, w[r]);
             GM_STORE_TILE(tile_at + 64u * k8 + quad, w)
         }
+#else
+        {
+            float w[32];
+            qgg_decode(GM_TYPE, w_row, (k0 >> 5u) + t_local, w);
+            const uint base_kp = 16u * t_local;
+            const uint comp = 2u * odd + half_q;
+            [[unroll]] for (uint p = 0u; p < 16u; p++) {
+                const uint pair_k = gm_pair(gm_round_w(w[2u * p]), gm_round_w(w[2u * p + 1u]));
+                const uint peer_k = subgroupShuffleXor(pair_k, 1u);
+                const uint word = odd == 0u
+                    ? ((pair_k & 0xffffu) | (peer_k << 16u))
+                    : ((peer_k >> 16u) | (pair_k & 0xffff0000u));
+                const uint idx = tile_at + 16u * (base_kp + p) + quad_g;
+                gm_tile_u32[4u * idx + comp] = word;
+            }
+        }
+#endif
         barrier();
         if (working) {
             [[unroll]] for (uint kk = 0u; kk < GM_STEP; kk += 16u) {
@@ -147,8 +358,8 @@ void main() {
                 const uint b_at = tile_at + lane_at + kk * 8u;
                 uvec4 v[GM_SUB / 8u];
                 [[unroll]] for (uint h = 0u; h < GM_SUB / 8u; h++) v[h] = xa.v[a_at[h] + at];
-                const uvec4 b0 = gm_tile[b_at], b1 = gm_tile[b_at + 4u];
-                const uvec4 b2 = gm_tile[b_at + 8u], b3 = gm_tile[b_at + 12u];
+                const uvec4 b0 = gm_load_tile(b_at), b1 = gm_load_tile(b_at + 4u);
+                const uvec4 b2 = gm_load_tile(b_at + 8u), b3 = gm_load_tile(b_at + 12u);
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) {
                     MatA ma;
                     MatB mb;

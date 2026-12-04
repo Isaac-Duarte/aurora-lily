@@ -475,10 +475,13 @@ impl PrefillMoeScratch {
             ed: Tensor::zeros(ctx, &[slots, h], bf)?,
             tile_capacity: cap,
             tile: alloc_tile,
-            gguf: dims
-                .gguf_down_cols
-                .map(|cols| qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h))
-                .transpose()?,
+            gguf: if ctx.matrix_units() {
+                dims.gguf_down_cols
+                    .map(|cols| qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h))
+                    .transpose()?
+            } else {
+                None
+            },
             route: quant::MoeRoute::Grouped(alloc_tile),
         })
     }
@@ -745,10 +748,24 @@ pub(crate) fn prefill_moe(
                 &[inter_s, inter_s],
             )?;
             if stacked_gu.is_none() {
-                project_mat(ctx, pass, io.x, &shared.gate_proj, io.mlp_gate, io.dequant)?;
+                project_mat(
+                    ctx,
+                    pass,
+                    io.x,
+                    &shared.gate_proj,
+                    io.mlp_gate,
+                    io.dequant,
+                )?;
                 project_mat(ctx, pass, io.x, &shared.up_proj, io.mlp_up, io.dequant)?;
             }
-            project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
+            project_mat(
+                ctx,
+                pass,
+                io.x,
+                &moe_w.shared_gate,
+                &ms.shared_gate,
+                io.dequant,
+            )?;
             stacked_gu
         }
     };
@@ -1144,7 +1161,14 @@ fn gguf_prefill_moe(
         ],
     )?;
     if !grouped {
-        router_project_rows(ctx, pass, &moe_w.gate, io.x, &ms.router_logits, io.dequant)?;
+        router_project_rows(
+            ctx,
+            pass,
+            &moe_w.gate,
+            io.x,
+            &ms.router_logits,
+            io.dequant,
+        )?;
         project_mat(ctx, pass, io.x, &shared.gate_proj, io.mlp_gate, io.dequant)?;
         project_mat(ctx, pass, io.x, &shared.up_proj, io.mlp_up, io.dequant)?;
         project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
@@ -1160,9 +1184,14 @@ fn gguf_prefill_moe(
         expert_part(&moe_w.expert_down)?,
     );
     if let Some(sc) = &ms.gguf
+        && ctx.matrix_units()
         && m >= GGUF_GROUPED_MIN_ROWS
-        && gate.ty == crate::gguf::GgmlType::Iq2Xxs
-        && down.ty == crate::gguf::GgmlType::Q2K
+        && qwen_gguf::moe_grouped_supports(gate.ty, down.ty)
+        && gate.cols.is_multiple_of(64)
+        && down.cols.is_multiple_of(64)
+        && down.cols == sc.down_cols()
+        && inter.is_multiple_of(32)
+        && dims.hidden.is_multiple_of(64)
     {
         pass.level_barrier(&[&ms.shared_out])?;
         return qwen_gguf::moe_grouped(

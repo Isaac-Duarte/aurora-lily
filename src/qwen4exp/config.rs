@@ -878,8 +878,8 @@ impl Qwen4ExpConfig {
         Ok(())
     }
 
-    /// The kernels are written for Qwen3.8-Flash-Next's exact shape; refuse
-    /// anything else loudly rather than run subtly wrong.
+    /// The kernels are written for Qwen3.8-Flash-Next and Qwen4-35B-A3B's
+    /// shapes; refuse anything else loudly rather than run subtly wrong.
     pub(super) fn validate_flash_next(&self) -> Result<()> {
         let layer_pattern = self.layer_types.iter().enumerate().all(|(i, ty)| {
             *ty == if i % 4 == 3 {
@@ -888,41 +888,53 @@ impl Qwen4ExpConfig {
                 LayerType::LinearAttention
             }
         });
+        let is_qwen38 = self.hidden_size == 2560
+            && (1..=48).contains(&self.num_hidden_layers)
+            && self.num_experts == 512
+            && self.num_experts_per_tok == 10
+            && self.moe_intermediate_size == 640
+            && self.shared_expert_intermediate_size == 640
+            && self.num_attention_heads == 24
+            && self.linear_num_value_heads == 48
+            && self.hc_lowrank == 320;
+        let is_qwen4_35b = self.hidden_size == 2048
+            && (1..=40).contains(&self.num_hidden_layers)
+            && self.num_experts == 256
+            && self.num_experts_per_tok == 8
+            && self.moe_intermediate_size == 512
+            && self.shared_expert_intermediate_size == 512
+            && self.num_attention_heads == 16
+            && self.linear_num_value_heads == 32
+            && self.hc_lowrank == 256;
+        let shared = self.vocab_size == 248_320
+            && self.num_key_value_heads == 2
+            && self.head_dim == 256
+            && self.linear_num_key_heads == 16
+            && self.linear_key_head_dim == 128
+            && self.linear_value_head_dim == 128
+            && self.linear_conv_kernel_dim == 4
+            && self.hc_count == 4
+            && self.indexer.n_heads == 4
+            && self.indexer.head_dim == 128
+            && self.indexer.budget == 2048
+            && self.indexer.compress_ratio == 4
+            && self.rotary_dim() == 64
+            && layer_pattern;
         ensure!(
-            self.hidden_size == 2560
-                && (1..=48).contains(&self.num_hidden_layers)
-                && self.vocab_size == 248_320
-                && self.num_experts == 512
-                && self.num_experts_per_tok == 10
-                && self.moe_intermediate_size == 640
-                && self.shared_expert_intermediate_size == 640
-                && self.num_attention_heads == 24
-                && self.num_key_value_heads == 2
-                && self.head_dim == 256
-                && self.linear_num_key_heads == 16
-                && self.linear_num_value_heads == 48
-                && self.linear_key_head_dim == 128
-                && self.linear_value_head_dim == 128
-                && self.linear_conv_kernel_dim == 4
-                && self.hc_count == 4
-                && self.hc_lowrank == 320
-                && self.indexer.n_heads == 4
-                && self.indexer.head_dim == 128
-                && self.indexer.budget == 2048
-                && self.indexer.compress_ratio == 4
-                && self.rotary_dim() == 64
-                && layer_pattern,
-            "checkpoint is not the supported Qwen3.8-Flash-Next shape"
+            shared && (is_qwen38 || is_qwen4_35b),
+            "checkpoint is not a supported Qwen3.8-Flash-Next or Qwen4-35B-A3B shape"
         );
         if let Some(ple) = &self.ple {
+            let expected_head_dim = self.hidden_size / 16;
+            let affine_ok = ple.table_shards == 0
+                || (ple.quantization.bits == 4 && ple.quantization.group_size == 32);
             ensure!(
                 ple.layer == 1
-                    && ple.embed_dim == 2560
+                    && ple.embed_dim == self.hidden_size
                     && ple.ngram_heads() == 16
-                    && ple.head_dim() == 160
+                    && ple.head_dim() == expected_head_dim
                     && ple.conv_kernel_size == 4
-                    && ple.quantization.bits == 4
-                    && ple.quantization.group_size == 32,
+                    && affine_ok,
                 "unsupported PLE configuration {ple:?}"
             );
         }

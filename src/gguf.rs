@@ -26,6 +26,7 @@ pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q5_1 = 7,
     Q8_0 = 8,
     Q2K = 10,
     Q4K = 12,
@@ -40,6 +41,7 @@ pub enum GgmlType {
     Iq4Xs = 23,
     /// Integer tables (DeepSeek V4's hash routing); decoded as exact f32.
     I32 = 26,
+    Iq1M = 29,
     Bf16 = 30,
     Mxfp4 = 39,
     Nvfp4 = 40,
@@ -52,6 +54,7 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            7 => Self::Q5_1,
             8 => Self::Q8_0,
             10 => Self::Q2K,
             12 => Self::Q4K,
@@ -65,6 +68,7 @@ impl GgmlType {
             22 => Self::Iq2S,
             23 => Self::Iq4Xs,
             26 => Self::I32,
+            29 => Self::Iq1M,
             30 => Self::Bf16,
             39 => Self::Mxfp4,
             40 => Self::Nvfp4,
@@ -77,7 +81,7 @@ impl GgmlType {
     pub fn block_values(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 | Self::I32 => 1,
-            Self::Q4_0 | Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
+            Self::Q4_0 | Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
             Self::Nvfp4 | Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q4K
@@ -87,6 +91,7 @@ impl GgmlType {
             | Self::Iq2Xs
             | Self::Iq3Xxs
             | Self::Iq1S
+            | Self::Iq1M
             | Self::Iq2S
             | Self::Iq4Xs => QK_K,
         }
@@ -98,6 +103,7 @@ impl GgmlType {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q4_0 | Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Q2K => 84,
             Self::Q4K => 144,
@@ -107,6 +113,7 @@ impl GgmlType {
             Self::Iq2Xs => 74,
             Self::Iq3Xxs => 98,
             Self::Iq1S => 50,
+            Self::Iq1M => 56,
             Self::Mxfp4 => 17,
             Self::Nvfp4 => 36,
             Self::Iq2S => 82,
@@ -131,6 +138,7 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q5_1 => "Q5_1",
             Self::Q8_0 => "Q8_0",
             Self::Q2K => "Q2_K",
             Self::Q4K => "Q4_K",
@@ -140,6 +148,7 @@ impl GgmlType {
             Self::Iq2Xs => "IQ2_XS",
             Self::Iq3Xxs => "IQ3_XXS",
             Self::Iq1S => "IQ1_S",
+            Self::Iq1M => "IQ1_M",
             Self::I32 => "I32",
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq2S => "IQ2_S",
@@ -638,6 +647,7 @@ pub fn dequantize(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
             }
             GgmlType::F16 => dst[0] = f16_at(blk, 0),
             GgmlType::Bf16 => dst[0] = bf16::from_bits(le_u16(blk, 0)).to_f32(),
+            GgmlType::Q5_1 => dequant_q5_1(blk, dst),
             GgmlType::Q8_0 => dequant_q8_0(blk, dst),
             GgmlType::Q4K => dequant_q4_k(blk, dst),
             GgmlType::Q2K => dequant_q2_k(blk, dst),
@@ -645,6 +655,7 @@ pub fn dequantize(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
             GgmlType::Iq2Xs => dequant_iq2_xs(blk, dst),
             GgmlType::Iq3Xxs => dequant_iq3_xxs(blk, dst),
             GgmlType::Iq1S => dequant_iq1_s(blk, dst),
+            GgmlType::Iq1M => dequant_iq1_m(blk, dst),
             GgmlType::Mxfp4 => dequant_mxfp4(blk, dst),
             GgmlType::Nvfp4 => dequant_nvfp4(blk, dst),
             GgmlType::Q2_0 => dequant_q2_0(blk, dst),
@@ -772,6 +783,57 @@ fn dequant_iq1_s(b: &[u8], out: &mut [f32]) {
                 out[base + j] = dl * (f32::from(grid[j] as i8) + delta);
             }
         }
+    }
+}
+
+/// IQ1_M: 32 bytes of low grid indices, 16 bytes of high bits + delta sign
+/// (one nibble per 8 values), 8 bytes of 3-bit scales whose top nibbles pack
+/// the shared f16 super-scale `d`.
+fn dequant_iq1_m(b: &[u8], out: &mut [f32]) {
+    const DELTA: f32 = 0.125;
+    let qs = &b[0..32];
+    let qh = &b[32..48];
+    let sc = [le_u16(b, 48), le_u16(b, 50), le_u16(b, 52), le_u16(b, 54)];
+    let scale_bits = (sc[0] >> 12)
+        | ((sc[1] >> 8) & 0x00f0)
+        | ((sc[2] >> 4) & 0x0f00)
+        | (sc[3] & 0xf000);
+    let d = f16::from_bits(scale_bits).to_f32();
+    for ib in 0..8 {
+        let s = sc[ib / 2];
+        let sh = 6 * (ib & 1);
+        let dl1 = d * f32::from(2 * ((s >> sh) & 7) + 1);
+        let dl2 = d * f32::from(2 * ((s >> (sh + 3)) & 7) + 1);
+        let qh_word = u16::from_le_bytes([qh[2 * ib], qh[2 * ib + 1]]);
+        for l in 0..4 {
+            let nibble = (qh_word >> (4 * l)) & 0xf;
+            let idx = usize::from(qs[4 * ib + l]) | ((usize::from(nibble) & 7) << 8);
+            let delta = if nibble & 8 != 0 { -DELTA } else { DELTA };
+            let dl = if l < 2 { dl1 } else { dl2 };
+            let grid = crate::gguf_tables::IQ1S_GRID[idx].to_le_bytes();
+            let base = ib * 32 + l * 8;
+            for j in 0..8 {
+                out[base + j] = dl * (f32::from(grid[j] as i8) + delta);
+            }
+        }
+    }
+}
+
+/// Q5_1: f16 d, f16 m, 4 bytes of 5th bits (`qh`), 16 bytes of low nibbles.
+/// Value `j` (`0..16`) takes the low nibble and bit `j` of `qh`; value
+/// `j + 16` takes the high nibble and bit `j + 16` of `qh`.
+fn dequant_q5_1(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let m = f16_at(b, 2);
+    let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let qs = &b[8..24];
+    for j in 0..16 {
+        let xh0 = (((qh >> j) & 1) << 4) as u8;
+        let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
+        let x0 = (qs[j] & 0xf) | xh0;
+        let x1 = (qs[j] >> 4) | xh1;
+        out[j] = f32::from(x0) * d + m;
+        out[j + 16] = f32::from(x1) * d + m;
     }
 }
 

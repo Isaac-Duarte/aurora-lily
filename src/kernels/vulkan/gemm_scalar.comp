@@ -1,0 +1,94 @@
+#version 460
+// Scalar tiled BF16 GEMM without matrix units (M4 and earlier GPUs):
+// C[M, N] = bf16(A[M, K] * B[N, K]^T (+ bias)), FP32 accumulation.
+// Threadgroup of 256 threads (16x16) computes a 64x64 tile of C (4x4 per
+// thread), walking K in steps of 16 staged into shared memory.
+// Buffers: 0 A (bf16 [M, K]), 1 B (bf16 [N, K]), 2 C (bf16 [M, N]),
+// [3 bias (bf16 [N])]. Params: 3 (or 4) K, N, M.
+#define LILY_BF16_BITS
+#include "common.glsl"
+
+#if defined(KERNEL_gemm_bf16_nt_scalar) || defined(KERNEL_gemm_bf16_nt_bias_scalar)
+#define TILE_MN 64u
+#define TILE_K 16u
+
+shared float s_a[TILE_MN * TILE_K];
+shared float s_b[TILE_MN * TILE_K];
+
+void main() {
+#ifdef KERNEL_gemm_bf16_nt_bias_scalar
+    const uint K = arg_u32(4);
+    const uint N = arg_u32(5);
+    const uint M = arg_u32(6);
+#else
+    const uint K = arg_u32(3);
+    const uint N = arg_u32(4);
+    const uint M = arg_u32(5);
+#endif
+    const uint tid = gl_LocalInvocationIndex;
+    const uint tx = tid & 15u;
+    const uint ty = tid >> 4u;
+    const uint n0 = gl_WorkGroupID.x * TILE_MN;
+    const uint m0 = gl_WorkGroupID.y * TILE_MN;
+
+    const uint64_t A = arg(0);
+    const uint64_t B = arg(1);
+
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++)
+        [[unroll]] for (uint j = 0u; j < 4u; j++)
+            acc[i][j] = 0.0;
+
+    for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
+        // Load 64 x 16 of A and B: 256 threads x 4 elements = 1024.
+        [[unroll]] for (uint p = 0u; p < 4u; p++) {
+            const uint idx = tid + p * 256u;
+            const uint r = idx >> 4u;
+            const uint c = idx & 15u;
+            const uint k = k0 + c;
+            const uint mr = m0 + r;
+            const uint nr = n0 + r;
+            s_a[idx] = (mr < M && k < K) ? BF16_LOAD(A + 2u * uint64_t(mr) * K, k) : 0.0;
+            s_b[idx] = (nr < N && k < K) ? BF16_LOAD(B + 2u * uint64_t(nr) * K, k) : 0.0;
+        }
+        barrier();
+
+        [[unroll]] for (uint k = 0u; k < TILE_K; k++) {
+            float av[4];
+            float bv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                av[i] = s_a[(ty * 4u + i) * TILE_K + k];
+                bv[i] = s_b[(tx * 4u + i) * TILE_K + k];
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++)
+                [[unroll]] for (uint j = 0u; j < 4u; j++)
+                    acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+        }
+        barrier();
+    }
+
+    const uint64_t C = arg(2);
+#ifdef KERNEL_gemm_bf16_nt_bias_scalar
+    float bias[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        const uint col = n0 + tx * 4u + j;
+        bias[j] = col < N ? BF16_LOAD(arg(3), col) : 0.0;
+    }
+#endif
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const uint row = m0 + ty * 4u + i;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint col = n0 + tx * 4u + j;
+                if (col < N) {
+                    float v = acc[i][j];
+#ifdef KERNEL_gemm_bf16_nt_bias_scalar
+                    v += bias[j];
+#endif
+                    BF16_STORE(C + 2u * uint64_t(row) * N, col, v);
+                }
+            }
+        }
+    }
+}
+#endif

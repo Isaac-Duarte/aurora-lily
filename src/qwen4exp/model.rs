@@ -923,7 +923,11 @@ impl QsaScratch {
             n_sel: Tensor::zeros(ctx, &[qb], DType::U32)?,
             partials: Tensor::zeros(ctx, &[slots * nq, cfg.head_dim], DType::F32)?,
             stats: Tensor::zeros(ctx, &[slots * nq, 2], DType::F32)?,
-            route: SparseAttnRoute::from_env(),
+            route: if ctx.matrix_units() {
+                SparseAttnRoute::from_env()
+            } else {
+                SparseAttnRoute::Split
+            },
         })
     }
 
@@ -1421,36 +1425,47 @@ struct GdnStageScratch {
     qk_norm: Tensor,
     decay: Tensor,
     beta: Tensor,
-    /// The chunked scan's per-chunk WY staging (`gdn_chunk_staging_shapes`).
-    w: Tensor,
-    u: Tensor,
-    p: Tensor,
-    g: Tensor,
+    /// The chunked scan's per-chunk WY staging (`gdn_chunk_staging_shapes`),
+    /// allocated only on GPUs with matrix units.
+    chunk: Option<[Tensor; 4]>,
 }
 
 impl GdnStageScratch {
     fn new(ctx: &MetalContext, m: usize, hk: usize, heads: usize) -> Result<Self> {
-        let [w, u, p, g] = gdn_chunk_staging_shapes(m, heads);
+        let chunk = if ctx.matrix_units() {
+            let [w, u, p, g] = gdn_chunk_staging_shapes(m, heads);
+            Some([
+                Tensor::zeros(ctx, &w.0, w.1)?,
+                Tensor::zeros(ctx, &u.0, u.1)?,
+                Tensor::zeros(ctx, &p.0, p.1)?,
+                Tensor::zeros(ctx, &g.0, g.1)?,
+            ])
+        } else {
+            None
+        };
         Ok(Self {
             qk_norm: Tensor::zeros(ctx, &[m, 2 * hk * GDN_HEAD_DIM], DType::BF16)?,
             decay: Tensor::zeros(ctx, &[m, heads], DType::F32)?,
             beta: Tensor::zeros(ctx, &[m, heads], DType::F32)?,
-            w: Tensor::zeros(ctx, &w.0, w.1)?,
-            u: Tensor::zeros(ctx, &u.0, u.1)?,
-            p: Tensor::zeros(ctx, &p.0, p.1)?,
-            g: Tensor::zeros(ctx, &g.0, g.1)?,
+            chunk,
         })
     }
 
     fn prefix(&self, m: usize) -> Result<Self> {
+        let chunk = match &self.chunk {
+            Some([w, u, p, g]) => Some([
+                prefix_rows(w, m)?,
+                prefix_rows(u, m)?,
+                prefix_rows(p, m)?,
+                prefix_rows(g, m)?,
+            ]),
+            None => None,
+        };
         Ok(Self {
             qk_norm: prefix_rows(&self.qk_norm, m)?,
             decay: prefix_rows(&self.decay, m)?,
             beta: prefix_rows(&self.beta, m)?,
-            w: prefix_rows(&self.w, m)?,
-            u: prefix_rows(&self.u, m)?,
-            p: prefix_rows(&self.p, m)?,
-            g: prefix_rows(&self.g, m)?,
+            chunk,
         })
     }
 
@@ -1459,11 +1474,11 @@ impl GdnStageScratch {
             qk_norm: &self.qk_norm,
             decay: &self.decay,
             beta: &self.beta,
-            chunk: Some(GdnChunkStaging {
-                w: &self.w,
-                u: &self.u,
-                p: &self.p,
-                g: &self.g,
+            chunk: self.chunk.as_ref().map(|[w, u, p, g]| GdnChunkStaging {
+                w,
+                u,
+                p,
+                g,
             }),
         }
     }
@@ -1544,12 +1559,16 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[sdpa_rows_split_scratch_numel(
-                    m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
-                    nq,
-                    hd,
-                    cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
-                )],
+                &[if ctx.matrix_units() {
+                    sdpa_rows_split_scratch_numel(
+                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                        nq,
+                        hd,
+                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                    )
+                } else {
+                    1
+                }],
                 DType::F32,
             )?,
             kv_staging: match kv_format {
@@ -1664,6 +1683,38 @@ pub(super) struct Capture {
     pub(super) ple_conv_in: Option<Tensor>,
 }
 
+/// Derives an automatic memory limit for a GGUF load when `--memory-limit-gb`
+/// is not passed. Returns `Some(bytes)` whenever the checkpoint plus
+/// unconstrained scratch and session cache would exceed the machine's safe GPU
+/// budget, so 16–64 GB machines enable paged embeddings and `fit_context` out
+/// of the box without manually passing `--memory-limit-gb`. Leaves machines
+/// with ample headroom (e.g. 128 GB) unconstrained.
+pub(crate) fn auto_gguf_memory_limit(
+    file_bytes: u64,
+    physical_memory: Option<u64>,
+    working_set: u64,
+    simulated_memory: bool,
+) -> Option<u64> {
+    // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
+    // plus headroom (~8 GiB above the weight file).
+    const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
+    // Keep 1.5 GB below Vulkan's recommended working set for compositor/OS.
+    const GPU_HEADROOM: u64 = 1_500_000_000;
+    const MAX_HOST_RESERVE: u64 = 16 << 30;
+
+    let host_cap =
+        physical_memory.map(|ram| ram.saturating_sub((ram / 4).min(MAX_HOST_RESERVE)));
+    let gpu_cap = (!simulated_memory && working_set > GPU_HEADROOM)
+        .then(|| working_set - GPU_HEADROOM);
+    let budget = match (host_cap, gpu_cap) {
+        (Some(h), Some(g)) => h.min(g),
+        (Some(h), None) => h,
+        (None, Some(g)) => g,
+        (None, None) => return None,
+    };
+    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+}
+
 impl Qwen4ExpModel {
     pub fn load(ctx: &MetalContext, dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_with(
@@ -1707,7 +1758,11 @@ impl Qwen4ExpModel {
             let g = crate::gguf::Gguf::open(dir.as_ref())?;
             let config = super::gguf::config_from_gguf(&g)?;
             let ngram_dir = match config.ple {
-                Some(_) => Some(super::gguf::ngram_table_dir(ngram_checkpoint)?),
+                Some(_) => Some(super::gguf::resolve_ngram_source(
+                    dir.as_ref(),
+                    &g,
+                    ngram_checkpoint,
+                )?),
                 None => None,
             };
             let id = super::gguf::gguf_identity(&g, ngram_dir.as_deref())?;
@@ -1728,13 +1783,23 @@ impl Qwen4ExpModel {
             config.indexer.head_dim
         );
         let weights = if gguf_file {
+            let effective_limit = memory_limit.or_else(|| {
+                let file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
+                let ram = machine_memory.or_else(weights::physical_memory);
+                auto_gguf_memory_limit(
+                    file_bytes,
+                    ram,
+                    ctx.recommended_working_set() as u64,
+                    machine_memory.is_some(),
+                )
+            });
             super::gguf::load(
                 ctx,
                 dir.as_ref(),
                 &config,
                 with_mtp,
                 ngram_dir.as_deref(),
-                memory_limit,
+                effective_limit,
             )?
         } else {
             weights::load(
@@ -1802,10 +1867,13 @@ impl Qwen4ExpModel {
     /// as the server allocates it (made here to measure it, with a full
     /// prefill chunk's); [`LanguageModel::max_position_embeddings`] becomes
     /// it, so the server caps `--max-seq` there and refuses longer requests.
-    pub fn fit_context(&mut self, ctx: &MetalContext, limit: u64) -> Result<usize> {
+    pub fn fit_context(
+        &mut self,
+        ctx: &MetalContext,
+        limit: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
         let mtp = self.weights.mtp.is_some();
-        let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-            + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
         let peak = |model: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
             session_peak(&model.config, mtp, model.kv_format, capacity, checkpoints)
@@ -1833,13 +1901,20 @@ impl Qwen4ExpModel {
         };
         // The prefill chunk's scratch (about 0.55 GB per 1024 rows) against
         // the context: a smaller chunk where the full one leaves less than
-        // 32K tokens (of capacity: the context and its lookahead).
+        // 32K tokens (of capacity: the context and its lookahead), or fails to
+        // allocate on a tight GPU heap.
         let (mut allocated, mut context);
         loop {
-            allocated = measure(self, self.context_cap.min(32768))?;
-            context = longest(self, allocated)?;
-            if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 1024 {
-                break;
+            match measure(self, self.context_cap.min(32768)) {
+                Ok(a) => {
+                    allocated = a;
+                    context = longest(self, allocated)?;
+                    if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
+                        break;
+                    }
+                }
+                Err(_) if self.prefill_chunk > 512 => {}
+                Err(e) => return Err(e),
             }
             let smaller = self.prefill_chunk / 2;
             self.set_prefill_chunk(smaller)?;
@@ -1963,8 +2038,13 @@ impl Qwen4ExpModel {
             }
             NgramTable::Paged(_) => {
                 let stage = p.stage.as_ref().expect("paged table without staging");
-                let staged = stage.as_table(rows * heads)?;
-                ple::ple_gather_q4(ctx, pass, &staged, &p.ids, heads, &p.emb)
+                if stage.is_gguf() {
+                    let q = stage.as_qweight(rows * heads)?;
+                    crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, &q, &p.emb)
+                } else {
+                    let staged = stage.as_table(rows * heads)?;
+                    ple::ple_gather_q4(ctx, pass, &staged, &p.ids, heads, &p.emb)
+                }
             }
         }
     }
@@ -3915,31 +3995,33 @@ impl Qwen4ExpModel {
         // Dense attention over that window: a few rows (the verify pass)
         // split the keys across threadgroups, a chunk walks them in the
         // prefill kernel.
-        let dense_attn = |q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor| -> Result<()> {
-            #[cfg(target_os = "linux")]
-            if q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
-                && ps.attn_rows_split.numel()
-                    >= sdpa_rows_split_scratch_numel(
-                        q.shape()[0],
-                        nq,
-                        hd,
-                        pos.max + q.shape()[0],
-                    )
-            {
-                return sdpa_rows_split(
-                    ctx,
-                    pass,
-                    q,
-                    k,
-                    v,
-                    out,
-                    pos,
-                    self.attn_scale,
-                    &ps.attn_rows_split,
-                );
-            }
-            sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
-        };
+        let dense_attn =
+            |q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor| -> Result<()> {
+                #[cfg(target_os = "linux")]
+                if ctx.matrix_units()
+                    && q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && ps.attn_rows_split.numel()
+                        >= sdpa_rows_split_scratch_numel(
+                            q.shape()[0],
+                            nq,
+                            hd,
+                            pos.max + q.shape()[0],
+                        )
+                {
+                    return sdpa_rows_split(
+                        ctx,
+                        pass,
+                        q,
+                        k,
+                        v,
+                        out,
+                        pos,
+                        self.attn_scale,
+                        &ps.attn_rows_split,
+                    );
+                }
+                sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
+            };
 
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
@@ -4117,8 +4199,8 @@ impl Qwen4ExpModel {
                 copy_words(ctx, pass, &shifted, &ps_rows.x)?;
             }
             self.mtp_block_caches(
-                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope, &overrides,
-                x_staged,
+                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope,
+                &overrides, x_staged,
             )?;
         }
         // The chunk's last trunk hidden pairs with the next token, whenever
@@ -5011,6 +5093,23 @@ pub(crate) fn longest_context(
     Ok(context)
 }
 
+/// Headroom kept below the Linux Vulkan GPU heap size (`recommended_working_set`)
+/// for driver-internal allocations (pipelines, command/descriptor pools, page
+/// alignment) that count against the kernel's per-client GPU limit but not
+/// `ctx.current_allocated()`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const GPU_WORKING_SET_HEADROOM: u64 = 512 << 20;
+
+/// Caps a `--memory-limit-gb` byte target to what the GPU heap can actually
+/// allocate (`working_set - GPU_WORKING_SET_HEADROOM`) when the driver exposes
+/// a hard heap limit smaller than the request (for example Linux `drm/asahi`
+/// at its default 50% `gpu_mem_limit_pct`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn cap_limit_to_working_set(limit: u64, working_set: u64) -> u64 {
+    let ceiling = working_set.saturating_sub(GPU_WORKING_SET_HEADROOM);
+    if ceiling > 0 && limit > ceiling { ceiling } else { limit }
+}
+
 /// One attention layer's per-token caches for `capacity` tokens
 /// (`DecodeState::cache_bytes` per layer).
 pub(crate) fn attn_layer_bytes(
@@ -5351,6 +5450,18 @@ impl LanguageModel for Qwen4ExpModel {
 
     const MODEL_ID: &'static str = "Qwen3.8-Flash-Next";
 
+    fn served_id(path: &Path) -> &'static str {
+        let Ok(g) = crate::gguf::Gguf::open(path) else {
+            return Self::MODEL_ID;
+        };
+        if g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64)
+            == Some(2048)
+        {
+            return "qwen4-35b-a3b";
+        }
+        Self::MODEL_ID
+    }
+
     fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
         Qwen4ExpModel::expert_cache_stats(self)
     }
@@ -5410,16 +5521,49 @@ impl LanguageModel for Qwen4ExpModel {
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
-            // A GGUF load under --memory-limit-gb fits its context to it.
-            if let (Some(limit), Some(_)) =
-                (options.memory_limit, model.config.gguf_down_cols)
+            // A GGUF load under an explicit or auto-derived memory limit fits
+            // its context and prefill chunk to that budget (capped on Linux to
+            // stay within Vulkan's GPU working set).
+            if let (Some(requested), Some(_)) =
+                (model.weights.memory_limit, model.config.gguf_down_cols)
             {
-                let context = model.fit_context(ctx, limit)?;
+                let limit = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let working_set = ctx.recommended_working_set() as u64;
+                        let capped = cap_limit_to_working_set(requested, working_set);
+                        if capped < requested && options.memory_limit.is_some() {
+                            eprintln!(
+                                "qwen3.8: lowering --memory-limit-gb {:.1} ({:.1} GB) to {:.1} \
+                                 ({:.1} GB) to stay within the GPU's {:.1} GB working set",
+                                requested as f64 / (1u64 << 30) as f64,
+                                requested as f64 / 1e9,
+                                capped as f64 / (1u64 << 30) as f64,
+                                capped as f64 / 1e9,
+                                working_set as f64 / 1e9,
+                            );
+                        }
+                        capped
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        requested
+                    }
+                };
+                model.weights.memory_limit = Some(limit);
+                let checkpoints = options.session_checkpoints.unwrap_or(
+                    crate::serve::CHECKPOINTS_PER_SESSION
+                        + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+                );
+                let context = model.fit_context(ctx, limit, checkpoints)?;
                 let mtp = model.weights.mtp.is_some();
-                let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
+                let source = if options.memory_limit.is_some() {
+                    "--memory-limit-gb"
+                } else {
+                    "auto memory limit"
+                };
                 eprintln!(
-                    "qwen3.8: --memory-limit-gb {:.1} ({:.1} GB): contexts of up to {context} tokens \
+                    "qwen3.8: {source} {:.1} ({:.1} GB): contexts of up to {context} tokens \
                      (one session of at most {:.2} GB with {checkpoints} snapshots, kept free \
                      for each request; one request at a time), prefill chunks of {} rows; \
                      --max-seq is capped there",

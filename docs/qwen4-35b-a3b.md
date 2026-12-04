@@ -1,0 +1,182 @@
+# Qwen4-35B-A3B from Unsloth GGUFs (16 GB to 128 GB tiers)
+
+lily serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) directly
+from [Unsloth's published GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+through the `qwen4exp` engine (`src/qwen4exp/`, `src/kernels/qwen_gguf.rs`,
+`src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`, `gemm_scalar.comp`).
+It runs on both M5-family GPUs (using cooperative-matrix prompt GEMMs and
+grouped MoE prefill) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using scalar
+tiled BF16 GEMMs and non-matrix attention/GDN/QSA/MoE kernels with zero
+`BFloat16TypeKHR` SPIR-V capabilities).
+
+## Architecture
+
+Qwen4-35B-A3B uses the `qwen4exp` hybrid architecture at a 35B-total / 3B-active
+scale:
+
+- **40 trunk layers** (30 Gated DeltaNet + 10 Qwen Sparse Attention at 3:1) plus
+  **1 embedded MTP draft layer** (`blk.40.*`, full attention).
+- **Hidden size** `H = 2048`, **4 hyper-connection streams** (`hc_width = 8192`,
+  `hc_lowrank = 256`).
+- **MoE**: 256 routed experts, 8 active per token, `moe_intermediate_size = 512`,
+  plus 1 gated shared expert (`shared_expert_intermediate_size = 512`).
+- **Attention**: 16 query heads, 2 KV heads (`head_dim = 256`, 64 rotary dims),
+  4-head sparse indexer (`head_dim = 128`, `top_k = 2048`, compress ratio 4).
+- **GDN**: 16 key heads (`head_dim = 128`), 32 value heads (`head_dim = 128`),
+  4-tap causal conv.
+- **Per-layer n-gram embedding (PLE / engram)**: layer 1, 16 heads × 128 dims
+  (`160 003 584` rows in Unsloth's split file 2), paged on demand from disk /
+  page cache rather than mapped into GPU memory.
+- **Tokenizer and chat template**: `pre = "qwen4"` (BPE with `ignore_merges` and
+  248 320 tokens) and reasoning effort levels `('xhigh', 'high', 'low', 'off')`.
+  Requests passing OpenAI `reasoning_effort: "medium"` are mapped to `"high"` on
+  this template, and `tool_call_id` is forwarded on `tool` messages.
+
+## Recommended quants by RAM tier
+
+Unsloth publishes each quant as a 2-file split: file 1 holds the 40 trunk layers
+and embedded MTP draft layer, and file 2 holds the paged n-gram table
+(`per_layer_token_embd.weight`). Point `--model` at `*-00001-of-00002.gguf`;
+lily automatically discovers the sibling `*-00002-of-00002.gguf` in the same
+directory.
+
+| Tier   | Unsloth quant | File 1 (trunk + MTP) | File 2 (paged engram) | Total on disk | Notes |
+|--------|---------------|---------------------:|----------------------:|--------------:|-------|
+| 16 GB  | `UD-IQ1_M`    |             10.81 GB |    11.52 GB (`IQ4_NL`) |      22.33 GB | Auto-fits out of the box on 16 GB (~11.2 GB allocated; 40K plain / 8K MTP with 7 snapshots, longer with 1 snapshot). |
+| 32 GB  | `UD-IQ4_NL`   |             21.57 GB |    11.52 GB (`IQ4_NL`) |      33.09 GB | Auto-fits out of the box on 32 GB (~22.4 GB allocated, 32K context with MTP / 57K without). Shares file 2 with `UD-IQ1_M`. |
+| 64 GB  | `UD-Q6_K_XL`  |             30.45 GB |    21.76 GB (`Q8_0`)   |      52.21 GB | `Q6_K`/`Q8_0` experts, `Q8_0` dense projections, `Q8_0` engram. |
+| 128 GB | `UD-Q8_K_XL`  |             40.53 GB |    21.76 GB (`Q8_0`)   |      62.29 GB | `Q8_0`/`BF16` experts and projections. Optional 40.96 GB lossless `BF16` engram via `--ngram-checkpoint`. |
+
+`UD-IQ1_M` and `UD-IQ4_NL` share the exact same `IQ4_NL` file 2 (identical
+SHA-256), and `UD-Q6_K_XL` and `UD-Q8_K_XL` share the exact same `Q8_0` file 2.
+
+### Swapping the engram table
+
+Unsloth also publishes standalone engram files under `engram/` in four formats
+(`IQ4_NL` 11.52 GB, `Q5_1` 15.36 GB, `Q8_0` 21.76 GB, `BF16` 40.96 GB). lily's
+paged engram loader (`PagedTable::open_gguf`) supports all four directly. Pass
+any of them with `--ngram-checkpoint` (or `LILY_NGRAM_TABLE`) to override the
+auto-discovered file 2 — for example, pairing `UD-Q8_K_XL` with the lossless
+`BF16` engram on a 128 GB machine:
+
+```sh
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  --ngram-checkpoint ~/models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-BF16.gguf_file \
+  --max-seq 131072
+```
+
+## Running it
+
+On 16 GB and 32 GB machines, lily automatically derives a safe GPU memory limit
+from the machine's RAM and Vulkan working set when `--memory-limit-gb` is
+omitted, enabling paged token embeddings and fitting the context and prefill
+chunk to what remains. Pass `--memory-limit-gb` explicitly to override it.
+
+```sh
+# 16 GB tier (UD-IQ1_M, auto-fits ~11.2 GB GPU allocation out of the box)
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf \
+  --mtp-drafts 2 --checkpoints-per-session 1 --decode-checkpoint-tokens 0 --pin-weights off
+
+# 32 GB tier (UD-IQ4_NL, auto-fits ~22.4 GB GPU allocation out of the box)
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
+  --mtp-drafts 2 --pin-weights off
+
+# 64 GB tier (UD-Q6_K_XL)
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+  --mtp-drafts 2
+
+# 128 GB tier (UD-Q8_K_XL)
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  --max-seq 131072 --mtp-drafts 2
+```
+
+The server advertises model id `qwen4-35b-a3b` on `/v1/models`. On Linux, if
+`--memory-limit-gb` exceeds the GPU heap reported by Vulkan (for example on a
+64 GB machine at the kernel's default 50% `gpu_mem_limit_pct`, ~32.4 GB), lily
+automatically lowers the fit to stay within the GPU working set (512-row prefill
+chunks and ~24–28K context with MTP on `UD-Q6_K_XL`); raising
+`gpu_mem_limit_pct` and `heap_memory_percent=0.84` unlocks the full 44.7 GiB
+budget. On 16 GB M1/M4 kernels where G17 idle VM reclaim is not active yet, the
+default 50% per-client unreclaimable cap is 7,732 MiB — raise it live before
+loading `UD-IQ1_M` (10.81 GB) with
+`echo 84 | sudo tee /sys/class/drm/card*/device/gpu_mem_limit_pct` (or
+persistently via `options aurora mem_limit_pct=84 client_mem_limit_pct=84` in
+`/etc/modprobe.d/`); if an allocation hits that cap, lily prints the exact
+sysfs path in the error message.
+
+## Loader notes
+
+Beyond the `qwen4exp` GGUF transformations described in
+[qwen38-q2.md](qwen38-q2.md), Unsloth's Qwen4-35B-A3B GGUFs use several newer
+llama.cpp `qwen4exp` conventions handled by `src/qwen4exp/gguf.rs`:
+
+- **Merged projections**: `hc_*_down_inject.weight` (zero-copy row views into
+  `down` and `inject`), `attn_qkv_gate.weight` (regrouped into `[qkv, z]`), and
+  `ssm_beta_alpha.weight` (stored as `[beta ; alpha]` in llama.cpp and split /
+  regrouped into lily's `[alpha ; beta]`).
+- **K-quant `ssm_out` column regrouping**: when `ssm_out.weight` uses a 256-value
+  super-block format (`Q4_K`/`Q5_K`/`Q6_K`, as in `UD-IQ1_M`) across 128-wide
+  GDN value heads, each super-block spans two value heads. The loader
+  dequantizes each row, regroups its value heads, and repacks into `Q8_0`
+  (32-value blocks) in parallel on load.
+- **Paged quantized embeddings**: under `--memory-limit-gb`, `token_embd.weight`
+  (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, or `BF16`) stays off the GPU and is
+  dequantized on demand for host-known prompt/decode tokens, while the draft
+  head keeps only its narrow vocabulary rows resident.
+- **Metadata**: `qwen4exp.vocab_size` and `qwen4exp.ple.row_count` are optional
+  and inferred from `tokenizer.ggml.tokens.len()` and `ple.head_offsets` +
+  `ple.head_vocab_sizes` when absent; `ffn_gate_inp_shexp.weight` is accepted as
+  either `[H]` or `[H, 1]`.
+
+## Performance (M1 Air, 16 GB)
+
+Measured 2026-12-04 on a 16 GB M1 MacBook Air (J313, 8-core fanless GPU, AC
+power, Linux `7.3.0-daily6+`, Mesa Borealis) with `UD-IQ1_M` (`10.7 GB`
+resident, `4.4 s` load, 0 swapins):
+
+| Workload | Prefill | Decode | Notes |
+|---|---:|---:|---|
+| `lily-bench` 128p / 64d, `--drafts 0` | 31.7 tok/s | 13.6 tok/s | 40 952-token fitted context |
+| `lily-bench` 512p / 64d, `--drafts 0` | 34.7 tok/s | 13.4 tok/s | |
+| `lily-bench` 128p / 64d, `--drafts 2` | 31.6 tok/s | 19.0 tok/s | 95.5% draft acceptance (synthetic) |
+| Live `lily` HTTP server, `--mtp-drafts 2` | — | 15.4–17.1 tok/s | 60–73% draft acceptance across factual Q&A, Rust coding, reasoning (`think low`), and math prompts |
+
+M4 Air and M5 Max benchmark tables are pending.
+
+## Verification
+
+Verified live end-to-end across all four Unsloth tiers on Linux Vulkan (RADV,
+non-matrix-unit path) on 2026-12-03:
+
+- `UD-IQ1_M` (16 GB tier): `lily-qwen38 selfcheck` passed (argmax `271 == 271`,
+  KL `9.04e-4`, finite); HTTP server at `--memory-limit-gb 12` fitted 49 144
+  tokens (11.4 GB allocated), `--mtp-drafts 2` matched `--mtp-drafts 0`
+  verbatim on greedy generation (96/96 tokens, 81.9% draft acceptance).
+- `UD-IQ4_NL` (32 GB tier): `lily-qwen38 selfcheck` passed (argmax `271 == 271`,
+  KL `7.19e-4`, finite); HTTP server at `--memory-limit-gb 22` fitted 32 760
+  tokens with MTP (57 336 without), `--mtp-drafts 2` matched `--mtp-drafts 0`
+  verbatim on greedy generation (96/96 tokens, 71.8% draft acceptance).
+- `UD-Q6_K_XL` (64 GB tier): `lily-qwen38 selfcheck` passed (argmax `271 == 271`,
+  KL `3.27e-3`, finite); HTTP server at `--memory-limit-gb 34` fitted 237 560
+  tokens with MTP (31.9 GB allocated), `/v1/models` returned `qwen4-35b-a3b`,
+  `--mtp-drafts 2` ran at 76.0% draft acceptance matching plain greedy output
+  up to a single newline rounding tie.
+- `UD-Q8_K_XL` (128 GB tier): `lily-qwen38 selfcheck` passed (argmax
+  `271 == 271`, KL `1.32e-3`, finite) and matched `UD-Q6_K_XL` on greedy chat.
+- Unit and GPU tests cover every quant type (`IQ1_M`, `IQ2_XXS/XS/S`,
+  `IQ3_XXS`, `IQ4_NL/XS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`,
+  `BF16`, `MXFP4`), GGUF paged engram tables, quantized paged embeddings,
+  K-quant `ssm_out` column regrouping, Qwen4 tokenizer/chat template effort
+  mapping, and zero matrix-unit SPIR-V capabilities across all 72 non-matrix
+  Qwen4 shaders.
+- Verified on Apple M5 Pro (`G17S B1`, 64 GB, Linux/Borealis, cooperative-matrix
+  path): `qwen4_grouped_experts_match_gathers_for_all_tier_types` passes across
+  all 9 tier quant pairs in both 64-row and 128-row tiles; `UD-Q6_K_XL` passed
+  `lily-qwen38 selfcheck` (argmax `271 == 271`, KL `4.07e-2`, finite) and live
+  HTTP serving with `--mtp-drafts 2` (~82–89 tok/s decode, 70.9% draft
+  acceptance, matching `--mtp-drafts 0` on greedy generation).

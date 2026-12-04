@@ -1856,13 +1856,20 @@ impl Qwen4ExpModel {
         };
         // The prefill chunk's scratch (about 0.55 GB per 1024 rows) against
         // the context: a smaller chunk where the full one leaves less than
-        // 32K tokens (of capacity: the context and its lookahead).
+        // 32K tokens (of capacity: the context and its lookahead), or fails to
+        // allocate on a tight GPU heap.
         let (mut allocated, mut context);
         loop {
-            allocated = measure(self, self.context_cap.min(32768))?;
-            context = longest(self, allocated)?;
-            if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
-                break;
+            match measure(self, self.context_cap.min(32768)) {
+                Ok(a) => {
+                    allocated = a;
+                    context = longest(self, allocated)?;
+                    if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
+                        break;
+                    }
+                }
+                Err(_) if self.prefill_chunk > 512 => {}
+                Err(e) => return Err(e),
             }
             let smaller = self.prefill_chunk / 2;
             self.set_prefill_chunk(smaller)?;
@@ -5041,6 +5048,23 @@ pub(crate) fn longest_context(
     Ok(context)
 }
 
+/// Headroom kept below the Linux Vulkan GPU heap size (`recommended_working_set`)
+/// for driver-internal allocations (pipelines, command/descriptor pools, page
+/// alignment) that count against the kernel's per-client GPU limit but not
+/// `ctx.current_allocated()`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const GPU_WORKING_SET_HEADROOM: u64 = 512 << 20;
+
+/// Caps a `--memory-limit-gb` byte target to what the GPU heap can actually
+/// allocate (`working_set - GPU_WORKING_SET_HEADROOM`) when the driver exposes
+/// a hard heap limit smaller than the request (for example Linux `drm/asahi`
+/// at its default 50% `gpu_mem_limit_pct`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn cap_limit_to_working_set(limit: u64, working_set: u64) -> u64 {
+    let ceiling = working_set.saturating_sub(GPU_WORKING_SET_HEADROOM);
+    if ceiling > 0 && limit > ceiling { ceiling } else { limit }
+}
+
 /// One attention layer's per-token caches for `capacity` tokens
 /// (`DecodeState::cache_bytes` per layer).
 pub(crate) fn attn_layer_bytes(
@@ -5453,9 +5477,33 @@ impl LanguageModel for Qwen4ExpModel {
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
             // A GGUF load under --memory-limit-gb fits its context to it.
-            if let (Some(limit), Some(_)) =
+            if let (Some(requested), Some(_)) =
                 (options.memory_limit, model.config.gguf_down_cols)
             {
+                let limit = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let working_set = ctx.recommended_working_set() as u64;
+                        let capped = cap_limit_to_working_set(requested, working_set);
+                        if capped < requested {
+                            eprintln!(
+                                "qwen3.8: lowering --memory-limit-gb {:.1} ({:.1} GB) to {:.1} \
+                                 ({:.1} GB) to stay within the GPU's {:.1} GB working set",
+                                requested as f64 / (1u64 << 30) as f64,
+                                requested as f64 / 1e9,
+                                capped as f64 / (1u64 << 30) as f64,
+                                capped as f64 / 1e9,
+                                working_set as f64 / 1e9,
+                            );
+                        }
+                        capped
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        requested
+                    }
+                };
+                model.weights.memory_limit = Some(limit);
                 let context = model.fit_context(ctx, limit)?;
                 let mtp = model.weights.mtp.is_some();
                 let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION

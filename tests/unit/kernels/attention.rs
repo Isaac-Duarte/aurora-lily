@@ -1673,7 +1673,11 @@ fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
 #[test]
 fn sdpa_prefill_m8_matches_cpu_and_boundary() {
     let ctx = MetalContext::new().expect("metal context");
-    if !ctx.matrix8_f16() {
+    if !ctx.matrix8_f16()
+        || ctx.max_workgroup_invocations() < SDPA_PREFILL_M8_THREADS
+        || ctx.max_workgroup_shared_memory() < SDPA_PREFILL_M8_SHARED_BYTES
+        || !ctx.subgroup_arithmetic_vote()
+    {
         return;
     }
     let m8 = SDPA_PREFILL_M8_KERNEL;
@@ -1683,6 +1687,104 @@ fn sdpa_prefill_m8_matches_cpu_and_boundary() {
     check_sdpa_prefill_with(m8, 33, 12, 2, 256, 80, 47, 114);
     check_sdpa_prefill_with(m8, 65, 16, 4, 256, 256, 19, 115);
     check_sdpa_prefill_with(m8, 129, 16, 2, 256, 256, 33, 116);
+}
+
+/// Capability and limit gating for `sdpa_prefill_m8` refuses devices that do
+/// not meet its workgroup invocation (256), shared-memory (22,408 B), or
+/// subgroup arithmetic+vote requirements, falling back to `sdpa_prefill_tiled`.
+#[test]
+fn sdpa_prefill_m8_capability_gate_checks_all_limits() {
+    assert!(sdpa_prefill_m8_eligible(false, true, 256, 22_408, true, 32, 224));
+    assert!(sdpa_prefill_m8_eligible(false, true, 1024, 32_768, true, 256, 0));
+    // 128-invocation limit must stay on sdpa_prefill_tiled.
+    assert!(!sdpa_prefill_m8_eligible(false, true, 128, 32_768, true, 32, 224));
+    // Vulkan 1.3 minimum 16 KiB shared memory must stay on sdpa_prefill_tiled.
+    assert!(!sdpa_prefill_m8_eligible(false, true, 256, 16_384, true, 32, 224));
+    // Missing subgroup arithmetic/vote support must stay on sdpa_prefill_tiled.
+    assert!(!sdpa_prefill_m8_eligible(false, true, 256, 32_768, false, 32, 224));
+    // 16x16 matrix-unit GPUs or devices without 8x8x8 FP16 stay off m8.
+    assert!(!sdpa_prefill_m8_eligible(true, true, 256, 32_768, true, 256, 0));
+    assert!(!sdpa_prefill_m8_eligible(false, false, 256, 32_768, true, 256, 0));
+    // Short prompts below the measured crossover stay on sdpa_prefill_tiled.
+    assert!(!sdpa_prefill_m8_eligible(false, true, 256, 32_768, true, 16, 256));
+    assert!(!sdpa_prefill_m8_eligible(false, true, 256, 32_768, true, 128, 0));
+}
+
+/// `sdpa_prefill_m8` preserves full BF16 dynamic range (values beyond FP16 max
+/// 65504 and subnormal V below 2^-14) via its exact F32 replay fallback.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix8_f16()
+        || ctx.max_workgroup_invocations() < SDPA_PREFILL_M8_THREADS
+        || ctx.max_workgroup_shared_memory() < SDPA_PREFILL_M8_SHARED_BYTES
+        || !ctx.subgroup_arithmetic_vote()
+    {
+        return;
+    }
+    let (m, nq, kvh, d, max_seq, base_len) = (32usize, 4usize, 2usize, 256usize, 64usize, 16usize);
+    let scale = 1.0 / (d as f32).sqrt();
+    let filled = base_len + m;
+
+    // Case 1: V = 131072.0 (> FP16 max 65504) with equal scores -> output must be exact 131072.0.
+    let q = vec![0.0f32; m * nq * d];
+    let k = vec![0.0f32; kvh * max_seq * d];
+    let mut v = vec![0.0f32; kvh * max_seq * d];
+    for h in 0..kvh {
+        for pos in 0..filled {
+            for i in 0..d {
+                v[(h * max_seq + pos) * d + i] = if (i & 1) == 0 { 131072.0 } else { -131072.0 };
+            }
+        }
+    }
+    let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
+    let tk = Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
+    let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
+    let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out");
+    let pass = ctx.begin().expect("pass");
+    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv, &out, base_len.into(), scale)
+        .expect("sdpa_m8 overflow");
+    pass.commit_wait().expect("commit");
+    let got = out.to_f32().expect("read");
+    for (idx, &val) in got.iter().enumerate() {
+        let want = if (idx & 1) == 0 { 131072.0 } else { -131072.0 };
+        assert_eq!(val, want, "overflow fallback mismatch at {idx}: got {val}, want {want}");
+    }
+
+    // Case 2: Uniformly subnormal-in-FP16 V = 1e-20 -> must not flush to 0.
+    let v_tiny_val = cpu_ref::round_bf16(&[1e-20f32])[0];
+    let mut v_tiny = vec![0.0f32; kvh * max_seq * d];
+    for h in 0..kvh {
+        for pos in 0..filled {
+            for i in 0..d {
+                v_tiny[(h * max_seq + pos) * d + i] = v_tiny_val;
+            }
+        }
+    }
+    let tv_tiny = Tensor::from_f32_as_bf16(&ctx, &v_tiny, &[kvh, max_seq, d]).expect("v_tiny");
+    let out_tiny = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_tiny");
+    let pass = ctx.begin().expect("pass");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv_tiny,
+        &out_tiny,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 subnormal");
+    pass.commit_wait().expect("commit");
+    let got_tiny = out_tiny.to_f32().expect("read_tiny");
+    for (idx, &val) in got_tiny.iter().enumerate() {
+        assert!(
+            (val - v_tiny_val).abs() <= v_tiny_val * 2e-2,
+            "subnormal fallback mismatch at {idx}: got {val:e}, want {v_tiny_val:e}"
+        );
+    }
 }
 
 /// Fused `sdpa_decode_split64_gated` is bit-for-bit identical to

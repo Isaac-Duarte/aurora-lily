@@ -753,6 +753,11 @@ struct Dev {
     calibrated: Option<ash::khr::calibrated_timestamps::Device>,
     /// `limits.maxComputeWorkGroupInvocations` (capped by `maxComputeWorkGroupSize[0]`).
     max_workgroup_invocations: usize,
+    /// `limits.maxComputeSharedMemorySize`, in bytes.
+    max_workgroup_shared_memory: usize,
+    /// Whether compute shaders support `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT` and
+    /// `VK_SUBGROUP_FEATURE_VOTE_BIT`.
+    subgroup_arithmetic_vote: bool,
     /// Static read-only GPU buffer holding ggml's IQ lookup tables.
     iq_luts: IqLuts,
 }
@@ -1230,6 +1235,8 @@ impl Dev {
                 .max_compute_work_group_invocations
                 .min(props.properties.limits.max_compute_work_group_size[0])
                 as usize;
+            let max_workgroup_shared_memory =
+                props.properties.limits.max_compute_shared_memory_size as usize;
             let default_width = v11_props.subgroup_size;
             // SPIR-V 1.6 allows a Vulkan 1.3 driver to choose a varying
             // subgroup size whenever min != max unless required_subgroup_size
@@ -1260,6 +1267,14 @@ impl Dev {
                 } else {
                     max_workgroup_invocations
                 };
+
+            let subgroup_arithmetic_vote = v11_props
+                .subgroup_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+                && v11_props.subgroup_supported_operations.contains(
+                    vk::SubgroupFeatureFlags::ARITHMETIC
+                        | vk::SubgroupFeatureFlags::VOTE,
+                );
 
             let iq_luts = match IqLuts::new(&device, memory_type) {
                 Ok(luts) => luts,
@@ -1303,6 +1318,8 @@ impl Dev {
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
+                max_workgroup_shared_memory,
+                subgroup_arithmetic_vote,
                 iq_luts,
             }))
         }
@@ -3544,6 +3561,16 @@ impl MetalContext {
     /// Maximum 1D compute workgroup size supported by the device.
     pub fn max_workgroup_invocations(&self) -> usize {
         self.dev.max_workgroup_invocations
+    }
+
+    /// Maximum compute workgroup shared memory size supported by the device, in bytes.
+    pub fn max_workgroup_shared_memory(&self) -> usize {
+        self.dev.max_workgroup_shared_memory
+    }
+
+    /// Whether compute shaders support subgroup arithmetic and vote operations.
+    pub fn subgroup_arithmetic_vote(&self) -> bool {
+        self.dev.subgroup_arithmetic_vote
     }
 
     /// Whether the device offers, and the context enabled, the cooperative

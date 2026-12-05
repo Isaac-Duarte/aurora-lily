@@ -647,11 +647,15 @@ pub fn sdpa_prefill<'t>(
     let mut kernel = sdpa_prefill_kernel(ctx);
     let m_rows = q.shape().first().copied().unwrap_or(0);
     if kernel == SDPA_PREFILL_ROWS_KERNEL {
-        if !ctx.matrix_units()
-            && ctx.matrix8_f16()
-            && m_rows >= SDPA_PREFILL_M8_MIN_ROWS
-            && base_len.max + m_rows >= SDPA_PREFILL_M8_MIN_CTX
-        {
+        if sdpa_prefill_m8_eligible(
+            ctx.matrix_units(),
+            ctx.matrix8_f16(),
+            ctx.max_workgroup_invocations(),
+            ctx.max_workgroup_shared_memory(),
+            ctx.subgroup_arithmetic_vote(),
+            m_rows,
+            base_len.max,
+        ) {
             kernel = SDPA_PREFILL_M8_KERNEL;
         } else if m_rows >= SDPA_PREFILL_TILED_MIN_ROWS {
             kernel = SDPA_PREFILL_TILED_KERNEL;
@@ -809,6 +813,33 @@ pub(crate) const SDPA_PREFILL_M8_MIN_ROWS: usize = 32;
 /// Total sequence context (`base + m`) threshold where [`SDPA_PREFILL_M8_KERNEL`]
 /// overtakes [`SDPA_PREFILL_TILED_KERNEL`] (four 64-key blocks).
 pub(crate) const SDPA_PREFILL_M8_MIN_CTX: usize = 256;
+/// Fixed workgroup invocation count required by [`SDPA_PREFILL_M8_KERNEL`].
+pub(crate) const SDPA_PREFILL_M8_THREADS: usize = 256;
+/// Exact workgroup shared-memory footprint (bytes) of [`SDPA_PREFILL_M8_KERNEL`]:
+/// `fa_qp` (32*72*2 = 4608) + `fa_kv` (64*72*2 = 9216) + `fa_s` (32*64*4 = 8192)
+/// + `fa_max`/`fa_sum`/`fa_corr` (3*32*4 = 384) + `fa_ovf`/`fa_max_v` (8) = 22408 B.
+pub(crate) const SDPA_PREFILL_M8_SHARED_BYTES: usize = 22_408;
+
+/// Pure capability and geometry gate for upgrading `sdpa_prefill_rows` to
+/// [`SDPA_PREFILL_M8_KERNEL`] without exceeding Vulkan 1.3 device limits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_prefill_m8_eligible(
+    matrix_units: bool,
+    matrix8_f16: bool,
+    max_workgroup_invocations: usize,
+    max_workgroup_shared_memory: usize,
+    subgroup_arithmetic_vote: bool,
+    m_rows: usize,
+    base_max: usize,
+) -> bool {
+    !matrix_units
+        && matrix8_f16
+        && max_workgroup_invocations >= SDPA_PREFILL_M8_THREADS
+        && max_workgroup_shared_memory >= SDPA_PREFILL_M8_SHARED_BYTES
+        && subgroup_arithmetic_vote
+        && m_rows >= SDPA_PREFILL_M8_MIN_ROWS
+        && base_max.saturating_add(m_rows) >= SDPA_PREFILL_M8_MIN_CTX
+}
 /// The same tile with the scores in registers (attention_cm2.comp), on
 /// VK_NV_cooperative_matrix2's conversions, reductions and per-element
 /// operations; same arguments and geometry.

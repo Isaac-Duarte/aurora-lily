@@ -10,6 +10,11 @@
 // 1x8 subgroup tiling for P*V (4x4 MatC8 over 32 output columns per subgroup),
 // and batched 4-tile subgroup rescaling in `fa_s`.
 //
+// Range preservation: Q, K, and V are staged as FP16 for 8x8x8 cooperative
+// matrices; any workgroup whose loaded Q/K/V exceeds FP16 max (65504,
+// 0x477fe000) or whose nonzero V is entirely subnormal (< 2^-14, 0x38800000)
+// replays its rows in exact F32 before writing O, preserving full BF16 range.
+//
 // Buffers: 0 Q (bf16 [M, NQ, 256]), 1 K (bf16 [KVH, max_seq, 256]),
 //          2 V (bf16 [KVH, max_seq, 256]), 3 O (bf16 [M, NQ, 256]).
 // Params: 4 max_seq, 5 base, 6 M, 7 NQ, 8 group, 9 scale (f32).
@@ -30,12 +35,14 @@
 #define FA8_V_STRIDE 264u
 #define FA8_NEG_INF (-1.0 / 0.0)
 #define FA8_LOG2E 1.4426950408889634
+#define FA8_F16_MAX_BITS 0x477fe000u
+#define FA8_F16_MIN_NORM_BITS 0x38800000u
 
 #define MatA8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MatB8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 
-// Shared memory layout (22,400 B):
+// Shared memory layout (22,408 B):
 // - fa_qp: 32x64 Q slice (stride 72) during Q*K^T; 32x64 softmax P during P*V.
 // - fa_kv: 64x64 K slice (stride 72) during Q*K^T; 16x256 V slice (stride 264) during P*V.
 // - fa_s:  32x64 F32 scores after Q*K^T; 8x256 subgroup scratch (4 tiles/SG) for O rescale & store.
@@ -45,9 +52,19 @@ shared float fa_s[FA8_BQ * FA8_BK];
 shared float fa_max[FA8_BQ];
 shared float fa_sum[FA8_BQ];
 shared float fa_corr[FA8_BQ];
+shared uint fa_ovf;
+shared uint fa_max_v;
 
 vec4 fa8_bf4(uvec2 u) {
     return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+
+uint fa8_bf16_uvec4_max_abs(uvec4 v) {
+    const uvec4 lo = (v << 16u) & uvec4(0x7fffffffu);
+    const uvec4 hi = v & uvec4(0x7fff0000u);
+    const uvec4 m = max(lo, hi);
+    const uvec2 m2 = max(m.xy, m.zw);
+    return max(m2.x, m2.y);
 }
 
 void fa8_store_qp(uvec4 v, uint dst) {
@@ -88,6 +105,10 @@ void main() {
         fa_sum[tid] = 0.0;
         fa_corr[tid] = 1.0;
     }
+    if (tid == 0u) {
+        fa_ovf = 0u;
+        fa_max_v = 0u;
+    }
 
     // Q*K^T: 2 (M: 16 rows) x 4 (N: 16 cols of S).
     const uint sg_m = (sg >> 2u) * 16u;
@@ -99,14 +120,14 @@ void main() {
     const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
     const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
 
-    const uint64_t q_head = arg(0) + 2u * uint64_t(hq) * FA8_D;
-    const uint64_t q_row_stride_b = 2u * uint64_t(NQ) * FA8_D;
     const uint64_t k_head = arg(1) + 2u * uint64_t(kh) * uint64_t(max_seq) * FA8_D;
     const uint64_t v_head = arg(2) + 2u * uint64_t(kh) * uint64_t(max_seq) * FA8_D;
 
     const uint qr = tid >> 3u;
     const uint qc = (tid & 7u) * 8u;
-    const uint64_t q_ptr0 = q_head + uint64_t(q0 + min(qr, rows - 1u)) * q_row_stride_b + 2u * uint64_t(qc);
+    const uint64_t q_ptr0 =
+        arg(0) + 2u * uint64_t(hq) * FA8_D +
+        uint64_t(q0 + min(qr, rows - 1u)) * (2u * uint64_t(NQ) * FA8_D) + 2u * uint64_t(qc);
     const uint q_dst = qr * FA8_QK_STRIDE + qc;
 
     MatC8 acc[4][4];
@@ -115,6 +136,7 @@ void main() {
             acc[i][d] = MatC8(0.0);
         }
     }
+    uint local_max_v = 0u;
     barrier();
 
     const uint max_kv = base + q0 + rows;
@@ -126,13 +148,17 @@ void main() {
             s_acc[i][1] = MatC8(0.0);
         }
         [[dont_unroll]] for (uint d0 = 0u; d0 < FA8_D; d0 += 64u) {
-            fa8_store_qp(U32x4(q_ptr0 + 2u * uint64_t(d0)).v[0], q_dst);
+            const uvec4 qv = U32x4(q_ptr0 + 2u * uint64_t(d0)).v[0];
+            if (fa8_bf16_uvec4_max_abs(qv) > FA8_F16_MAX_BITS) atomicOr(fa_ovf, 1u);
+            fa8_store_qp(qv, q_dst);
             [[unroll]] for (uint p = 0u; p < 2u; ++p) {
                 const uint kr = p * 32u + qr;
                 const uint k_dst = kr * FA8_QK_STRIDE + qc;
                 const uint k_row = j + kr;
                 if (k_row < max_kv) {
-                    fa8_store_kv(U32x4(k_head + 2u * (uint64_t(k_row) * FA8_D + d0 + qc)).v[0], k_dst);
+                    const uvec4 kv = U32x4(k_head + 2u * (uint64_t(k_row) * FA8_D + d0 + qc)).v[0];
+                    if (fa8_bf16_uvec4_max_abs(kv) > FA8_F16_MAX_BITS) atomicOr(fa_ovf, 1u);
+                    fa8_store_kv(kv, k_dst);
                 } else {
                     [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[k_dst + z] = float16_t(0.0);
                 }
@@ -238,7 +264,9 @@ void main() {
                 const uint v_dst = vr * FA8_V_STRIDE + vc;
                 const uint v_row = j + kb + vr;
                 if (v_row < max_kv) {
-                    fa8_store_kv(U32x4(v_head + 2u * (uint64_t(v_row) * FA8_D + vc)).v[0], v_dst);
+                    const uvec4 vv = U32x4(v_head + 2u * (uint64_t(v_row) * FA8_D + vc)).v[0];
+                    local_max_v = max(local_max_v, fa8_bf16_uvec4_max_abs(vv));
+                    fa8_store_kv(vv, v_dst);
                 } else {
                     [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[v_dst + z] = float16_t(0.0);
                 }
@@ -266,8 +294,62 @@ void main() {
         }
     }
 
+    const uint64_t o_row_stride_b = 2u * uint64_t(arg_u32(7)) * FA8_D;
+    const uint64_t o_head = arg(3) + 2u * uint64_t(gl_WorkGroupID.y) * FA8_D;
+
+    // 4b. Preserve full BF16 dynamic range: if any Q/K/V element overflowed
+    // FP16 (> 65504) or all nonzero V values underflowed FP16 normal range,
+    // replay this workgroup's rows in exact F32 before writing O.
+    const uint sg_mv = subgroupMax(local_max_v);
+    if (local_max_v > FA8_F16_MAX_BITS) {
+        atomicOr(fa_ovf, 1u);
+    }
+    if (lane == 0u) {
+        atomicMax(fa_max_v, sg_mv);
+    }
+    barrier();
+
+    if (fa_ovf != 0u || (fa_max_v != 0u && fa_max_v < FA8_F16_MIN_NORM_BITS)) {
+        const float f_scale = arg_f32(9);
+        const uint64_t fq_head = arg(0) + 2u * uint64_t(gl_WorkGroupID.y) * FA8_D;
+        [[dont_unroll]] for (uint r = sg; r < rows; r += 8u) {
+            const uint lim = base + q0 + r;
+            const uint64_t qr_ptr = fq_head + uint64_t(q0 + r) * o_row_stride_b;
+            [[dont_unroll]] for (uint c = 0u; c < 8u; ++c) {
+                fa_s[out_base + lane + 32u * c] = 0.0;
+            }
+            float m_f = FA8_NEG_INF;
+            float l_f = 0.0;
+            [[dont_unroll]] for (uint k_pos = 0u; k_pos <= lim; ++k_pos) {
+                const uint64_t kr_ptr = k_head + 2u * uint64_t(k_pos) * FA8_D;
+                float dot_qk = 0.0;
+                [[dont_unroll]] for (uint c = 0u; c < 8u; ++c) {
+                    const uint col = lane + 32u * c;
+                    dot_qk += bf16_value(U16(qr_ptr).v[col]) * bf16_value(U16(kr_ptr).v[col]);
+                }
+                const float s = subgroupAdd(dot_qk) * f_scale;
+                const float m_new = max(m_f, s);
+                const float corr = (m_f == FA8_NEG_INF || m_new == FA8_NEG_INF) ? 0.0 : exp(m_f - m_new);
+                const float p = (m_new == FA8_NEG_INF) ? 0.0 : exp(s - m_new);
+                l_f = l_f * corr + p;
+                m_f = m_new;
+                const uint64_t vr_ptr = v_head + 2u * uint64_t(k_pos) * FA8_D;
+                [[dont_unroll]] for (uint c = 0u; c < 8u; ++c) {
+                    const uint col = lane + 32u * c;
+                    fa_s[out_base + col] = fa_s[out_base + col] * corr + p * bf16_value(U16(vr_ptr).v[col]);
+                }
+            }
+            const float inv_l = 1.0 / l_f;
+            const uint64_t or_ptr = o_head + uint64_t(q0 + r) * o_row_stride_b;
+            [[dont_unroll]] for (uint c = 0u; c < 8u; ++c) {
+                const uint col = lane + 32u * c;
+                U16(or_ptr).v[col] = bf16_bits(fa_s[out_base + col] * inv_l);
+            }
+        }
+        return;
+    }
+
     // 5. Normalize and store BF16 O.
-    const uint64_t o_head = arg(3) + 2u * uint64_t(hq) * FA8_D;
     [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
         const uint r0 = 8u * i + lr0;
         const uint r1 = 8u * i + lr1;
@@ -281,11 +363,11 @@ void main() {
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         [[unroll]] for (uint d = 0u; d < 4u; ++d) {
             if (r0 < rows) {
-                const uint64_t p0 = o_head + uint64_t(q0 + r0) * q_row_stride_b + 2u * uint64_t(sg_d + 8u * d + lc0);
+                const uint64_t p0 = o_head + uint64_t(q0 + r0) * o_row_stride_b + 2u * uint64_t(sg_d + 8u * d + lc0);
                 U16(p0).v[0] = bf16_bits(fa_s[out_base + 64u * d + e0] * inv0);
             }
             if (r1 < rows) {
-                const uint64_t p1 = o_head + uint64_t(q0 + r1) * q_row_stride_b + 2u * uint64_t(sg_d + 8u * d + lc1);
+                const uint64_t p1 = o_head + uint64_t(q0 + r1) * o_row_stride_b + 2u * uint64_t(sg_d + 8u * d + lc1);
                 U16(p1).v[0] = bf16_bits(fa_s[out_base + 64u * d + e1] * inv1);
             }
         }

@@ -114,8 +114,6 @@ shared uint qsm8_ovf;
 shared uint qsm8_max_w;
 shared uint qsm8_max_x;
 shared uint qsm8_step_oob[2];
-shared uint qsm8_oob_steps[16];
-shared uint qsm8_any_oob;
 
 #if defined(QSM8_IQ4_NL) || defined(QSM8_IQ4_XS)
 shared u16vec2 qsm8_lut[256];
@@ -359,32 +357,22 @@ uint64_t qsm8_y_row(uint i) {
     return uint64_t(U32(arg(3)).v[qsm8_first + i]) * uint64_t(qsm8_ldy);
 }
 
-float qsm8_replay_oob_steps(uint64_t xr, uint64_t wr, uint K) {
-    float acc = 0.0;
-    const uint nwords = min(16u, ((K >> 5u) + 31u) >> 5u);
-    for (uint wi = 0u; wi < nwords; wi++) {
-        uint mask = qsm8_oob_steps[wi];
-        while (mask != 0u) {
-            const uint bit = uint(findLSB(mask));
-            mask &= mask - 1u;
-            const uint st = (wi << 5u) | bit;
-            const uint k0 = st << 5u;
-            float w32[32];
-            glm53_decode(QSM8_GLM53_TYPE, wr, st, w32);
-            for (uint q = 0u; q < 4u; q++) {
-                const uvec4 xv = U32x4(xr + 2u * uint64_t(k0 + 8u * q)).v[0];
-                const vec4 x0 = qsm8_bf16_vec4(xv.xy);
-                const vec4 x1 = qsm8_bf16_vec4(xv.zw);
-                acc = fma(w32[8u * q + 0u], x0.x, acc);
-                acc = fma(w32[8u * q + 1u], x0.y, acc);
-                acc = fma(w32[8u * q + 2u], x0.z, acc);
-                acc = fma(w32[8u * q + 3u], x0.w, acc);
-                acc = fma(w32[8u * q + 4u], x1.x, acc);
-                acc = fma(w32[8u * q + 5u], x1.y, acc);
-                acc = fma(w32[8u * q + 6u], x1.z, acc);
-                acc = fma(w32[8u * q + 7u], x1.w, acc);
-            }
-        }
+float qsm8_step_fp32(float acc, uint64_t xr, uint64_t wr, uint st) {
+    const uint k0 = st << 5u;
+    float w32[32];
+    glm53_decode(QSM8_GLM53_TYPE, wr, st, w32);
+    for (uint q = 0u; q < 4u; q++) {
+        const uvec4 xv = U32x4(xr + 2u * uint64_t(k0 + 8u * q)).v[0];
+        const vec4 x0 = qsm8_bf16_vec4(xv.xy);
+        const vec4 x1 = qsm8_bf16_vec4(xv.zw);
+        acc = fma(w32[8u * q + 0u], x0.x, acc);
+        acc = fma(w32[8u * q + 1u], x0.y, acc);
+        acc = fma(w32[8u * q + 2u], x0.z, acc);
+        acc = fma(w32[8u * q + 3u], x0.w, acc);
+        acc = fma(w32[8u * q + 4u], x1.x, acc);
+        acc = fma(w32[8u * q + 5u], x1.y, acc);
+        acc = fma(w32[8u * q + 6u], x1.z, acc);
+        acc = fma(w32[8u * q + 7u], x1.w, acc);
     }
     return acc;
 }
@@ -418,14 +406,12 @@ void main() {
     }
 
     qsm8_init_lut();
-    if (tid < 16u) qsm8_oob_steps[tid] = 0u;
     if (tid == 0u) {
         qsm8_ovf = 0u;
         qsm8_max_w = 0u;
         qsm8_max_x = 0u;
         qsm8_step_oob[0] = 0u;
         qsm8_step_oob[1] = 0u;
-        qsm8_any_oob = 0u;
     }
     barrier();
 
@@ -479,14 +465,6 @@ void main() {
         const bool oob_now = qsm8_step_oob[slot] != 0u;
         if (tid == 0u) {
             qsm8_step_oob[slot ^ 1u] = 0u;
-            if (oob_now) {
-                qsm8_any_oob = 1u;
-                if (step < 512u) {
-                    qsm8_oob_steps[step >> 5u] |= (1u << (step & 31u));
-                } else {
-                    atomicOr(qsm8_ovf, 1u);
-                }
-            }
         }
         if (!oob_now) {
             max_w_bits = max(max_w_bits, step_mw);
@@ -508,6 +486,40 @@ void main() {
                             acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
                         }
                     }
+                }
+            }
+        } else if (sg_m < rows) {
+            // Replay only this 32-element K-step in exact FP32 directly onto
+            // the running accumulator so step order matches qsm_tile_32().
+            const uint out_base = sg * 64u;
+            const uint e0 = 2u * lane;
+            const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+            const uint e1 = e0 + 1u;
+            const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                const uint r0 = sg_m + 8u * i + lr0;
+                const uint r1 = sg_m + 8u * i + lr1;
+                const uint64_t xr0 = r0 < rows ? (arg(0) + 2u * qsm8_x_row(r0)) : 0ul;
+                const uint64_t xr1 = r1 < rows ? (arg(0) + 2u * qsm8_x_row(r1)) : 0ul;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatStore(acc[i][j], qsm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    const uint c0 = n0 + sg_n + 8u * j + lc0;
+                    if (r0 < rows && c0 < N) {
+                        qsm8_out[out_base + e0] = qsm8_step_fp32(
+                            qsm8_out[out_base + e0], xr0,
+                            W + uint64_t(c0 - n0) * uint64_t(row_bytes), step);
+                    }
+                    const uint c1 = n0 + sg_n + 8u * j + lc1;
+                    if (r1 < rows && c1 < N) {
+                        qsm8_out[out_base + e1] = qsm8_step_fp32(
+                            qsm8_out[out_base + e1], xr1,
+                            W + uint64_t(c1 - n0) * uint64_t(row_bytes), step);
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    coopMatLoad(acc[i][j], qsm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
                 }
             }
         }
@@ -570,21 +582,11 @@ void main() {
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             const uint c0 = n0 + sg_n + 8u * j + lc0;
             if (r0 < rows && c0 < N) {
-                float v0 = qsm8_out[out_base + e0];
-                if (qsm8_any_oob != 0u) {
-                    v0 += qsm8_replay_oob_steps(arg(0) + 2u * qsm8_x_row(r0),
-                                                W + uint64_t(c0 - n0) * uint64_t(row_bytes), K);
-                }
-                qsm8_store_out(arg(2) + 2u * (yr0 + uint64_t(c0)), v0);
+                qsm8_store_out(arg(2) + 2u * (yr0 + uint64_t(c0)), qsm8_out[out_base + e0]);
             }
             const uint c1 = n0 + sg_n + 8u * j + lc1;
             if (r1 < rows && c1 < N) {
-                float v1 = qsm8_out[out_base + e1];
-                if (qsm8_any_oob != 0u) {
-                    v1 += qsm8_replay_oob_steps(arg(0) + 2u * qsm8_x_row(r1),
-                                                W + uint64_t(c1 - n0) * uint64_t(row_bytes), K);
-                }
-                qsm8_store_out(arg(2) + 2u * (yr1 + uint64_t(c1)), v1);
+                qsm8_store_out(arg(2) + 2u * (yr1 + uint64_t(c1)), qsm8_out[out_base + e1]);
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);

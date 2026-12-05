@@ -3858,6 +3858,45 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
             act_q8_prod[r * qn]
         );
     }
+
+    // 4e. Mixed flagged/unflagged cancelling K-steps (in-order accumulator parity):
+    //     step 0: +512 and a 2^-30 activation paired with 0 (flagged)
+    //     step 1: -512 (unflagged) -> cancels step 0 to 0 in order
+    //     step 2: 2^-30 * 1024 = 2^-20 (flagged)
+    //     step 3: 0 (plus w_gate[96]=1, x[96]=16 -> silu(16)=16)
+    //     In-order result: silu(16) * 2^-20 = 2^-16; out-of-order would cancel
+    //     (512 + 2^-20) - 512 to 0.
+    let w_gate_m = make_bf16_w(&[(96, 1.0)]);
+    let w_up_m = make_bf16_w(&[(0, 512.0), (32, -512.0), (64, 1024.0)]);
+    let mut x_m = vec![0.0f32; 32 * qk];
+    for r in 0..32 {
+        x_m[r * qk + 0] = 1.0;
+        x_m[r * qk + 1] = 2.0f32.powi(-30);
+        x_m[r * qk + 32] = 1.0;
+        x_m[r * qk + 64] = 2.0f32.powi(-30);
+        x_m[r * qk + 96] = 16.0;
+    }
+    let tx_m = Tensor::from_f32_as_bf16(&ctx, &x_m, &[32 * qk]).unwrap();
+    let tsel_m =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&vec![0u32; 32]), &[32], DType::U32)
+            .unwrap();
+    let sc_m = MoeGroupScratch::new(&ctx, 32, 1, qn, qk).unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_gate_m, &w_up_m, &w_bf16_dn, qn, qk, &tx_m, &tsel_m, &sc_m, None,
+            32, 1, 1,
+        )
+        .unwrap();
+    });
+    let expected_m = 2.0f32.powi(-16);
+    let act_m = sc_m.act.to_f32().unwrap();
+    for r in 0..32 {
+        assert!(
+            (act_m[r * qn] - expected_m).abs() <= expected_m * 0.02,
+            "row {r} mixed flagged/unflagged in-order replay: got {}, expected {expected_m}",
+            act_m[r * qn]
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

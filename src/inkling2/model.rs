@@ -901,7 +901,7 @@ impl Inkling2Model {
         } else {
             r
         };
-        let max_group_tiles = (r * k_exp).div_ceil(64) + self.cfg.n_expert + 1;
+        let max_group_tiles = (r * k_exp).div_ceil(32) + self.cfg.n_expert + 1;
         let moe_group_tiles = Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
         let (xb, moe_mid_bf16) = if ctx.matrix_units() {
             (

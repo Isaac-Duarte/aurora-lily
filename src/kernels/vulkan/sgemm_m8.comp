@@ -11,22 +11,30 @@
 // [-65504, 65504] or a 32-element K-step could overflow sgemm.comp's FP16
 // accumulator in exact FP32, keeping the hot K-loop branchless.
 //
-// Dense (`!SGM8_SMALL`): 64 M-rows x 128 N-cols, K step 32, 256 threads
+// Dense (`!SGM8_SMALL && !SGM8_MOE`): 64 M-rows x 128 N-cols, K step 32, 256 threads
 //   (8 subgroups in 2x4 = 32x32 per subgroup).
 // Dense small (`SGM8_SMALL`): 32 M-rows x 64 N-cols, K step 32, 128 threads
 //   (4 subgroups in 2x2 = 16x32 per subgroup) for narrower shapes that would
 //   underfill the GPU with 64x128 tiles.
-// Buffers: 0 X f32, 1 W, 2 Y f32. Params: 3 M, 4 N, 5 K, 6 row_bytes,
-// 7 ldx, 8 ldy, 9 x_batch, 10 w_batch, 11 y_batch.
+// Grouped MoE (`SGM8_MOE`): 32 M-rows x 128 N-cols, K step 32, 256 threads
+//   (8 subgroups in 2x4 = 16x32 per subgroup; 15.5 KB shared memory), looping
+//   in 32-row chunks if a tile carries > 32 pairs (e.g. 64-row tile fallback).
+// Dense buffers: 0 X f32, 1 W, 2 Y f32. Params: 3 M, 4 N, 5 K, 6 row_bytes,
+//   7 ldx, 8 ldy, 9 x_batch, 10 w_batch, 11 y_batch.
+// MoE buffers: 0 X f32, 1 W, 2 Y f32, 3 pairs u32, 4 tiles u32, 5 tile_count u32.
+//   Params: 6 N, 7 K, 8 row_bytes, 9 shift.
 #define LILY_PRECISE_ISOLATED
 #if defined(KERNEL_sgemm_q5_k_m8) || defined(KERNEL_sgemm_q6_k_m8) || \
     defined(KERNEL_sgemm_iq4_nl_m8) || \
     defined(KERNEL_sgemm_q5_k_m8_small) || defined(KERNEL_sgemm_q6_k_m8_small) || \
-    defined(KERNEL_sgemm_iq4_nl_m8_small)
+    defined(KERNEL_sgemm_iq4_nl_m8_small) || \
+    defined(KERNEL_sgemm_moe_q5_k_m8) || defined(KERNEL_sgemm_moe_q6_k_m8) || \
+    defined(KERNEL_sgemm_moe_iq4_nl_m8)
 #define GLM53_EXT_TYPES
 #endif
 #if defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8) || \
-    defined(KERNEL_sgemm_nvfp4_m8_small) || defined(KERNEL_sgemm_mxfp4_m8_small)
+    defined(KERNEL_sgemm_nvfp4_m8_small) || defined(KERNEL_sgemm_mxfp4_m8_small) || \
+    defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_mxfp4_m8)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -36,28 +44,28 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #pragma use_vulkan_memory_model
 
-#if defined(KERNEL_sgemm_bf16_m8) || defined(KERNEL_sgemm_bf16_m8_small)
+#if defined(KERNEL_sgemm_bf16_m8) || defined(KERNEL_sgemm_bf16_m8_small) || defined(KERNEL_sgemm_moe_bf16_m8)
 #define SGM8_BF16 1
 #define SGM8_GLM53_TYPE GLM53_BF16
-#elif defined(KERNEL_sgemm_q8_0_m8) || defined(KERNEL_sgemm_q8_0_m8_small)
+#elif defined(KERNEL_sgemm_q8_0_m8) || defined(KERNEL_sgemm_q8_0_m8_small) || defined(KERNEL_sgemm_moe_q8_0_m8)
 #define SGM8_Q8_0 1
 #define SGM8_GLM53_TYPE GLM53_Q8_0
-#elif defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_nvfp4_m8_small)
+#elif defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_nvfp4_m8_small) || defined(KERNEL_sgemm_moe_nvfp4_m8)
 #define SGM8_NVFP4 1
 #define SGM8_GLM53_TYPE GLM53_NVFP4
-#elif defined(KERNEL_sgemm_mxfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8_small)
+#elif defined(KERNEL_sgemm_mxfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8_small) || defined(KERNEL_sgemm_moe_mxfp4_m8)
 #define SGM8_MXFP4 1
 #define SGM8_GLM53_TYPE GLM53_MXFP4
-#elif defined(KERNEL_sgemm_q4_k_m8) || defined(KERNEL_sgemm_q4_k_m8_small)
+#elif defined(KERNEL_sgemm_q4_k_m8) || defined(KERNEL_sgemm_q4_k_m8_small) || defined(KERNEL_sgemm_moe_q4_k_m8)
 #define SGM8_Q4_K 1
 #define SGM8_GLM53_TYPE GLM53_Q4_K
-#elif defined(KERNEL_sgemm_q5_k_m8) || defined(KERNEL_sgemm_q5_k_m8_small)
+#elif defined(KERNEL_sgemm_q5_k_m8) || defined(KERNEL_sgemm_q5_k_m8_small) || defined(KERNEL_sgemm_moe_q5_k_m8)
 #define SGM8_Q5_K 1
 #define SGM8_GLM53_TYPE GLM53_Q5_K
-#elif defined(KERNEL_sgemm_q6_k_m8) || defined(KERNEL_sgemm_q6_k_m8_small)
+#elif defined(KERNEL_sgemm_q6_k_m8) || defined(KERNEL_sgemm_q6_k_m8_small) || defined(KERNEL_sgemm_moe_q6_k_m8)
 #define SGM8_Q6_K 1
 #define SGM8_GLM53_TYPE GLM53_Q6_K
-#elif defined(KERNEL_sgemm_iq4_nl_m8) || defined(KERNEL_sgemm_iq4_nl_m8_small)
+#elif defined(KERNEL_sgemm_iq4_nl_m8) || defined(KERNEL_sgemm_iq4_nl_m8_small) || defined(KERNEL_sgemm_moe_iq4_nl_m8)
 #define SGM8_IQ4_NL 1
 #define SGM8_GLM53_TYPE GLM53_IQ4_NL
 #elif defined(KERNEL_sgemm_f16_m8) || defined(KERNEL_sgemm_f16_m8_small)
@@ -71,6 +79,13 @@
     defined(KERNEL_sgemm_q6_k_m8_small) || defined(KERNEL_sgemm_iq4_nl_m8_small) || \
     defined(KERNEL_sgemm_f16_m8_small)
 #define SGM8_SMALL 1
+#endif
+
+#if defined(KERNEL_sgemm_moe_bf16_m8) || defined(KERNEL_sgemm_moe_q8_0_m8) || \
+    defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_mxfp4_m8) || \
+    defined(KERNEL_sgemm_moe_q4_k_m8) || defined(KERNEL_sgemm_moe_q5_k_m8) || \
+    defined(KERNEL_sgemm_moe_q6_k_m8) || defined(KERNEL_sgemm_moe_iq4_nl_m8)
+#define SGM8_MOE 1
 #endif
 
 #ifdef SGM8_GLM53_TYPE
@@ -89,6 +104,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM
 #define SGM8_TM 32u
 #define SGM8_TN 64u
 #define SGM8_SGS 4u
+#define SGM8_M_BLOCKS 2u
+#elif defined(SGM8_MOE)
+#define SGM8_TM 32u
+#define SGM8_TN 128u
+#define SGM8_SGS 8u
 #define SGM8_M_BLOCKS 2u
 #else
 #define SGM8_TM 64u
@@ -317,6 +337,167 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
 #endif
 }
 
+#ifdef SGM8_MOE
+uint64_t sgm8_moe_x_row(uint first, uint i, uint K, uint shift) {
+    return uint64_t(U32(arg(3)).v[first + i] >> shift) * uint64_t(K);
+}
+uint64_t sgm8_moe_y_row(uint first, uint i, uint N) {
+    return uint64_t(U32(arg(3)).v[first + i]) * uint64_t(N);
+}
+
+void main() {
+    if (gl_WorkGroupID.y >= U32(arg(5)).v[0]) return;
+    const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint first = U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint total_rows = U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    const uint N = arg_u32(6), K = arg_u32(7), row_bytes = arg_u32(8), shift = arg_u32(9);
+    const uint n0 = gl_WorkGroupID.x * SGM8_TN;
+    if (total_rows == 0u || n0 >= N) return;
+
+    const uint tid = gl_LocalInvocationIndex;
+    sgm8_init_lut();
+    barrier();
+
+    const uint64_t W = arg(1)
+        + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
+    const uint64_t Y = arg(2);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+
+    // 256 threads load 32x32 X: 1 F32x4 per thread.
+    const uint xm = tid >> 3u;
+    const uint xk = (tid & 7u) * 4u;
+    const uint x_dst = xm * SGM8_STRIDE + xk;
+
+    const uint sg_m = (sg >> 2u) * 16u;
+    const uint sg_n = (sg & 3u) * 32u;
+
+#ifdef SGM8_NVFP4
+    const float prod_k = 1.0;
+#else
+    const float prod_k = 32.0;
+#endif
+    for (uint chunk = 0u; chunk < total_rows; chunk += 32u) {
+        if (tid == 0u) {
+            sgm8_ovf = 0u;
+            sgm8_max_w = 0u;
+            sgm8_max_x = 0u;
+        }
+        barrier();
+
+        const uint rows = min(32u, total_rows - chunk);
+        const uint c_first = first + chunk;
+        const uint64_t x_load = arg(0)
+            + 4u * (sgm8_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
+
+        MatC8 acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                acc[i][j] = MatC8(0.0);
+
+        uint max_w_bits = 0u;
+        uint max_x_bits = 0u;
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            sgm8_decode16_store(w_row, k0, kh, w_dst, max_w_bits);
+            const vec4 fx = F32x4(x_load + 4u * uint64_t(k0)).v[0];
+            max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx));
+            const f16vec4 hx = f16vec4(fx);
+            sgm8_x[x_dst + 0u] = hx.x;
+            sgm8_x[x_dst + 1u] = hx.y;
+            sgm8_x[x_dst + 2u] = hx.z;
+            sgm8_x[x_dst + 3u] = hx.w;
+            barrier();
+
+            if (sg_m < rows) {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    MatA8 ma[2];
+                    MatB8 mb[4];
+                    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                        coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks,
+                                    SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks,
+                                    SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                            acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        const uint sg_mw = subgroupMax(max_w_bits);
+        const uint sg_mx = subgroupMax(max_x_bits);
+        if (lane == 0u) {
+            if (sg_mw > 0x477fe000u || sg_mx > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
+            atomicMax(sgm8_max_w, sg_mw);
+            atomicMax(sgm8_max_x, sg_mx);
+        }
+        barrier();
+
+        if (sgm8_ovf != 0u || uintBitsToFloat(sgm8_max_w) * uintBitsToFloat(sgm8_max_x) * prod_k > 65504.0) {
+            const uint cols = min(SGM8_TN, N - n0);
+            for (uint idx = tid; idx < rows * cols; idx += 256u) {
+                const uint r = idx / cols;
+                const uint col = idx % cols;
+                const uint64_t xr = arg(0) + 4u * sgm8_moe_x_row(c_first, r, K, shift);
+                const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+                float sum = 0.0;
+                for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                    float w32[32];
+                    glm53_decode(SGM8_GLM53_TYPE, wr, k0 >> 5u, w32);
+                    for (uint q = 0u; q < 8u; q++) {
+                        const vec4 xv = F32x4(xr + 4u * uint64_t(k0 + 4u * q)).v[0];
+                        sum = fma(w32[4u * q + 0u], xv.x, sum);
+                        sum = fma(w32[4u * q + 1u], xv.y, sum);
+                        sum = fma(w32[4u * q + 2u], xv.z, sum);
+                        sum = fma(w32[4u * q + 3u], xv.w, sum);
+                    }
+                }
+                F32(Y + 4u * (sgm8_moe_y_row(c_first, r, N) + uint64_t(n0 + col))).v[0] = sum;
+            }
+        } else if (sg_m < rows) {
+            const uint out_base = sg * 64u;
+            const uint e0 = 2u * lane;
+            const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+            const uint e1 = e0 + 1u;
+            const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                const uint r0 = sg_m + 8u * i + lr0;
+                const uint r1 = sg_m + 8u * i + lr1;
+                const uint64_t yr0 = r0 < rows ? sgm8_moe_y_row(c_first, r0, N) : 0ul;
+                const uint64_t yr1 = r1 < rows ? sgm8_moe_y_row(c_first, r1, N) : 0ul;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatStore(acc[i][j], sgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    const uint c0 = n0 + sg_n + 8u * j + lc0;
+                    if (r0 < rows && c0 < N) {
+                        F32(Y + 4u * (yr0 + uint64_t(c0))).v[0] = sgm8_out[out_base + e0];
+                    }
+                    const uint c1 = n0 + sg_n + 8u * j + lc1;
+                    if (r1 < rows && c1 < N) {
+                        F32(Y + 4u * (yr1 + uint64_t(c1))).v[0] = sgm8_out[out_base + e1];
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+        }
+        if (chunk + 32u < total_rows) barrier();
+    }
+}
+#else
 uint sgm8_m0;
 uint64_t sgm8_x_row(uint i) {
     return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(9)) + uint64_t(sgm8_m0 + i) * uint64_t(arg_u32(7));
@@ -473,4 +654,5 @@ void main() {
         }
     }
 }
+#endif
 #endif

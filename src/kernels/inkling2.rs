@@ -1595,11 +1595,28 @@ pub fn sgemm_moe_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+/// Whether `sgemm_m8.comp`'s grouped 8x8x8 FP16 cooperative-matrix MoE kernel
+/// supports weights of `ty`.
+fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "sgemm_moe_q8_0_m8",
+        GgmlType::Q4K => "sgemm_moe_q4_k_m8",
+        GgmlType::Q5K => "sgemm_moe_q5_k_m8",
+        GgmlType::Q6K => "sgemm_moe_q6_k_m8",
+        GgmlType::Iq4Nl => "sgemm_moe_iq4_nl_m8",
+        GgmlType::Mxfp4 => "sgemm_moe_mxfp4_m8",
+        GgmlType::Nvfp4 => "sgemm_moe_nvfp4_m8",
+        GgmlType::Bf16 => "sgemm_moe_bf16_m8",
+        _ => return None,
+    })
+}
+
 /// Grouped MoE for prompt prefill on GPUs without 16x16 matrix units (Apple M4 / G16):
-/// groups routed pairs by expert with `glm53_moe_group` (64-row tiles), runs
-/// `sgemm_moe_<ty>` for `gate_up` into `down_out` (reused when `2 * ff <= h`),
-/// applies `inkling2_situ` into `situ_out`, runs `sgemm_moe_<ty>` for `down`
-/// into `down_out`, and reduces with `moe_sum`.
+/// groups routed pairs by expert with `glm53_moe_group` (32-row tiles when
+/// using 8x8x8 cooperative-matrix `_m8` kernels and `tiles` has capacity, else
+/// 64-row tiles), runs `sgemm_moe_<ty>[_m8]` for `gate_up` into `down_out`
+/// (reused when `2 * ff <= h`), applies `inkling2_situ` into `situ_out`, runs
+/// `sgemm_moe_<ty>[_m8]` for `down` into `down_out`, and reduces with `moe_sum`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_sgemm(
     ctx: &MetalContext,
@@ -1629,18 +1646,33 @@ pub fn moe_grouped_sgemm(
         h.is_multiple_of(64) && ff.is_multiple_of(64) && 2 * ff <= h && k_exp.is_power_of_two(),
         "moe_grouped_sgemm requires H={h}, ff={ff} multiples of 64, 2*ff <= H, power-of-2 k_exp={k_exp}"
     );
-    let gu_name = sgemm_moe_name(gate_up.ty)
-        .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", gate_up.ty))?;
-    let dn_name = sgemm_moe_name(down.ty)
-        .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", down.ty))?;
+    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
+    let gu_m8 = can_m8.then(|| sgemm_moe_m8_name(gate_up.ty)).flatten();
+    let dn_m8 = can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten();
+    let gu_name = match gu_m8 {
+        Some(name) => name,
+        None => sgemm_moe_name(gate_up.ty)
+            .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", gate_up.ty))?,
+    };
+    let dn_name = match dn_m8 {
+        Some(name) => name,
+        None => sgemm_moe_name(down.ty)
+            .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", down.ty))?,
+    };
     let total_pairs = rows * k_exp;
-    let max_tiles = total_pairs.div_ceil(64) + n_expert;
+    let tiles_32 = total_pairs.div_ceil(32) + n_expert;
+    let tile_rows = if gu_m8.is_some() && dn_m8.is_some() && tiles.numel() >= 3 * tiles_32 {
+        32
+    } else {
+        64
+    };
+    let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
 
     let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &group,
         &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
-        &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(64)],
+        &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
     )?;
     pass.memory_barrier()?;

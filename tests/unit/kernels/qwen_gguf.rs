@@ -3516,3 +3516,137 @@ fn sgemm_part_m8_partial_n_col_off_and_f32_precision_match_cpu() {
     });
     assert_eq!(out_q8.to_f32().unwrap()[0], -64.0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn iq4_moe_decode_spirv_has_no_float16_capability() {
+    const CAP_FLOAT16: u32 = 9;
+    let kernels = [
+        "qg_moe_gate_up_iq4_xs",
+        "qg_moe_gate_up2_iq4_xs",
+        "qg_moe_down_iq4_xs",
+        "qg_moe_down2_iq4_xs",
+        "qg_moe_gate_up_iq4_nl",
+        "qg_moe_gate_up2_iq4_nl",
+        "qg_moe_down_iq4_nl",
+        "qg_moe_down2_iq4_nl",
+    ];
+    for name in kernels {
+        let bytes = crate::metal::kernel_spirv(name).unwrap_or_else(|| {
+            panic!("kernel {name} missing from Vulkan SPIR-V table")
+        });
+        assert!(
+            !crate::metal::spirv_needs_matrix_units(bytes).unwrap(),
+            "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
+        );
+        assert!(bytes.len() >= 20 && bytes.len().is_multiple_of(4));
+        let mut at = 20;
+        while at + 8 <= bytes.len() {
+            let first = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let cap = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            if first & 0xffff != 17 || (first >> 16) != 2 {
+                break;
+            }
+            assert_ne!(
+                cap, CAP_FLOAT16,
+                "kernel {name} must not declare OpCapability Float16"
+            );
+            at += 8;
+        }
+    }
+}
+
+#[test]
+fn iq4_moe_decode_scales_before_product_without_overflow() {
+    let ctx = ctx();
+    let (k, n) = (256usize, 8usize);
+    // BF16 activation 2^126 (0x7e80), FP16 scale 2^-14 (0x0400), code 15
+    // (LUT value 113): scale-before-product gives finite 113 * 2^112 (~5.8673e35),
+    // whereas unscaled dot before scaling overflows to inf (and inf * 0 -> NaN).
+    let expected = 113.0f32 * 2.0f32.powi(112);
+
+    // IQ4_NL: 8 blocks of 18 bytes per row; block 0 has d = 2^-14, q[0] = 15 (113).
+    // w_one has block 1 (x[32] = 1.0) with d = 1.0 (0x3c00), q[0] = 8 (+1).
+    let mut row_nl = vec![0u8; (k / 32) * 18];
+    row_nl[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
+    row_nl[2] = 0x0f;
+    let raw_nl: Vec<u8> =
+        std::iter::repeat_n(&row_nl[..], n).flatten().copied().collect();
+
+    let mut row_nl_one = vec![0u8; (k / 32) * 18];
+    row_nl_one[18..20].copy_from_slice(&0x3c00u16.to_le_bytes());
+    row_nl_one[20] = 0x08;
+    let raw_nl_one: Vec<u8> =
+        std::iter::repeat_n(&row_nl_one[..], n).flatten().copied().collect();
+
+    // IQ4_XS: 1 block of 136 bytes per row; sh = 0xAAAA sets ls[ib] = 32 (dl = 0)
+    // for every sub-block; sl = 0x01 sets ls[0] = 33 (dl[0] = +d), q[0] = 15 (113).
+    let mut row_xs = vec![0u8; 136];
+    row_xs[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
+    row_xs[2..4].copy_from_slice(&0xaaaau16.to_le_bytes());
+    row_xs[4] = 0x01; // ls[0] = 33 -> dl[0] = +d, ls[1..7] = 32 -> dl = 0
+    row_xs[8] = 0x0f;
+    let raw_xs: Vec<u8> =
+        std::iter::repeat_n(&row_xs[..], n).flatten().copied().collect();
+
+    let mut row_xs_one = vec![0u8; 136];
+    row_xs_one[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    row_xs_one[2..4].copy_from_slice(&0xaaaau16.to_le_bytes());
+    row_xs_one[4] = 0x10; // ls[1] = 33 -> dl[1] = +1.0, ls[0,2..7] = 32 -> dl = 0
+    row_xs_one[24] = 0x08; // ib=1, byte 0, low nibble = 8 (+1)
+    let raw_xs_one: Vec<u8> =
+        std::iter::repeat_n(&row_xs_one[..], n).flatten().copied().collect();
+
+    let mut x_vals = vec![0.0f32; k];
+    x_vals[0] = 2.0f32.powi(126);
+    x_vals[32] = 1.0;
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[k]).unwrap();
+    let sel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[0u32]), &[1], DType::U32)
+        .unwrap();
+    let scores = Tensor::from_f32(&ctx, &[1.0f32], &[1]).unwrap();
+
+    for (ty, raw, raw_one) in [
+        (GgmlType::Iq4Nl, &raw_nl, &raw_nl_one),
+        (GgmlType::Iq4Xs, &raw_xs, &raw_xs_one),
+    ] {
+        let w = QWeight::from_bytes(&ctx, raw, ty, k, n).unwrap();
+        let w_one = QWeight::from_bytes(&ctx, raw_one, ty, k, n).unwrap();
+
+        let down_out = Tensor::zeros(&ctx, &[n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_down(&ctx, p, &w, k, n, &tx, &sel, &scores, None, &down_out, 1, 1)
+                .unwrap();
+        });
+        for (idx, &v) in down_out.to_f32().unwrap().iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - expected).abs() <= expected * 0.02,
+                "{ty:?} moe_down[{idx}] = {v}, expected ~{expected}"
+            );
+        }
+
+        // gate = 1.0, up = ~5.8673e35 -> silu(1.0) * up (~4.289e35), finite.
+        let exp_gu = (1.0f32 / (1.0f32 + (-1.0f32).exp())) * expected;
+        let gu_out = Tensor::zeros(&ctx, &[n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &w_one, &w, n, &tx, &sel, &gu_out, 1, 1).unwrap();
+        });
+        for (idx, &v) in gu_out.to_f32().unwrap().iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - exp_gu).abs() <= exp_gu * 0.02,
+                "{ty:?} moe_gate_up(one, w)[{idx}] = {v}, expected ~{exp_gu}"
+            );
+        }
+
+        // gate = ~5.8673e35, up = 1.0 -> silu(gate) * 1.0 (~5.8673e35), finite.
+        let gu_out2 = Tensor::zeros(&ctx, &[n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &w, &w_one, n, &tx, &sel, &gu_out2, 1, 1).unwrap();
+        });
+        for (idx, &v) in gu_out2.to_f32().unwrap().iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - expected).abs() <= expected * 0.02,
+                "{ty:?} moe_gate_up(w, one)[{idx}] = {v}, expected ~{expected}"
+            );
+        }
+    }
+}

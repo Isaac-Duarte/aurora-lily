@@ -86,6 +86,71 @@ impl VisionConfig {
     pub fn expected_tensors(&self) -> usize {
         3 + 12 * self.depth + 6
     }
+
+    /// Checks that the tower's own hyperparameters match what lily's vision
+    /// path implements, against a language model of width `text_hidden`.
+    pub(crate) fn validate(&self, text_hidden: usize) -> Result<()> {
+        ensure!(
+            self.hidden_act == "gelu_pytorch_tanh",
+            "vision_config.hidden_act {:?} is not supported (lily implements gelu_pytorch_tanh)",
+            self.hidden_act
+        );
+        ensure!(
+            self.deepstack_visual_indexes.is_empty(),
+            "vision_config.deepstack_visual_indexes {:?} is not supported (lily injects \
+             vision features only at the placeholder rows)",
+            self.deepstack_visual_indexes
+        );
+        ensure!(
+            self.out_hidden_size == text_hidden,
+            "vision_config.out_hidden_size {} != text hidden_size {text_hidden}",
+            self.out_hidden_size
+        );
+        ensure!(
+            self.spatial_merge_size == 2,
+            "vision_config.spatial_merge_size {} is not supported (lily merges 2 x 2)",
+            self.spatial_merge_size
+        );
+        ensure!(
+            self.temporal_patch_size == 2,
+            "vision_config.temporal_patch_size {} is not supported (lily folds 2 frames)",
+            self.temporal_patch_size
+        );
+        ensure!(
+            self.patch_size > 0,
+            "vision_config.patch_size {} must be positive",
+            self.patch_size
+        );
+        ensure!(
+            self.depth > 0
+                && self.num_heads > 0
+                && self.hidden_size.is_multiple_of(self.num_heads)
+                && self.head_dim().is_multiple_of(2),
+            "vision_config.hidden_size {} / num_heads {} is not an even head dim",
+            self.hidden_size,
+            self.num_heads
+        );
+        ensure!(
+            self.hidden_size <= self.intermediate_size,
+            "vision_config.hidden_size {} > intermediate_size {} (merger does not fit MLP scratch)",
+            self.hidden_size,
+            self.intermediate_size
+        );
+        let side = (self.num_position_embeddings as f64).sqrt() as usize;
+        ensure!(
+            side > 0 && side * side == self.num_position_embeddings,
+            "vision_config.num_position_embeddings {} is not a square grid",
+            self.num_position_embeddings
+        );
+        ensure!(
+            self.tensors == self.expected_tensors(),
+            "lily.vision.tensors {} != {} implied by vision_config.depth {}",
+            self.tensors,
+            self.expected_tensors(),
+            self.depth
+        );
+        Ok(())
+    }
 }
 
 /// The multi-token-prediction draft head the converter appends with
@@ -806,55 +871,7 @@ impl Qwen4ExpConfig {
         let Some(v) = &self.vision else {
             return Ok(());
         };
-        ensure!(
-            v.hidden_act == "gelu_pytorch_tanh",
-            "vision_config.hidden_act {:?} is not supported (lily implements gelu_pytorch_tanh)",
-            v.hidden_act
-        );
-        ensure!(
-            v.deepstack_visual_indexes.is_empty(),
-            "vision_config.deepstack_visual_indexes {:?} is not supported (lily injects \
-             vision features only at the placeholder rows)",
-            v.deepstack_visual_indexes
-        );
-        ensure!(
-            v.out_hidden_size == self.hidden_size,
-            "vision_config.out_hidden_size {} != text hidden_size {}",
-            v.out_hidden_size,
-            self.hidden_size
-        );
-        ensure!(
-            v.spatial_merge_size == 2,
-            "vision_config.spatial_merge_size {} is not supported (lily merges 2 x 2)",
-            v.spatial_merge_size
-        );
-        ensure!(
-            v.temporal_patch_size == 2,
-            "vision_config.temporal_patch_size {} is not supported (lily folds 2 frames)",
-            v.temporal_patch_size
-        );
-        ensure!(
-            v.depth > 0
-                && v.num_heads > 0
-                && v.hidden_size.is_multiple_of(v.num_heads)
-                && v.head_dim().is_multiple_of(2),
-            "vision_config.hidden_size {} / num_heads {} is not an even head dim",
-            v.hidden_size,
-            v.num_heads
-        );
-        let side = (v.num_position_embeddings as f64).sqrt() as usize;
-        ensure!(
-            side * side == v.num_position_embeddings,
-            "vision_config.num_position_embeddings {} is not a square grid",
-            v.num_position_embeddings
-        );
-        ensure!(
-            v.tensors == v.expected_tensors(),
-            "lily.vision.tensors {} != {} implied by vision_config.depth {}",
-            v.tensors,
-            v.expected_tensors(),
-            v.depth
-        );
+        v.validate(self.hidden_size)?;
         let rope = &self.rope_parameters;
         let section = rope.mrope_section.as_deref().context(
             "text_config.rope_parameters.mrope_section is missing (required with a vision tower)",

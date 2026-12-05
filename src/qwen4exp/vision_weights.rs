@@ -185,6 +185,63 @@ fn read_gguf_bf16(g: &Gguf, name: &str, gguf_dims: &[u64]) -> Result<Vec<bf16>> 
     }
 }
 
+/// Validates from the GGUF tensor table (without reading tensor payloads) that
+/// every required vision tower tensor exists with the exact dims and a
+/// supported floating-point dtype (`BF16`, `F16`, or `F32`) accepted by
+/// [`load_gguf`].
+pub(crate) fn validate_gguf_tensors(g: &Gguf, v: &VisionConfig) -> Result<()> {
+    let h = v.hidden_size as u64;
+    let inter = v.intermediate_size as u64;
+    let m = v.merge_dim() as u64;
+    let out_h = v.out_hidden_size as u64;
+    let patch_dims = [
+        v.patch_size as u64,
+        v.patch_size as u64,
+        v.in_channels as u64,
+        h,
+    ];
+    let check = |name: &str, expected_dims: &[u64]| -> Result<()> {
+        let info = g.require(name)?;
+        ensure!(
+            info.dims.as_slice() == expected_dims,
+            "mmproj {name} has GGUF dims {:?}, expected {expected_dims:?}",
+            info.dims
+        );
+        ensure!(
+            matches!(info.ty, GgmlType::Bf16 | GgmlType::F16 | GgmlType::F32),
+            "mmproj {name} has unsupported dtype {:?} (expected BF16, F16 or F32)",
+            info.ty
+        );
+        Ok(())
+    };
+    check("v.patch_embd.weight", &patch_dims)?;
+    check("v.patch_embd.weight.1", &patch_dims)?;
+    check("v.patch_embd.bias", &[h])?;
+    check("v.position_embd.weight", &[h, v.num_position_embeddings as u64])?;
+    for i in 0..v.depth {
+        let p = format!("v.blk.{i}.");
+        check(&format!("{p}ln1.weight"), &[h])?;
+        check(&format!("{p}ln1.bias"), &[h])?;
+        check(&format!("{p}attn_qkv.weight"), &[h, 3 * h])?;
+        check(&format!("{p}attn_qkv.bias"), &[3 * h])?;
+        check(&format!("{p}attn_out.weight"), &[h, h])?;
+        check(&format!("{p}attn_out.bias"), &[h])?;
+        check(&format!("{p}ln2.weight"), &[h])?;
+        check(&format!("{p}ln2.bias"), &[h])?;
+        check(&format!("{p}ffn_up.weight"), &[h, inter])?;
+        check(&format!("{p}ffn_up.bias"), &[inter])?;
+        check(&format!("{p}ffn_down.weight"), &[inter, h])?;
+        check(&format!("{p}ffn_down.bias"), &[h])?;
+    }
+    check("v.post_ln.weight", &[h])?;
+    check("v.post_ln.bias", &[h])?;
+    check("mm.0.weight", &[m, m])?;
+    check("mm.0.bias", &[m])?;
+    check("mm.2.weight", &[m, out_h])?;
+    check("mm.2.bias", &[out_h])?;
+    Ok(())
+}
+
 /// Reads every tower tensor from a llama.cpp `qwen3vl_merger` `mmproj` GGUF
 /// into GPU BF16 tensors, checking every shape against `v`. Supports
 /// `mmproj-BF16.gguf`, `mmproj-F16.gguf`, and `mmproj-F32.gguf`.

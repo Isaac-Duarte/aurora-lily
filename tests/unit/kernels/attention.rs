@@ -1666,6 +1666,25 @@ fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
     check_sdpa_prefill_with(tiled, 129, 16, 2, 256, 256, 33, 108);
 }
 
+/// Cooperative-matrix 8x8x8 FP16 -> F32 causal prompt attention
+/// (`sdpa_prefill_m8`) against the CPU reference across partial/full tiles,
+/// group sizes 1..=8, nonzero bases, and exact cache fills.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_prefill_m8_matches_cpu_and_boundary() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix8_f16() {
+        return;
+    }
+    let m8 = SDPA_PREFILL_M8_KERNEL;
+    check_sdpa_prefill_with(m8, 1, 6, 6, 256, 512, 300, 111);
+    check_sdpa_prefill_with(m8, 16, 8, 1, 256, 16, 0, 112);
+    check_sdpa_prefill_with(m8, 31, 16, 2, 256, 64, 17, 113);
+    check_sdpa_prefill_with(m8, 33, 12, 2, 256, 80, 47, 114);
+    check_sdpa_prefill_with(m8, 65, 16, 4, 256, 256, 19, 115);
+    check_sdpa_prefill_with(m8, 129, 16, 2, 256, 256, 33, 116);
+}
+
 /// Fused `sdpa_decode_split64_gated` is bit-for-bit identical to
 /// `sdpa_decode_split64` followed by `qwen36::attn_gate` across single-split
 /// and multi-split contexts, for both typed and `_bits` pipelines, and rejects

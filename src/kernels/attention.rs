@@ -627,9 +627,11 @@ thread_local! {
 
 /// Causal prefill SDPA: `q`/`out` are `[M, NQ, D]`; token `m` attends to cache
 /// positions `0..base_len + m + 1` (the chunk's own K/V must already be
-/// scattered). Without matrix units, `sdpa_prefill_rows` handles single-row
-/// chunks and `sdpa_prefill_tiled` (2 query rows x 4 keys, zero shared memory)
-/// handles `m >= 2`.
+/// scattered). Without 16x16 matrix units, `sdpa_prefill_m8` handles chunks of
+/// `m >= 32` with `base_len + m >= 256` when 8x8x8 FP16 cooperative matrices
+/// are supported, `sdpa_prefill_tiled` (2 query rows x 4 keys, zero shared
+/// memory) handles smaller multi-row chunks, and `sdpa_prefill_rows` handles
+/// single-row chunks.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_prefill<'t>(
     ctx: &MetalContext,
@@ -641,11 +643,19 @@ pub fn sdpa_prefill<'t>(
     base_len: impl Into<Pos<'t>>,
     scale: f32,
 ) -> Result<()> {
+    let base_len = base_len.into();
     let mut kernel = sdpa_prefill_kernel(ctx);
-    if kernel == SDPA_PREFILL_ROWS_KERNEL
-        && q.shape().first().copied().unwrap_or(0) >= SDPA_PREFILL_TILED_MIN_ROWS
-    {
-        kernel = SDPA_PREFILL_TILED_KERNEL;
+    let m_rows = q.shape().first().copied().unwrap_or(0);
+    if kernel == SDPA_PREFILL_ROWS_KERNEL {
+        if !ctx.matrix_units()
+            && ctx.matrix8_f16()
+            && m_rows >= SDPA_PREFILL_M8_MIN_ROWS
+            && base_len.max + m_rows >= SDPA_PREFILL_M8_MIN_CTX
+        {
+            kernel = SDPA_PREFILL_M8_KERNEL;
+        } else if m_rows >= SDPA_PREFILL_TILED_MIN_ROWS {
+            kernel = SDPA_PREFILL_TILED_KERNEL;
+        }
     }
     sdpa_prefill_with(
         ctx,
@@ -655,7 +665,7 @@ pub fn sdpa_prefill<'t>(
         k_cache,
         v_cache,
         out,
-        base_len.into(),
+        base_len,
         scale,
     )
 }
@@ -713,6 +723,26 @@ pub(crate) fn sdpa_prefill_with(
             Grid::Threadgroups { groups: (m, kvh, 1), threadgroup: (32 * group, 1, 1) },
         );
     }
+    if kernel == SDPA_PREFILL_M8_KERNEL {
+        let group = nq / kvh;
+        let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_with(
+            &pipeline,
+            &[q.binding(), k_cache.binding(), v_cache.binding(), out.binding()],
+            &[
+                Param::U32(max_seq as u32),
+                base_len.param(),
+                Param::U32(m as u32),
+                Param::U32(nq as u32),
+                Param::U32(group as u32),
+                Param::F32(scale),
+            ],
+            Grid::Threadgroups {
+                groups: (m.div_ceil(32), nq, 1),
+                threadgroup: (256, 1, 1),
+            },
+        );
+    }
     if kernel == SDPA_PREFILL_TILED_KERNEL {
         let group = nq / kvh;
         ensure!(
@@ -766,9 +796,19 @@ pub(crate) const SDPA_PREFILL_ROWS_KERNEL: &str = "sdpa_prefill_rows";
 /// Register-tiled causal prompt attention without matrix units (attention.comp's
 /// `sdpa_prefill_tiled`): zero shared memory, 2 query rows x 4 keys per step.
 pub(crate) const SDPA_PREFILL_TILED_KERNEL: &str = "sdpa_prefill_tiled";
+/// Cooperative-matrix 8x8x8 FP16 -> F32 causal flash-attention prefill
+/// (`vulkan/attention_m8.comp`): BQ=32, BK=64, 256 threads.
+pub(crate) const SDPA_PREFILL_M8_KERNEL: &str = "sdpa_prefill_m8";
 /// Query token count `m` threshold where [`sdpa_prefill_rows`] upgrades to
 /// [`SDPA_PREFILL_TILED_KERNEL`].
 pub(crate) const SDPA_PREFILL_TILED_MIN_ROWS: usize = 2;
+/// Query token count `m` threshold where non-matrix-unit GPUs with 8x8x8 FP16
+/// cooperative matrices upgrade to [`SDPA_PREFILL_M8_KERNEL`] (at least one
+/// full 32-row query tile).
+pub(crate) const SDPA_PREFILL_M8_MIN_ROWS: usize = 32;
+/// Total sequence context (`base + m`) threshold where [`SDPA_PREFILL_M8_KERNEL`]
+/// overtakes [`SDPA_PREFILL_TILED_KERNEL`] (four 64-key blocks).
+pub(crate) const SDPA_PREFILL_M8_MIN_CTX: usize = 256;
 /// The same tile with the scores in registers (attention_cm2.comp), on
 /// VK_NV_cooperative_matrix2's conversions, reductions and per-element
 /// operations; same arguments and geometry.

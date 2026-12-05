@@ -359,16 +359,15 @@ void main() {
     const uint n0 = gl_WorkGroupID.x * SGM8_TN;
     if (total_rows == 0u || n0 >= N) return;
 
-    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * 32u + lane;
     sgm8_init_lut();
     barrier();
 
     const uint64_t W = arg(1)
         + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
     const uint64_t Y = arg(2);
-
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
 
     const uint dr = tid >> 1u;
     const uint kh = tid & 1u;

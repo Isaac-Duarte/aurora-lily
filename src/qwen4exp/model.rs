@@ -1792,7 +1792,7 @@ impl Qwen4ExpModel {
             } else {
                 super::gguf::resolve_mmproj(dir.as_ref(), config.hidden_size, mmproj)?
             };
-            if let Some(ref mp) = mmproj_path {
+            let mmproj_gguf = if let Some(ref mp) = mmproj_path {
                 let mm = crate::gguf::Gguf::open(mp)
                     .with_context(|| format!("opening mmproj {}", mp.display()))?;
                 config.vision = Some(super::gguf::vision_config_from_mmproj(
@@ -1801,8 +1801,15 @@ impl Qwen4ExpModel {
                     config.hidden_size,
                 )?);
                 config.validate_vision()?;
-            }
-            let id = super::gguf::gguf_identity(&g, ngram_dir.as_deref())?;
+                Some(mm)
+            } else {
+                None
+            };
+            let id = super::gguf::gguf_identity(
+                &g,
+                ngram_dir.as_deref(),
+                mmproj_gguf.as_ref(),
+            )?;
             (config, format!("gguf-{id}"), ngram_dir, mmproj_path)
         } else {
             let config = Qwen4ExpConfig::from_model_dir(&dir)?;

@@ -1449,10 +1449,15 @@ fn hash_gguf_file(hash: &mut crate::sha256::Sha256, g: &Gguf) -> Result<()> {
 /// [`super::config::checkpoint_identity`] is a checkpoint directory's: the
 /// SHA-256 of the file's length, its header and tensor table (every byte
 /// before the first tensor's data), [`IDENTITY_SAMPLES`] blocks of
-/// [`IDENTITY_SAMPLE_BYTES`] spread evenly over the tensor data, and the
+/// [`IDENTITY_SAMPLE_BYTES`] spread evenly over the tensor data, the
 /// identity of the n-gram table source (`ngram`, either a checkpoint dir or
-/// an engram GGUF file).
-pub fn gguf_identity(g: &Gguf, ngram: Option<&Path>) -> Result<String> {
+/// an engram GGUF file), and the identity of the loaded vision projector
+/// (`mmproj`, when vision is enabled).
+pub fn gguf_identity(
+    g: &Gguf,
+    ngram: Option<&Path>,
+    mmproj: Option<&Gguf>,
+) -> Result<String> {
     let mut hash = crate::sha256::Sha256::new();
     hash_gguf_file(&mut hash, g)?;
     if let Some(source) = ngram {
@@ -1464,6 +1469,10 @@ pub fn gguf_identity(g: &Gguf, ngram: Option<&Path>) -> Result<String> {
             let ng = Gguf::open(source)?;
             hash_gguf_file(&mut hash, &ng)?;
         }
+    }
+    if let Some(mm) = mmproj {
+        hash.update(b"mmproj-gguf:");
+        hash_gguf_file(&mut hash, mm)?;
     }
     let mut id = crate::sha256::hex(&hash.finish());
     id.truncate(super::config::CHECKPOINT_ID_HEX);
@@ -1614,6 +1623,8 @@ fn check_mmproj_header(mmproj: &Gguf, text_hidden: usize) -> Result<VisionConfig
         vision_end_token_id: 0,
         tensors: 3 + 12 * depth + 6,
     };
+    cfg.validate(text_hidden)?;
+    super::vision_weights::validate_gguf_tensors(mmproj, &cfg)?;
     Ok(cfg)
 }
 

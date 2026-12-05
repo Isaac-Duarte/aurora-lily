@@ -272,16 +272,17 @@ fn one_tensor_gguf(path: &Path, name: u8, n: u64, fill: impl Fn(u64) -> f32) {
     std::fs::write(path, f).unwrap();
 }
 
-/// The persisted sessions' key: the same file and n-gram checkpoint give
-/// the same identity wherever they are; another header, sampled payload or
-/// n-gram checkpoint gives another.
+/// The persisted sessions' key: the same file, n-gram checkpoint, and
+/// vision projector give the same identity wherever they are; another header,
+/// sampled payload, n-gram checkpoint, or vision projector gives another.
 #[test]
 fn the_gguf_identity_follows_the_file_and_the_ngram_checkpoint() {
     let dir = std::env::temp_dir().join(format!("lily-gguf-id-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let n = 1 << 18;
-    let id = |name: &str, ngram: Option<&Path>| {
-        gguf_identity(&Gguf::open(&dir.join(name)).unwrap(), ngram).unwrap()
+    let id = |name: &str, ngram: Option<&Path>, mmproj: Option<&str>| {
+        let mm = mmproj.map(|m| Gguf::open(&dir.join(m)).unwrap());
+        gguf_identity(&Gguf::open(&dir.join(name)).unwrap(), ngram, mm.as_ref()).unwrap()
     };
     one_tensor_gguf(&dir.join("a.gguf"), b't', n, |i| i as f32);
     std::fs::copy(dir.join("a.gguf"), dir.join("copy.gguf")).unwrap();
@@ -292,12 +293,12 @@ fn the_gguf_identity_follows_the_file_and_the_ngram_checkpoint() {
     one_tensor_gguf(&dir.join("last.gguf"), b't', n, |i| {
         if i == n - 1 { 0.5 } else { i as f32 }
     });
-    let a = id("a.gguf", None);
+    let a = id("a.gguf", None, None);
     assert_eq!(a.len(), crate::qwen4exp::config::CHECKPOINT_ID_HEX);
-    assert_eq!(a, id("a.gguf", None));
-    assert_eq!(a, id("copy.gguf", None));
+    assert_eq!(a, id("a.gguf", None, None));
+    assert_eq!(a, id("copy.gguf", None, None));
     for other in ["name.gguf", "first.gguf", "last.gguf"] {
-        assert_ne!(a, id(other, None), "{other}");
+        assert_ne!(a, id(other, None, None), "{other}");
     }
     // The n-gram checkpoint: lily's own identity of its directory.
     for (sub, config) in
@@ -308,10 +309,25 @@ fn the_gguf_identity_follows_the_file_and_the_ngram_checkpoint() {
         std::fs::write(dir.join(sub).join("model.safetensors.index.json"), "{}")
             .unwrap();
     }
-    let ng1 = id("a.gguf", Some(&dir.join("ng1")));
+    let ng1 = id("a.gguf", Some(&dir.join("ng1")), None);
     assert_ne!(ng1, a);
-    assert_eq!(ng1, id("a.gguf", Some(&dir.join("ng1b"))));
-    assert_ne!(ng1, id("a.gguf", Some(&dir.join("ng2"))));
+    assert_eq!(ng1, id("a.gguf", Some(&dir.join("ng1b")), None));
+    assert_ne!(ng1, id("a.gguf", Some(&dir.join("ng2")), None));
+    // Vision projector (`mmproj`): switching projectors changes the checkpoint
+    // identity so persisted image-derived state stays isolated per projector.
+    one_tensor_gguf(&dir.join("mm1.gguf"), b'v', n, |i| i as f32);
+    std::fs::copy(dir.join("mm1.gguf"), dir.join("mm1-copy.gguf")).unwrap();
+    one_tensor_gguf(&dir.join("mm2.gguf"), b'v', n, |i| {
+        if i == 0 { 2.0 } else { i as f32 }
+    });
+    let with_mm1 = id("a.gguf", None, Some("mm1.gguf"));
+    assert_ne!(with_mm1, a);
+    assert_eq!(with_mm1, id("a.gguf", None, Some("mm1-copy.gguf")));
+    assert_ne!(with_mm1, id("a.gguf", None, Some("mm2.gguf")));
+    assert_ne!(
+        id("a.gguf", Some(&dir.join("ng1")), Some("mm1.gguf")),
+        id("a.gguf", Some(&dir.join("ng1")), Some("mm2.gguf"))
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1500,7 +1516,6 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
     let p0_bytes: Vec<u8> = p0_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
     let p1_bytes: Vec<u8> = p1_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
     let patch_b = zeros_f32(h);
-    let pos_w = zeros_f32(pos_n * h);
     let ln_w = ones_f32(h);
     let ln_b = zeros_f32(h);
     let qkv_w = small_bf16(3 * h * h);
@@ -1516,7 +1531,19 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
     let mm2_w = small_bf16(out_h * m);
     let mm2_b = zeros_f32(out_h);
 
-    let write_mmproj = |dest: &Path, file_type: u32, proj_dim: u32, deepstack: bool| {
+    let write_mmproj = |dest: &Path,
+                        file_type: u32,
+                        proj_dim: u32,
+                        deepstack: bool,
+                        spatial_merge: u32,
+                        qkv_ty: GgmlType,
+                        pos_rows: usize| {
+        let pos_buf = zeros_f32(pos_rows * h);
+        let qkv_bytes = if qkv_ty == GgmlType::Q8_0 {
+            vec![0u8; (3 * h * h / 32) * 34]
+        } else {
+            qkv_w.clone()
+        };
         write_synthetic_gguf(
             dest,
             &[
@@ -1530,7 +1557,7 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
                 SyntheticKv::U32("clip.vision.attention.head_count", heads as u32),
                 SyntheticKv::U32("clip.vision.feed_forward_length", inter as u32),
                 SyntheticKv::U32("clip.vision.patch_size", p as u32),
-                SyntheticKv::U32("clip.vision.spatial_merge_size", 2),
+                SyntheticKv::U32("clip.vision.spatial_merge_size", spatial_merge),
                 SyntheticKv::F32("clip.vision.attention.layer_norm_epsilon", 1e-6),
                 SyntheticKv::F32Arr("clip.vision.image_mean", &[0.5, 0.5, 0.5]),
                 SyntheticKv::F32Arr("clip.vision.image_std", &[0.5, 0.5, 0.5]),
@@ -1552,17 +1579,17 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
                 ("v.patch_embd.bias", &[h as u64], GgmlType::F32, &patch_b),
                 (
                     "v.position_embd.weight",
-                    &[h as u64, pos_n as u64],
+                    &[h as u64, pos_rows as u64],
                     GgmlType::F32,
-                    &pos_w,
+                    &pos_buf,
                 ),
                 ("v.blk.0.ln1.weight", &[h as u64], GgmlType::F32, &ln_w),
                 ("v.blk.0.ln1.bias", &[h as u64], GgmlType::F32, &ln_b),
                 (
                     "v.blk.0.attn_qkv.weight",
                     &[h as u64, (3 * h) as u64],
-                    GgmlType::Bf16,
-                    &qkv_w,
+                    qkv_ty,
+                    &qkv_bytes,
                 ),
                 ("v.blk.0.attn_qkv.bias", &[(3 * h) as u64], GgmlType::F32, &qkv_b),
                 (
@@ -1601,8 +1628,8 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
     // Parent directory has both F16 and BF16 -> BF16 wins.
     let parent_f16 = tmp.join("mmproj-F16.gguf");
     let parent_bf16 = tmp.join("mmproj-BF16.gguf");
-    write_mmproj(&parent_f16, 1, out_h as u32, false);
-    write_mmproj(&parent_bf16, 32, out_h as u32, false);
+    write_mmproj(&parent_f16, 1, out_h as u32, false, 2, GgmlType::Bf16, pos_n);
+    write_mmproj(&parent_bf16, 32, out_h as u32, false, 2, GgmlType::Bf16, pos_n);
     assert_eq!(
         resolve_mmproj(&text_path, out_h, None).unwrap(),
         Some(parent_bf16.clone())
@@ -1610,20 +1637,44 @@ fn mmproj_gguf_discovers_interleaves_patch_embd_and_runs_forward() {
 
     // Mismatched projection_dim and deepstack flags are rejected explicitly.
     let bad_dim = tmp.join("mmproj-bad-dim.gguf");
-    write_mmproj(&bad_dim, 32, 999, false);
+    write_mmproj(&bad_dim, 32, 999, false, 2, GgmlType::Bf16, pos_n);
     assert!(resolve_mmproj(&text_path, out_h, Some(&bad_dim)).is_err());
     let bad_ds = tmp.join("mmproj-bad-ds.gguf");
-    write_mmproj(&bad_ds, 32, out_h as u32, true);
+    write_mmproj(&bad_ds, 32, out_h as u32, true, 2, GgmlType::Bf16, pos_n);
     assert!(resolve_mmproj(&text_path, out_h, Some(&bad_ds)).is_err());
 
-    // Sibling directory takes precedence over parent directory.
+    // Incompatible sibling candidates (non-2x2 spatial_merge_size, quantized
+    // tensor dtype, non-square position table) must be rejected explicitly AND
+    // skipped during auto-discovery so the supported parent file is still used.
+    let bad_merge = sub.join("mmproj-BF16-merge3.gguf");
+    write_mmproj(&bad_merge, 32, out_h as u32, false, 3, GgmlType::Bf16, pos_n);
+    assert!(resolve_mmproj(&text_path, out_h, Some(&bad_merge)).is_err());
+    let bad_quant = sub.join("mmproj-Q8_0.gguf");
+    write_mmproj(&bad_quant, 7, out_h as u32, false, 2, GgmlType::Q8_0, pos_n);
+    assert!(resolve_mmproj(&text_path, out_h, Some(&bad_quant)).is_err());
+    let bad_pos = sub.join("mmproj-BF16-nonsquare.gguf");
+    write_mmproj(&bad_pos, 32, out_h as u32, false, 2, GgmlType::Bf16, 6);
+    assert!(resolve_mmproj(&text_path, out_h, Some(&bad_pos)).is_err());
+    assert_eq!(
+        resolve_mmproj(&text_path, out_h, None).unwrap(),
+        Some(parent_bf16.clone())
+    );
+
+    // A supported sibling takes precedence over the parent directory even when
+    // incompatible siblings sit beside it.
     let sibling = sub.join("mmproj-F32.gguf");
-    write_mmproj(&sibling, 0, out_h as u32, false);
+    write_mmproj(&sibling, 0, out_h as u32, false, 2, GgmlType::Bf16, pos_n);
     assert_eq!(resolve_mmproj(&text_path, out_h, None).unwrap(), Some(sibling));
 
     // Parse config + load weights + verify patch_embd [H, C, 2, P, P] interleaving + GPU forward.
     let text_g = Gguf::open(&text_path).unwrap();
     let mm_g = Gguf::open(&parent_bf16).unwrap();
+    let mm_f16_g = Gguf::open(&parent_f16).unwrap();
+    assert_ne!(
+        gguf_identity(&text_g, None, Some(&mm_g)).unwrap(),
+        gguf_identity(&text_g, None, Some(&mm_f16_g)).unwrap(),
+        "switching between BF16 and F16 mmproj must separate disk cache namespaces"
+    );
     let vcfg = vision_config_from_mmproj(&mm_g, &text_g, out_h).unwrap();
     assert_eq!(vcfg.vision_start_token_id, 1);
     assert_eq!(vcfg.vision_end_token_id, 2);

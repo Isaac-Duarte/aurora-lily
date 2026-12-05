@@ -1138,6 +1138,33 @@ fn sgemm_moe_down_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+fn sgemm_moe_gate_up_m8_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl_m8",
+        GgmlType::Iq4Xs => "qg_sgemm_moe_gate_up_iq4_xs_m8",
+        GgmlType::Q4K => "qg_sgemm_moe_gate_up_q4_k_m8",
+        GgmlType::Q5K => "qg_sgemm_moe_gate_up_q5_k_m8",
+        GgmlType::Q6K => "qg_sgemm_moe_gate_up_q6_k_m8",
+        GgmlType::Q8_0 => "qg_sgemm_moe_gate_up_q8_0_m8",
+        GgmlType::Bf16 => "qg_sgemm_moe_gate_up_bf16_m8",
+        _ => return None,
+    })
+}
+
+fn sgemm_moe_down_m8_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq4Nl => "qg_sgemm_moe_down_iq4_nl_m8",
+        GgmlType::Iq4Xs => "qg_sgemm_moe_down_iq4_xs_m8",
+        GgmlType::Q4K => "qg_sgemm_moe_down_q4_k_m8",
+        GgmlType::Q5K => "qg_sgemm_moe_down_q5_k_m8",
+        GgmlType::Q6K => "qg_sgemm_moe_down_q6_k_m8",
+        GgmlType::Q8_0 => "qg_sgemm_moe_down_q8_0_m8",
+        GgmlType::Mxfp4 => "qg_sgemm_moe_down_mxfp4_m8",
+        GgmlType::Bf16 => "qg_sgemm_moe_down_bf16_m8",
+        _ => return None,
+    })
+}
+
 /// Whether [`moe_grouped_sgemm`] has non-matrix-unit kernels for `(gate, down)`.
 pub fn moe_grouped_sgemm_supports(gate: GgmlType, down: GgmlType) -> bool {
     sgemm_moe_gate_up_name(gate).is_some() && sgemm_moe_down_name(down).is_some()
@@ -1219,9 +1246,12 @@ pub fn moe_grouped_sgemm_routed(
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
-    let gu_name = sgemm_moe_gate_up_name(gate.ty).ok_or_else(|| {
-        anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
-    })?;
+    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
+    let gu_name = can_m8
+        .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
+        .flatten()
+        .or_else(|| sgemm_moe_gate_up_name(gate.ty))
+        .ok_or_else(|| anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty))?;
     let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
     // Two single-pass dispatches (pass_mode=0 writes gate BF16 into `sc.act`,
     // pass_mode=1 computes up and fuses `silu(gate) * up` in place) keep only
@@ -1279,7 +1309,10 @@ pub fn moe_grouped_sgemm_routed(
         },
     )?;
     pass.memory_barrier()?;
-    let down_name = sgemm_moe_down_name(down.ty)
+    let down_name = can_m8
+        .then(|| sgemm_moe_down_m8_name(down.ty))
+        .flatten()
+        .or_else(|| sgemm_moe_down_name(down.ty))
         .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
     let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

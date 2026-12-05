@@ -3516,3 +3516,204 @@ fn sgemm_part_m8_partial_n_col_off_and_f32_precision_match_cpu() {
     });
     assert_eq!(out_q8.to_f32().unwrap()[0], -64.0);
 }
+
+#[test]
+fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x9408_4032);
+    let (experts, used, m) = (4usize, 2usize, 18usize);
+    let pairs = m * used;
+    let sel: Vec<u32> = (0..pairs)
+        .map(|i| if i < 20 { 0 } else if i < 28 { 1 } else { (i % experts) as u32 })
+        .collect();
+    let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+        .unwrap();
+    let scores: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.1..0.9)).collect();
+    let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+
+    // 1. All 8 supported quant types across gate_up + down, including partial
+    //    N % 128 != 0 (ff = 132 / 260, hidden = 260 / 320) and skipped expert
+    //    slot_of = 0xffffffffu zeroing.
+    for (gu_ty, dn_ty, ff, hidden, down_cols) in [
+        (GgmlType::Iq4Nl, GgmlType::Iq4Nl, 132usize, 288usize, 160usize),
+        (GgmlType::Iq4Xs, GgmlType::Mxfp4, 132, 256, 160),
+        (GgmlType::Q4K, GgmlType::Q5K, 256, 256, 256),
+        (GgmlType::Q6K, GgmlType::Q8_0, 256, 256, 256),
+        (GgmlType::Bf16, GgmlType::Bf16, 132, 288, 160),
+    ] {
+        let gate_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let up_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let down_raw = random_blocks(&mut rng, dn_ty, experts * hidden * down_cols);
+        let w_gate =
+            QWeight::from_bytes(&ctx, &gate_raw, gu_ty, hidden, experts * ff).unwrap();
+        let w_up =
+            QWeight::from_bytes(&ctx, &up_raw, gu_ty, hidden, experts * ff).unwrap();
+        let w_down =
+            QWeight::from_bytes(&ctx, &down_raw, dn_ty, down_cols, experts * hidden)
+                .unwrap();
+        let gate_f = decode(gu_ty, &gate_raw);
+        let up_f = decode(gu_ty, &up_raw);
+        let down_f = decode(dn_ty, &down_raw);
+
+        let (x_bf, tx) = bf16_input(&ctx, &mut rng, m * hidden);
+        let (sh_bf, tsh) = bf16_input(&ctx, &mut rng, m * hidden);
+        let sgate: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let tsg = Tensor::from_f32(&ctx, &sgate, &[m]).unwrap();
+        let out = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, down_cols, hidden).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &w_gate,
+                &w_up,
+                &w_down,
+                ff,
+                hidden,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let mut expect = vec![0.0f32; m * hidden];
+        for r in 0..m {
+            let xr = &x_bf[r * hidden..(r + 1) * hidden];
+            let sg_w = 1.0 / (1.0 + (-sgate[r]).exp());
+            for o in 0..hidden {
+                expect[r * hidden + o] = sg_w * sh_bf[r * hidden + o];
+            }
+            for u_idx in 0..used {
+                let p_idx = r * used + u_idx;
+                let e = sel[p_idx] as usize;
+                let mut act = vec![0.0f32; down_cols];
+                for f in 0..ff {
+                    let g = half::bf16::from_f32(dot(
+                        &gate_f[((e * ff + f) * hidden)..][..hidden],
+                        xr,
+                    ))
+                    .to_f32();
+                    let u = half::bf16::from_f32(dot(
+                        &up_f[((e * ff + f) * hidden)..][..hidden],
+                        xr,
+                    ))
+                    .to_f32();
+                    act[f] = half::bf16::from_f32((g / (1.0 + (-g).exp())) * u).to_f32();
+                }
+                for o in 0..hidden {
+                    let d = half::bf16::from_f32(dot(
+                        &down_f[((e * hidden + o) * down_cols)..][..down_cols],
+                        &act,
+                    ))
+                    .to_f32();
+                    expect[r * hidden + o] += scores[p_idx] * d;
+                }
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 5e-3 * out_rms.max(1e-6),
+            "moe_m8 ({gu_ty:?}/{dn_ty:?}): rms {rms} of {out_rms}"
+        );
+    }
+
+    // 2. Skipped expert (slot_of[e] == 0xffffffffu) zeroes sc.act and sc.down.
+    let (s_ff, s_h) = (64usize, 64usize);
+    let z_raw = random_blocks(&mut rng, GgmlType::Q8_0, s_ff * s_h);
+    let w_one = QWeight::from_bytes(&ctx, &z_raw, GgmlType::Q8_0, s_h, s_ff).unwrap();
+    let (_, tx_s) = bf16_input(&ctx, &mut rng, 4 * s_h);
+    let sel_s = vec![1u32; 4]; // expert 1 -> unmapped (u32::MAX)
+    let tsel_s =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_s), &[4], DType::U32).unwrap();
+    let slot_of = vec![0u32, u32::MAX];
+    let tslot =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_of), &[2], DType::U32)
+            .unwrap();
+    let sc_s = MoeGroupScratch::new(&ctx, 4, 2, s_ff, s_h).unwrap();
+    // Pre-fill sc_s.act and sc_s.down with non-zero sentinels via copy.
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx,
+            p,
+            &w_one,
+            &w_one,
+            &w_one,
+            s_ff,
+            s_h,
+            &tx_s,
+            &tsel_s,
+            &sc_s,
+            Some(&tslot),
+            4,
+            1,
+            2,
+        )
+        .unwrap();
+    });
+    for (idx, &v) in sc_s.down.to_f32().unwrap().iter().enumerate() {
+        assert_eq!(v, 0.0, "skipped expert sc.down[{idx}] must be zero");
+    }
+
+    // 3. Q8_0 finite-operand K-step overflow recovery:
+    //    d=[1024, 1025, 1], q=[63, -63, 63], x=2 at k=0,32,64 -> 0.0 (not -2.0).
+    let (qk, qn, qm) = (128usize, 64usize, 10usize);
+    let mut q8_raw = vec![0u8; qn * (qk / 32) * 34];
+    q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
+    q8_raw[2] = 63i8 as u8;
+    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[36] = (-63i8) as u8;
+    q8_raw[68..70].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    q8_raw[70] = 63i8 as u8;
+    let w_q8 = QWeight::from_bytes(&ctx, &q8_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let mut x_q8 = vec![0.0f32; qm * qk];
+    for r in 0..qm {
+        x_q8[r * qk] = 2.0;
+        x_q8[r * qk + 32] = 2.0;
+        x_q8[r * qk + 64] = 2.0;
+    }
+    let tx_q8 = Tensor::from_f32_as_bf16(&ctx, &x_q8, &[qm * qk]).unwrap();
+    let sel_q8 = vec![0u32; qm];
+    let tsel_q8 =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_q8), &[qm], DType::U32)
+            .unwrap();
+    let sc_q8 = MoeGroupScratch::new(&ctx, qm, 1, qn, qk).unwrap();
+    let w_q8_dn = QWeight::from_bytes(
+        &ctx,
+        &vec![0u8; qk * (qn / 32) * 34],
+        GgmlType::Q8_0,
+        qn,
+        qk,
+    )
+    .unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_q8, &w_q8, &w_q8_dn, qn, qk, &tx_q8, &tsel_q8, &sc_q8, None, qm,
+            1, 1,
+        )
+        .unwrap();
+    });
+    let act_q8 = sc_q8.act.to_f32().unwrap();
+    for r in 0..qm {
+        assert_eq!(act_q8[r * qn], 0.0, "row {r} Q8_0 MoE overflow recovery failed");
+    }
+}

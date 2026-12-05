@@ -520,6 +520,8 @@ void main() {
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                                    gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     coopMatLoad(acc[i][j], qsm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
             }
         }

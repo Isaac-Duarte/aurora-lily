@@ -3863,10 +3863,11 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     //     step 0: +512 and a 2^-30 activation paired with 0 (flagged)
     //     step 1: -512 (unflagged) -> cancels step 0 to 0 in order
     //     step 2: 2^-30 * 1024 = 2^-20 (flagged)
-    //     step 3: 0 (plus w_gate[96]=1, x[96]=16 -> silu(16)=16)
+    //     step 3: 0 (plus w_gate[96]=8, x[96]=2 -> silu(16)=16, keeping
+    //             max_w * max_x * 32 = 512 * 2 * 32 = 32768 < 65504 on up)
     //     In-order result: silu(16) * 2^-20 = 2^-16; out-of-order would cancel
     //     (512 + 2^-20) - 512 to 0.
-    let w_gate_m = make_bf16_w(&[(96, 1.0)]);
+    let w_gate_m = make_bf16_w(&[(96, 8.0)]);
     let w_up_m = make_bf16_w(&[(0, 512.0), (32, -512.0), (64, 1024.0)]);
     let mut x_m = vec![0.0f32; 32 * qk];
     for r in 0..32 {
@@ -3874,7 +3875,7 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
         x_m[r * qk + 1] = 2.0f32.powi(-30);
         x_m[r * qk + 32] = 1.0;
         x_m[r * qk + 64] = 2.0f32.powi(-30);
-        x_m[r * qk + 96] = 16.0;
+        x_m[r * qk + 96] = 2.0;
     }
     let tx_m = Tensor::from_f32_as_bf16(&ctx, &x_m, &[32 * qk]).unwrap();
     let tsel_m =

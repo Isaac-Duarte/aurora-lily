@@ -170,14 +170,19 @@ uint sgm8_vec4_max_bits(vec4 v) {
     return max(max(ab.x, ab.y), max(ab.z, ab.w));
 }
 
-void sgm8_store_w4(uint dst, f16vec4 h) {
+void sgm8_store_w4(uint dst, f16vec4 h, inout float w2) {
     sgm8_w[dst + 0u] = h.x;
     sgm8_w[dst + 1u] = h.y;
     sgm8_w[dst + 2u] = h.z;
     sgm8_w[dst + 3u] = h.w;
+#ifdef SGM8_MOE
+    const vec4 fv = vec4(h);
+    w2 += dot(fv, fv);
+#endif
 }
 
-void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint max_w_bits) {
+void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint max_w_bits, out float w2_16) {
+    w2_16 = 0.0;
 #if defined(SGM8_BF16)
     const uint64_t p = row + 2u * uint64_t(k0 + 16u * kh);
     const uvec4 v0 = U32x4(p).v[0];
@@ -194,10 +199,10 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
     const vec4 f3 = vec4(
         uintBitsToFloat(v1.z << 16u), uintBitsToFloat(v1.z & 0xffff0000u),
         uintBitsToFloat(v1.w << 16u), uintBitsToFloat(v1.w & 0xffff0000u));
-    sgm8_store_w4(dst + 0u, f16vec4(f0));
-    sgm8_store_w4(dst + 4u, f16vec4(f1));
-    sgm8_store_w4(dst + 8u, f16vec4(f2));
-    sgm8_store_w4(dst + 12u, f16vec4(f3));
+    sgm8_store_w4(dst + 0u, f16vec4(f0), w2_16);
+    sgm8_store_w4(dst + 4u, f16vec4(f1), w2_16);
+    sgm8_store_w4(dst + 8u, f16vec4(f2), w2_16);
+    sgm8_store_w4(dst + 12u, f16vec4(f3), w2_16);
     max_w_bits = max(max_w_bits, max(max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)),
                                      max(sgm8_vec4_max_bits(f2), sgm8_vec4_max_bits(f3))));
 #elif defined(SGM8_Q8_0)
@@ -213,8 +218,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
         const vec4 f0 = d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
         const vec4 f1 = d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
-        sgm8_store_w4(dst + 8u * g + 0u, f16vec4(f0));
-        sgm8_store_w4(dst + 8u * g + 4u, f16vec4(f1));
+        sgm8_store_w4(dst + 8u * g + 0u, f16vec4(f0), w2_16);
+        sgm8_store_w4(dst + 8u * g + 4u, f16vec4(f1), w2_16);
         max_w_bits = max(max_w_bits, max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)));
     }
 #elif defined(SGM8_NVFP4)
@@ -232,8 +237,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
         const f16vec2 a1 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 8u) & 255u]);
         const f16vec2 a2 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
         const f16vec2 a3 = uint16BitsToFloat16(sgm8_fp4_lut[word >> 24u]);
-        sgm8_store_w4(dst + 4u * q, dh * f16vec4(a0.x, a1.x, a2.x, a3.x));
-        sgm8_store_w4(dst + 8u + 4u * q, dh * f16vec4(a0.y, a1.y, a2.y, a3.y));
+        sgm8_store_w4(dst + 4u * q, dh * f16vec4(a0.x, a1.x, a2.x, a3.x), w2_16);
+        sgm8_store_w4(dst + 8u + 4u * q, dh * f16vec4(a0.y, a1.y, a2.y, a3.y), w2_16);
     }
 #elif defined(SGM8_MXFP4)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 17u;
@@ -248,7 +253,7 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
             ? vec4(float(a0.x), float(a1.x), float(a2.x), float(a3.x))
             : vec4(float(a0.y), float(a1.y), float(a2.y), float(a3.y));
         const vec4 f = d * v;
-        sgm8_store_w4(dst + 4u * g, f16vec4(f));
+        sgm8_store_w4(dst + 4u * g, f16vec4(f), w2_16);
         max_w_bits = max(max_w_bits, sgm8_vec4_max_bits(f));
     }
 #elif defined(SGM8_Q4_K)
@@ -261,7 +266,7 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
         const vec4 f = fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y));
-        sgm8_store_w4(dst + 4u * c, f16vec4(f));
+        sgm8_store_w4(dst + 4u * c, f16vec4(f), w2_16);
         max_w_bits = max(max_w_bits, sgm8_vec4_max_bits(f));
     }
 #elif defined(SGM8_Q5_K)
@@ -276,7 +281,7 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
         const vec4 f = fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y));
-        sgm8_store_w4(dst + 4u * c, f16vec4(f));
+        sgm8_store_w4(dst + 4u * c, f16vec4(f), w2_16);
         max_w_bits = max(max_w_bits, sgm8_vec4_max_bits(f));
     }
 #elif defined(SGM8_Q6_K)
@@ -300,8 +305,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
         const vec4 f0 = s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
         const vec4 f1 = s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
-        sgm8_store_w4(dst + 8u * g + 0u, f16vec4(f0));
-        sgm8_store_w4(dst + 8u * g + 4u, f16vec4(f1));
+        sgm8_store_w4(dst + 8u * g + 0u, f16vec4(f0), w2_16);
+        sgm8_store_w4(dst + 8u * g + 4u, f16vec4(f1), w2_16);
         max_w_bits = max(max_w_bits, max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)));
     }
 #elif defined(SGM8_IQ4_NL)
@@ -317,7 +322,7 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
             ? vec4(float(a0.x), float(a1.x), float(a2.x), float(a3.x))
             : vec4(float(a0.y), float(a1.y), float(a2.y), float(a3.y));
         const vec4 f = d * v;
-        sgm8_store_w4(dst + 4u * g, f16vec4(f));
+        sgm8_store_w4(dst + 4u * g, f16vec4(f), w2_16);
         max_w_bits = max(max_w_bits, sgm8_vec4_max_bits(f));
     }
 #elif defined(SGM8_F16)
@@ -328,10 +333,10 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
     const vec4 f1 = vec4(unpackHalf2x16(v0.z), unpackHalf2x16(v0.w));
     const vec4 f2 = vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
     const vec4 f3 = vec4(unpackHalf2x16(v1.z), unpackHalf2x16(v1.w));
-    sgm8_store_w4(dst + 0u, f16vec4(f0));
-    sgm8_store_w4(dst + 4u, f16vec4(f1));
-    sgm8_store_w4(dst + 8u, f16vec4(f2));
-    sgm8_store_w4(dst + 12u, f16vec4(f3));
+    sgm8_store_w4(dst + 0u, f16vec4(f0), w2_16);
+    sgm8_store_w4(dst + 4u, f16vec4(f1), w2_16);
+    sgm8_store_w4(dst + 8u, f16vec4(f2), w2_16);
+    sgm8_store_w4(dst + 12u, f16vec4(f3), w2_16);
     max_w_bits = max(max_w_bits, max(max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)),
                                      max(sgm8_vec4_max_bits(f2), sgm8_vec4_max_bits(f3))));
 #endif
@@ -378,11 +383,6 @@ void main() {
     const uint sg_m = (sg >> 2u) * 16u;
     const uint sg_n = (sg & 3u) * 32u;
 
-#ifdef SGM8_NVFP4
-    const float prod_k = 1.0;
-#else
-    const float prod_k = 32.0;
-#endif
     for (uint chunk = 0u; chunk < total_rows; chunk += 32u) {
         if (tid == 0u) {
             sgm8_ovf = 0u;
@@ -403,10 +403,20 @@ void main() {
 
         uint max_w_bits = 0u;
         uint max_x_bits = 0u;
+        float max_w2 = 0.0;
+        float max_x2 = 0.0;
         for (uint k0 = 0u; k0 < K; k0 += 32u) {
-            sgm8_decode16_store(w_row, k0, kh, w_dst, max_w_bits);
+            float w2_16;
+            sgm8_decode16_store(w_row, k0, kh, w_dst, max_w_bits, w2_16);
+            const float w2_32 = w2_16 + subgroupShuffleXor(w2_16, 1u);
+            max_w2 = max(max_w2, w2_32);
             const vec4 fx = F32x4(x_load + 4u * uint64_t(k0)).v[0];
             max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx));
+            float x2 = dot(fx, fx);
+            x2 += subgroupShuffleXor(x2, 1u);
+            x2 += subgroupShuffleXor(x2, 2u);
+            x2 += subgroupShuffleXor(x2, 4u);
+            max_x2 = max(max_x2, x2);
             const f16vec4 hx = f16vec4(fx);
             sgm8_x[x_dst + 0u] = hx.x;
             sgm8_x[x_dst + 1u] = hx.y;
@@ -438,14 +448,19 @@ void main() {
 
         const uint sg_mw = subgroupMax(max_w_bits);
         const uint sg_mx = subgroupMax(max_x_bits);
+        const uint sg_w2 = subgroupMax(floatBitsToUint(max_w2) & 0x7fffffffu);
+        const uint sg_x2 = subgroupMax(floatBitsToUint(max_x2) & 0x7fffffffu);
         if (lane == 0u) {
             if (sg_mw > 0x477fe000u || sg_mx > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
-            atomicMax(sgm8_max_w, sg_mw);
-            atomicMax(sgm8_max_x, sg_mx);
+            atomicMax(sgm8_max_w, sg_w2);
+            atomicMax(sgm8_max_x, sg_x2);
         }
         barrier();
 
-        if (sgm8_ovf != 0u || uintBitsToFloat(sgm8_max_w) * uintBitsToFloat(sgm8_max_x) * prod_k > 65504.0) {
+        // Cauchy-Schwarz bound across every prefix of every 32-element K-step:
+        // (sum_{k=0..t} w_k x_k)^2 <= (sum w_k^2)(sum x_k^2) <= max_w2 * max_x2.
+        // 4.20e9 < 65504^2 / 1.02 leaves >2% headroom for FP16/FP32 rounding.
+        if (sgm8_ovf != 0u || uintBitsToFloat(sgm8_max_w) * uintBitsToFloat(sgm8_max_x) > 4.20e9) {
             const uint cols = min(SGM8_TN, N - n0);
             for (uint idx = tid; idx < rows * cols; idx += 256u) {
                 const uint r = idx / cols;
@@ -553,7 +568,8 @@ void main() {
     uint max_w_bits = 0u;
     uint max_x_bits = 0u;
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
-        sgm8_decode16_store(w_row, k0, kh, w_dst, max_w_bits);
+        float w2_unused;
+        sgm8_decode16_store(w_row, k0, kh, w_dst, max_w_bits, w2_unused);
         const vec4 fx0 = F32x4(x_load + 4u * uint64_t(k0)).v[0];
         const vec4 fx1 = F32x4(x_load + 4u * uint64_t(k0 + 4u)).v[0];
         max_x_bits = max(max_x_bits, max(sgm8_vec4_max_bits(fx0), sgm8_vec4_max_bits(fx1)));

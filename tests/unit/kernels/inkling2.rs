@@ -2873,4 +2873,51 @@ fn sgemm_moe_m8_recovers_fp32_overflow() {
     for r in 0..qrows {
         assert_eq!(got_q8[r * qn], 0.0, "row {r} Q8_0 finite-operand overflow recovery failed");
     }
+
+    // Finite-operand NVFP4 K-step partial-sum overflow recovery on 32-row tile:
+    // K=128, scale=0x38 (0.5) & nibble=7 (12) -> w=6.0; x = 16x 2048.5 then
+    // 16x -2048.0 -> positive partial overflows FP16 (196656 > 65504) and FP32
+    // replay retains 6 * 16 * 0.5 = 48.0 (not 0.0 from FP16 rounding of 2048.5).
+    let mut nv_raw = vec![0u8; qn * (qk / 64) * 36];
+    nv_raw[0] = 0x38;
+    nv_raw[1] = 0x38;
+    for b in 0..16 {
+        nv_raw[4 + b] = 0x77;
+    }
+    let w_nv = QWeight::from_bytes(&ctx, &nv_raw, GgmlType::Nvfp4, qk, qn).unwrap();
+    let mut x_nv = vec![0.0f32; qrows * qk];
+    for r in 0..qrows {
+        for c in 0..16 {
+            x_nv[r * qk + c] = 2048.5;
+            x_nv[r * qk + 16 + c] = -2048.0;
+        }
+    }
+    let tx_nv = Tensor::from_f32(&ctx, &x_nv, &[qrows, qk]).unwrap();
+    let y_nv = Tensor::zeros(&ctx, &[qrows, qn], DType::F32).unwrap();
+    let pipe_nv = ctx.pipeline("sgemm_moe_nvfp4_m8", "", MslVersion::V3_1).unwrap();
+    run(&ctx, |p| {
+        p.dispatch_at(
+            &pipe_nv,
+            &[
+                tx_nv.binding(),
+                w_nv.t.binding(),
+                y_nv.binding(),
+                tp_q8.binding(),
+                tt_q8.binding(),
+                t_ntiles.binding(),
+            ],
+            &[
+                &(qn as u32).to_le_bytes(),
+                &(qk as u32).to_le_bytes(),
+                &(w_nv.row_bytes as u32).to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .unwrap();
+    });
+    let got_nv = y_nv.to_f32().unwrap();
+    for r in 0..qrows {
+        assert_eq!(got_nv[r * qn], 48.0, "row {r} NVFP4 partial-sum overflow recovery failed");
+    }
 }

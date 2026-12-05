@@ -264,7 +264,7 @@ fn g16_gemv_name(
     (m <= names.len()
         && (x_group >= max_rows || x_group.is_multiple_of(4))
         && x_row_stride.is_multiple_of(4))
-        .then(|| (names[m - 1], rows_per_tg, threads_per_tg))
+    .then(|| (names[m - 1], rows_per_tg, threads_per_tg))
 }
 
 fn moe_name(gate_up: bool, ty: GgmlType) -> Result<&'static str> {
@@ -400,7 +400,11 @@ pub fn gemv_cmat_q4_0_sets(
     ensure!((1..=16).contains(&m), "cmat_q4_0 of {m} rows");
     check_f32(&[x])?;
     let w0 = sets[0].0;
-    ensure!(w0.ty == GgmlType::Q4_0, "cmat_q4_0 requires Q4_0 weights, got {:?}", w0.ty);
+    ensure!(
+        w0.ty == GgmlType::Q4_0,
+        "cmat_q4_0 requires Q4_0 weights, got {:?}",
+        w0.ty
+    );
     ensure!(
         w0.cols.is_multiple_of(32),
         "cmat_q4_0 row of {} values (requires multiple of 32)",
@@ -430,7 +434,8 @@ pub fn gemv_cmat_q4_0_sets(
         bindings[5 + s] = y.binding();
     }
     let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
-    let pipeline = ctx.pipeline("glm53_cmat_q4_0_n16_sk8_f16", SOURCE, MslVersion::V3_1)?;
+    let pipeline =
+        ctx.pipeline("glm53_cmat_q4_0_n16_sk8_f16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &bindings,
@@ -483,13 +488,21 @@ pub fn gemv_cmat_bf16_sets_x3(
     let is_bf16 = xs[0].dtype() == DType::BF16;
     if is_bf16 {
         for x in xs {
-            ensure!(x.dtype() == DType::BF16, "cmat_bf16_bx requires BF16 inputs, got {:?}", x.dtype());
+            ensure!(
+                x.dtype() == DType::BF16,
+                "cmat_bf16_bx requires BF16 inputs, got {:?}",
+                x.dtype()
+            );
         }
     } else {
         check_f32(&xs)?;
     }
     let w0 = sets[0].0;
-    ensure!(w0.ty == GgmlType::Bf16, "cmat_bf16 requires Bf16 weights, got {:?}", w0.ty);
+    ensure!(
+        w0.ty == GgmlType::Bf16,
+        "cmat_bf16 requires Bf16 weights, got {:?}",
+        w0.ty
+    );
     ensure!(
         w0.cols.is_multiple_of(64),
         "cmat_bf16 row of {} values (requires multiple of 64)",
@@ -504,15 +517,13 @@ pub fn gemv_cmat_bf16_sets_x3(
         ensure!(xi < 3, "cmat_bf16 x_idx {xi} >= 3");
         check_f32(&[y])?;
         ensure!(y.numel() >= m * w.rows, "cmat_bf16 narrow output of {}", y.numel());
-        let pipeline = ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
+        let pipeline =
+            ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &pipeline,
             &[xs[usize::from(xi)].binding(), w.t.binding(), y.binding()],
             &[&u32_bytes(w.cols), &u32_bytes(m), &u32_bytes(w.rows)],
-            Grid::Threadgroups {
-                groups: (w.rows, m, 1),
-                threadgroup: (96, 1, 1),
-            },
+            Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
         );
     }
     let (name, rows_per_wg, tg) = if is_bf16 {
@@ -611,7 +622,8 @@ fn gemv_dispatch(
     // Wide G16 Q8_0 dispatches (m in 5..=8, e.g. Inkling 2 with 4..7 drafts)
     // chunk into <= 4 rows so they use the exact same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS
-        && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride).is_some()
+        && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride)
+            .is_some()
     {
         for off in (0..m).step_by(GEMV_MAX_ROWS) {
             let chunk = (m - off).min(GEMV_MAX_ROWS);
@@ -631,7 +643,8 @@ fn gemv_dispatch(
         }
         return Ok(());
     }
-    let g16 = g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l.x_group, l.x_row_stride);
+    let g16 =
+        g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l.x_group, l.x_row_stride);
     // DeepSeek V4's two-weight-rows Q8_0 kernel (`r2`: gemv_sets_r2,
     // gemv_with_r2), for any activation row count so that a row computes
     // the same in any run: rows of 1 024 values, a lane one task, sixteen
@@ -734,7 +747,10 @@ fn gemv_dispatch(
             &u32_bytes(l.x_row_stride),
             &u32_bytes(l.y_row_stride),
         ],
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (threads_per_tg, 1, 1) },
+        Grid::Threadgroups {
+            groups: (groups, 1, 1),
+            threadgroup: (threads_per_tg, 1, 1),
+        },
     )
 }
 
@@ -812,6 +828,14 @@ pub fn gemm_with(
 ) -> Result<()> {
     check_f32(&[x])?;
     if !ctx.matrix_units() {
+        let small = n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
+        if ctx.matrix8_f16()
+            && let Some(m8) = sgemm_m8_name(w.ty, small)
+        {
+            let (tile, threads) =
+                if small { ((32, 64), 128) } else { ((64, 128), 256) };
+            return gemm_any(ctx, pass, w, x, y, m, n, l, m8, tile, threads);
+        }
         return gemm_any(
             ctx,
             pass,
@@ -827,6 +851,31 @@ pub fn gemm_with(
         );
     }
     gemm_any(ctx, pass, w, x, y, m, n, l, gemm_name(w.ty)?, (64, 64), 128)
+}
+
+/// Cooperative-matrix 8x8x8 FP16 -> F32 dense prefill GEMM (`sgemm_m8.comp`).
+fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
+    Some(match (ty, small) {
+        (GgmlType::Q8_0, false) => "sgemm_q8_0_m8",
+        (GgmlType::Q4K, false) => "sgemm_q4_k_m8",
+        (GgmlType::Q5K, false) => "sgemm_q5_k_m8",
+        (GgmlType::Q6K, false) => "sgemm_q6_k_m8",
+        (GgmlType::Iq4Nl, false) => "sgemm_iq4_nl_m8",
+        (GgmlType::Mxfp4, false) => "sgemm_mxfp4_m8",
+        (GgmlType::Nvfp4, false) => "sgemm_nvfp4_m8",
+        (GgmlType::Bf16, false) => "sgemm_bf16_m8",
+        (GgmlType::F16, false) => "sgemm_f16_m8",
+        (GgmlType::Q8_0, true) => "sgemm_q8_0_m8_small",
+        (GgmlType::Q4K, true) => "sgemm_q4_k_m8_small",
+        (GgmlType::Q5K, true) => "sgemm_q5_k_m8_small",
+        (GgmlType::Q6K, true) => "sgemm_q6_k_m8_small",
+        (GgmlType::Iq4Nl, true) => "sgemm_iq4_nl_m8_small",
+        (GgmlType::Mxfp4, true) => "sgemm_mxfp4_m8_small",
+        (GgmlType::Nvfp4, true) => "sgemm_nvfp4_m8_small",
+        (GgmlType::Bf16, true) => "sgemm_bf16_m8_small",
+        (GgmlType::F16, true) => "sgemm_f16_m8_small",
+        _ => return None,
+    })
 }
 
 /// The GEMM without matrix units (`sgemm.comp`: f32 operands, tiles of 64

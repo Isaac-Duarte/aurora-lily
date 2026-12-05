@@ -125,6 +125,25 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
                             })
                         })
                         .collect()
+                } else if ctx.matrix8_f16()
+                    && matches!(ty, GgmlType::Mxfp4 | GgmlType::Nvfp4 | GgmlType::Bf16)
+                {
+                    // 8x8x8 FP16 -> F32 cooperative-matrix GEMM stages operands
+                    // as f16 and accumulates directly in f32 (higher precision
+                    // than sgemm.comp's 32-element f16 K-step sums).
+                    let hf = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
+                    let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+                    let wh: Vec<f32> = cpu.w.iter().map(|&v| hf(v)).collect();
+                    let wh_ref = wh.as_slice();
+                    (0..m)
+                        .flat_map(|i| {
+                            let xr = &xh[i * cols..(i + 1) * cols];
+                            (0..rows).map(move |r| {
+                                let wr = &wh_ref[r * cols..(r + 1) * cols];
+                                wr.iter().zip(xr).map(|(&a, &b)| a * b).sum::<f32>()
+                            })
+                        })
+                        .collect()
                 } else {
                     // Without matrix units, sgemm.comp stages operands as f16
                     // and widens 32-element f16 K-step sums into f32.
@@ -4477,5 +4496,144 @@ fn sgemm_fp16_partial_overflow_falls_back_to_f32() {
     let want = (k as f32) * 64.0 * 64.0;
     for (idx, &v) in got.iter().enumerate() {
         assert_eq!(v, want, "overflow fallback mismatch at {idx}: got {v}, want {want}");
+    }
+}
+
+#[test]
+fn sgemm_m8_preserves_fp16_precision_and_recovers_fp32_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() {
+        return;
+    }
+    let bf16 = |f: f32| -> u16 { (f.to_bits() >> 16) as u16 };
+    // Cover both small (32x64) and wide (64x128, >= 32 WGs) tiles.
+    for (m, n, k) in [(1usize, 1usize, 64usize), (128, 2048, 64)] {
+        // 1. FP16 mantissa preservation: [1, 1] . [1, -1.001953125] = -0.001953125.
+        let mut w_bits = vec![0u16; n * k];
+        for r in 0..n {
+            w_bits[r * k] = bf16(1.0);
+            w_bits[r * k + 1] = bf16(1.0);
+        }
+        let w = QWeight::from_bytes(&ctx, bytemuck::cast_slice(&w_bits), GgmlType::Bf16, k, n)
+            .unwrap();
+        let mut x_vals = vec![0.0f32; m * k];
+        for r in 0..m {
+            x_vals[r * k] = 1.0;
+            x_vals[r * k + 1] = -1.001953125;
+        }
+        let x = tensor(&ctx, &x_vals);
+        let y = zeros(&ctx, m * n);
+        run(&ctx, |p| gemm(&ctx, p, &w, &x, &y, m).unwrap());
+        let got = y.to_f32().unwrap();
+        assert_eq!(got[0], -0.001953125, "({m}x{n}x{k}) FP16 residual lost");
+        assert_eq!(got[m * n - 1], -0.001953125, "({m}x{n}x{k}) tail FP16 residual lost");
+
+        // 2. FP32 overflow recovery across both >65520 ([65536, -65537]) and
+        //    the RTE (65504, 65520) gap ([65510, -65511]): both must return -2.0.
+        let mut w2_bits = vec![0u16; n * k];
+        for r in 0..n {
+            w2_bits[r * k] = bf16(2.0);
+            w2_bits[r * k + 1] = bf16(2.0);
+        }
+        let w2 = QWeight::from_bytes(&ctx, bytemuck::cast_slice(&w2_bits), GgmlType::Bf16, k, n)
+            .unwrap();
+        for (a, b) in [(65536.0f32, -65537.0f32), (65510.0, -65511.0)] {
+            let mut x2_vals = vec![0.0f32; m * k];
+            for r in 0..m {
+                x2_vals[r * k] = a;
+                x2_vals[r * k + 1] = b;
+            }
+            let x2 = tensor(&ctx, &x2_vals);
+            let y2 = zeros(&ctx, m * n);
+            run(&ctx, |p| gemm(&ctx, p, &w2, &x2, &y2, m).unwrap());
+            let got2 = y2.to_f32().unwrap();
+            assert_eq!(got2[0], -2.0, "({m}x{n}x{k}) FP32 overflow recovery ({a},{b}) failed");
+            assert_eq!(
+                got2[m * n - 1],
+                -2.0,
+                "({m}x{n}x{k}) tail FP32 overflow recovery ({a},{b}) failed"
+            );
+        }
+    }
+
+    // 3. Finite-operand Q8_0 K-step accumulator overflow recovery:
+    //    d = [1024, 1025, 1], q = [63, -63, 63], x = 2 at k=0,32,64 ->
+    //    2 * (64512 - 64575 + 63) = 0.0 (not -2.0 from FP16 rounding of -64575).
+    let mut q8_raw = vec![0u8; 4 * 34];
+    q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
+    q8_raw[2] = 63i8 as u8;
+    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[36] = (-63i8) as u8;
+    q8_raw[68..70].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    q8_raw[70] = 63i8 as u8;
+    let w_q8 = QWeight::from_bytes(&ctx, &q8_raw, GgmlType::Q8_0, 128, 1).unwrap();
+    let mut x_q8 = vec![0.0f32; 128];
+    x_q8[0] = 2.0;
+    x_q8[32] = 2.0;
+    x_q8[64] = 2.0;
+    let tx_q8 = tensor(&ctx, &x_q8);
+    let y_q8 = zeros(&ctx, 1);
+    run(&ctx, |p| gemm(&ctx, p, &w_q8, &tx_q8, &y_q8, 1).unwrap());
+    assert_eq!(
+        y_q8.to_f32().unwrap()[0],
+        0.0,
+        "Q8_0 finite-operand K-step overflow recovery failed"
+    );
+}
+
+#[test]
+fn sgemm_m8_matches_cpu_for_all_types_wide_and_small() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5808_2026);
+    let hf = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
+    let types = [
+        GgmlType::Q8_0,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq4Nl,
+        GgmlType::Mxfp4,
+        GgmlType::Nvfp4,
+        GgmlType::Bf16,
+        GgmlType::F16,
+    ];
+    // Small tile (32x64): 1*1*1 = 1 < 32 WGs, partial M and N.
+    // Wide tile (64x128): 9*2*2 = 36 >= 32 WGs, partial M, partial N, and batches > 1.
+    for (m, n, k, batches) in [(37usize, 72usize, 256usize, 1usize), (67, 1029, 256, 2)] {
+        let x = f32s(&mut rng, batches * m * k, -1.0, 1.0);
+        let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+        let tx = tensor(&ctx, &x);
+        let layout = GemmLayout {
+            ldx: k,
+            ldy: n,
+            batches,
+            x_batch: m * k,
+            w_batch: n,
+            y_batch: m * n,
+        };
+        for ty in types {
+            let raw = random_blocks(&mut rng, ty, batches * n * k);
+            let w = QWeight::from_bytes(&ctx, &raw, ty, k, batches * n).unwrap();
+            let cpu = mat(ty, &raw, batches * n, k);
+            let wh: Vec<f32> = cpu.w.iter().map(|&v| hf(v)).collect();
+            let y = zeros(&ctx, batches * m * n);
+            run(&ctx, |p| gemm_with(&ctx, p, &w, &tx, &y, m, n, layout).unwrap());
+            let mut expected = Vec::with_capacity(batches * m * n);
+            for b in 0..batches {
+                let xb = &xh[b * m * k..(b + 1) * m * k];
+                let wb = &wh[b * n * k..(b + 1) * n * k];
+                for i in 0..m {
+                    let xr = &xb[i * k..(i + 1) * k];
+                    for r in 0..n {
+                        let wr = &wb[r * k..(r + 1) * k];
+                        expected.push(wr.iter().zip(xr).map(|(&a, &b)| a * b).sum::<f32>());
+                    }
+                }
+            }
+            assert_close(&y.to_f32().unwrap(), &expected, 1e-3, 1e-3);
+        }
     }
 }

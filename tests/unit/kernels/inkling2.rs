@@ -2576,3 +2576,348 @@ fn moe_iq2_iq1_q2_0_fused_and_m4_match_cpu() {
         }
     }
 }
+
+fn random_moe_m8_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
+    let nb = values / ty.block_values();
+    let bb = ty.block_bytes();
+    let mut b: Vec<u8> = (0..nb * bb).map(|_| rng.r#gen()).collect();
+    let put_f16 = |blk: &mut [u8], off: usize, v: f32| {
+        blk[off..off + 2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+    };
+    for blk in b.chunks_exact_mut(bb) {
+        match ty {
+            GgmlType::Q8_0 => put_f16(blk, 0, rng.gen_range(0.001..0.02)),
+            GgmlType::Q4K | GgmlType::Q5K => {
+                put_f16(blk, 0, rng.gen_range(0.001..0.01));
+                put_f16(blk, 2, rng.gen_range(0.001..0.01));
+            }
+            GgmlType::Q6K => put_f16(blk, 208, rng.gen_range(0.0001..0.001)),
+            GgmlType::Iq4Nl => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
+            GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
+            GgmlType::Nvfp4 => {
+                for byte in &mut blk[..4] {
+                    *byte = rng.gen_range(16..64);
+                }
+            }
+            GgmlType::Bf16 => {
+                let v = half::bf16::from_f32(rng.gen_range(-0.1..0.1));
+                blk.copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            _ => unreachable!(),
+        }
+    }
+    b
+}
+
+#[test]
+fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x1288_4032);
+    let (ne, k_exp) = (4usize, 2usize);
+    let (beta, lb) = (2.0f32, 0.0f32);
+    // Exercises partial N % 128 != 0 (down output H = 320 / 576), both 32-row
+    // tiles and 64-row fallback chunking (66 routed pairs to expert 0), and all
+    // 8 supported sgemm_moe_*_m8 quant types.
+    for (gu_ty, dn_ty, h, ff) in [
+        (GgmlType::Nvfp4, GgmlType::Nvfp4, 320usize, 128usize),
+        (GgmlType::Mxfp4, GgmlType::Q8_0, 320, 128),
+        (GgmlType::Q4K, GgmlType::Bf16, 512, 256),
+        (GgmlType::Q5K, GgmlType::Q6K, 512, 256),
+        (GgmlType::Iq4Nl, GgmlType::Bf16, 320, 128),
+    ] {
+        let gu_raw = random_moe_m8_blocks(&mut rng, gu_ty, ne * 2 * ff * h);
+        let dn_raw = random_moe_m8_blocks(&mut rng, dn_ty, ne * h * ff);
+        let mut gu_f32 = vec![0.0f32; ne * 2 * ff * h];
+        let mut dn_f32 = vec![0.0f32; ne * h * ff];
+        dequantize(gu_ty, &gu_raw, &mut gu_f32).unwrap();
+        dequantize(dn_ty, &dn_raw, &mut dn_f32).unwrap();
+        let w_gu = QWeight::from_bytes(&ctx, &gu_raw, gu_ty, h, ne * 2 * ff).unwrap();
+        let w_dn = QWeight::from_bytes(&ctx, &dn_raw, dn_ty, ff, ne * h).unwrap();
+
+        for (rows, small_tiles_buf) in [(16usize, false), (33, false), (33, true)] {
+            let pairs = rows * k_exp;
+            let x = f32s(&mut rng, rows * h, -0.5, 0.5);
+            let exp_ids: Vec<u32> = if rows == 33 {
+                vec![0u32; pairs]
+            } else {
+                (0..pairs).map(|i| (i % 2) as u32).collect()
+            };
+            let exp_w: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.2..0.8)).collect();
+            let gu_sc = f32s(&mut rng, ne, 0.5, 1.5);
+            let dn_sc = f32s(&mut rng, ne, 0.5, 1.5);
+
+            let tx = Tensor::from_f32(&ctx, &x, &[rows, h]).unwrap();
+            let tids = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&exp_ids),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let tw = Tensor::from_f32(&ctx, &exp_w, &[pairs]).unwrap();
+            let t_gsc = Tensor::from_f32(&ctx, &gu_sc, &[ne]).unwrap();
+            let t_dsc = Tensor::from_f32(&ctx, &dn_sc, &[ne]).unwrap();
+            let t_pairs = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+            let max_tiles = if small_tiles_buf {
+                pairs.div_ceil(64) + ne
+            } else {
+                pairs.div_ceil(32) + ne + 1
+            };
+            let t_tiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+            let t_ntiles = Tensor::zeros(&ctx, &[12], DType::U32).unwrap();
+            let t_situ = Tensor::zeros(&ctx, &[pairs, ff], DType::F32).unwrap();
+            let t_down = Tensor::zeros(&ctx, &[pairs, h], DType::F32).unwrap();
+            let t_out = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+
+            run(&ctx, |p| {
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &tx,
+                    &w_gu,
+                    Some(&t_gsc),
+                    &w_dn,
+                    Some(&t_dsc),
+                    &tids,
+                    &tw,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_ntiles,
+                    &t_situ,
+                    &t_down,
+                    &t_out,
+                    rows,
+                    h,
+                    ff,
+                    ne,
+                    k_exp,
+                    beta,
+                    lb,
+                )
+                .unwrap();
+            });
+
+            // Exact FP16-operand / FP32-accumulator CPU reference for sgemm_m8.
+            let hf = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
+            let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+            let guh: Vec<f32> = gu_f32.iter().map(|&v| hf(v)).collect();
+            let dnh: Vec<f32> = dn_f32.iter().map(|&v| hf(v)).collect();
+            let mut want = vec![0.0f32; rows * h];
+            for r in 0..rows {
+                let xr = &xh[r * h..(r + 1) * h];
+                for s in 0..k_exp {
+                    let rk = r * k_exp + s;
+                    let e = exp_ids[rk] as usize;
+                    let mut mid = vec![0.0f32; ff];
+                    for f in 0..ff {
+                        let g: f32 = guh[((e * 2 * ff + f) * h)..][..h]
+                            .iter()
+                            .zip(xr)
+                            .map(|(&a, &b)| a * b)
+                            .sum::<f32>()
+                            * gu_sc[e];
+                        let u: f32 = guh[((e * 2 * ff + ff + f) * h)..][..h]
+                            .iter()
+                            .zip(xr)
+                            .map(|(&a, &b)| a * b)
+                            .sum::<f32>()
+                            * gu_sc[e];
+                        let act = beta * (g / beta).tanh() / (1.0 + (-g).exp());
+                        mid[f] = hf(act * u);
+                    }
+                    let w_eff = exp_w[rk] * dn_sc[e];
+                    for o in 0..h {
+                        let d: f32 = dnh[((e * h + o) * ff)..][..ff]
+                            .iter()
+                            .zip(&mid)
+                            .map(|(&a, &b)| a * b)
+                            .sum();
+                        want[r * h + o] += w_eff * d;
+                    }
+                }
+            }
+            assert_close(&t_out.to_f32().unwrap(), &want, 2e-2, 2e-2);
+        }
+    }
+}
+
+#[test]
+fn sgemm_moe_m8_recovers_fp32_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let bf16 = |f: f32| -> u16 { (f.to_bits() >> 16) as u16 };
+    let (h, ff, ne, rows) = (64usize, 32usize, 1usize, 40usize);
+    // Gate = [2, 2, 0...], Up = [1, 1, 0...], X = [65536, -65537, 0...] ->
+    // Gate . X = -2.0, Up . X = -1.0 across both 32-row chunks (rows=40 > 32).
+    let mut gu_bits = vec![0u16; ne * 2 * ff * h];
+    for f in 0..ff {
+        gu_bits[f * h] = bf16(2.0);
+        gu_bits[f * h + 1] = bf16(2.0);
+        gu_bits[(ff + f) * h] = bf16(1.0);
+        gu_bits[(ff + f) * h + 1] = bf16(1.0);
+    }
+    let w_gu = QWeight::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&gu_bits),
+        GgmlType::Bf16,
+        h,
+        ne * 2 * ff,
+    )
+    .unwrap();
+    let mut x_vals = vec![0.0f32; rows * h];
+    for r in 0..rows {
+        x_vals[r * h] = 65536.0;
+        x_vals[r * h + 1] = -65537.0;
+    }
+    let tx = Tensor::from_f32(&ctx, &x_vals, &[rows, h]).unwrap();
+    let pairs: Vec<u32> = (0..rows as u32).collect();
+    let tiles: Vec<u32> = vec![0u32, 0u32, rows as u32];
+    let ntiles: Vec<u32> = vec![1u32];
+    let t_pairs =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&pairs), &[rows], DType::U32)
+            .unwrap();
+    let t_tiles =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&tiles), &[3], DType::U32)
+            .unwrap();
+    let t_ntiles =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ntiles), &[1], DType::U32)
+            .unwrap();
+    let y = Tensor::zeros(&ctx, &[rows, 2 * ff], DType::F32).unwrap();
+    let pipe = ctx.pipeline("sgemm_moe_bf16_m8", "", MslVersion::V3_1).unwrap();
+    run(&ctx, |p| {
+        p.dispatch_at(
+            &pipe,
+            &[
+                tx.binding(),
+                w_gu.t.binding(),
+                y.binding(),
+                t_pairs.binding(),
+                t_tiles.binding(),
+                t_ntiles.binding(),
+            ],
+            &[
+                &((2 * ff) as u32).to_le_bytes(),
+                &(h as u32).to_le_bytes(),
+                &(w_gu.row_bytes as u32).to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+            Grid::Threadgroups {
+                groups: ((2 * ff).div_ceil(128), 1, 1),
+                threadgroup: (256, 1, 1),
+            },
+        )
+        .unwrap();
+    });
+    let got = y.to_f32().unwrap();
+    for r in 0..rows {
+        assert_eq!(got[r * 2 * ff], -2.0, "row {r} gate overflow recovery failed");
+        assert_eq!(got[r * 2 * ff + ff], -1.0, "row {r} up overflow recovery failed");
+    }
+
+    // Finite-operand Q8_0 K-step accumulator overflow recovery on 32-row tile:
+    // K=128, d=[1024, 1025, 1], q=[63, -63, 63], x=2 at k=0,32,64 ->
+    // 2 * (64512 - 64575 + 63) = 0.0 (not -2.0 from FP16 rounding of -64575).
+    let (qk, qn, qrows) = (128usize, 64usize, 32usize);
+    let mut q8_raw = vec![0u8; qn * (qk / 32) * 34];
+    q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
+    q8_raw[2] = 63i8 as u8;
+    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[36] = (-63i8) as u8;
+    q8_raw[68..70].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    q8_raw[70] = 63i8 as u8;
+    let w_q8 = QWeight::from_bytes(&ctx, &q8_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let mut x_q8 = vec![0.0f32; qrows * qk];
+    for r in 0..qrows {
+        x_q8[r * qk] = 2.0;
+        x_q8[r * qk + 32] = 2.0;
+        x_q8[r * qk + 64] = 2.0;
+    }
+    let tx_q8 = Tensor::from_f32(&ctx, &x_q8, &[qrows, qk]).unwrap();
+    let qpairs: Vec<u32> = (0..qrows as u32).collect();
+    let qtiles: Vec<u32> = vec![0u32, 0u32, qrows as u32];
+    let tp_q8 =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&qpairs), &[qrows], DType::U32)
+            .unwrap();
+    let tt_q8 =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&qtiles), &[3], DType::U32)
+            .unwrap();
+    let y_q8 = Tensor::zeros(&ctx, &[qrows, qn], DType::F32).unwrap();
+    let pipe_q8 = ctx.pipeline("sgemm_moe_q8_0_m8", "", MslVersion::V3_1).unwrap();
+    run(&ctx, |p| {
+        p.dispatch_at(
+            &pipe_q8,
+            &[
+                tx_q8.binding(),
+                w_q8.t.binding(),
+                y_q8.binding(),
+                tp_q8.binding(),
+                tt_q8.binding(),
+                t_ntiles.binding(),
+            ],
+            &[
+                &(qn as u32).to_le_bytes(),
+                &(qk as u32).to_le_bytes(),
+                &(w_q8.row_bytes as u32).to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .unwrap();
+    });
+    let got_q8 = y_q8.to_f32().unwrap();
+    for r in 0..qrows {
+        assert_eq!(got_q8[r * qn], 0.0, "row {r} Q8_0 finite-operand overflow recovery failed");
+    }
+
+    // Finite-operand NVFP4 K-step partial-sum overflow recovery on 32-row tile:
+    // K=128, scale=0x38 (0.5) & nibble=7 (12) -> w=6.0; x = 16x 2048.5 then
+    // 16x -2048.0 -> positive partial overflows FP16 (196656 > 65504) and FP32
+    // replay retains 6 * 16 * 0.5 = 48.0 (not 0.0 from FP16 rounding of 2048.5).
+    let mut nv_raw = vec![0u8; qn * (qk / 64) * 36];
+    nv_raw[0] = 0x38;
+    nv_raw[1] = 0x38;
+    for b in 0..16 {
+        nv_raw[4 + b] = 0x77;
+    }
+    let w_nv = QWeight::from_bytes(&ctx, &nv_raw, GgmlType::Nvfp4, qk, qn).unwrap();
+    let mut x_nv = vec![0.0f32; qrows * qk];
+    for r in 0..qrows {
+        for c in 0..16 {
+            x_nv[r * qk + c] = 2048.5;
+            x_nv[r * qk + 16 + c] = -2048.0;
+        }
+    }
+    let tx_nv = Tensor::from_f32(&ctx, &x_nv, &[qrows, qk]).unwrap();
+    let y_nv = Tensor::zeros(&ctx, &[qrows, qn], DType::F32).unwrap();
+    let pipe_nv = ctx.pipeline("sgemm_moe_nvfp4_m8", "", MslVersion::V3_1).unwrap();
+    run(&ctx, |p| {
+        p.dispatch_at(
+            &pipe_nv,
+            &[
+                tx_nv.binding(),
+                w_nv.t.binding(),
+                y_nv.binding(),
+                tp_q8.binding(),
+                tt_q8.binding(),
+                t_ntiles.binding(),
+            ],
+            &[
+                &(qn as u32).to_le_bytes(),
+                &(qk as u32).to_le_bytes(),
+                &(w_nv.row_bytes as u32).to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .unwrap();
+    });
+    let got_nv = y_nv.to_f32().unwrap();
+    for r in 0..qrows {
+        assert_eq!(got_nv[r * qn], 48.0, "row {r} NVFP4 partial-sum overflow recovery failed");
+    }
+}

@@ -521,7 +521,12 @@ pub fn moe_gate_up(
         && gate.cols.is_multiple_of(512)
         && !old_moe()
     {
-        ("qg_g16_moe_gate_up2_q8_0", 16)
+        let n = if ctx.shader_int8() {
+            "qg_g16_moe_gate_up2_q8_0_i8"
+        } else {
+            "qg_g16_moe_gate_up2_q8_0"
+        };
+        (n, 16)
     } else {
         // Rows of 16 x 32 x n values take the two-rows-a-subgroup kernels.
         let pair = gate.cols.is_multiple_of(512) && !old_moe();
@@ -652,11 +657,12 @@ pub fn moe_down(
         && !old_moe()
         && down.ty == GgmlType::Q8_0
     {
-        if m == 1 {
-            ("qg_g16_moe_down2_q8_0_m1", true, 4)
+        let n = if ctx.shader_int8() {
+            "qg_g16_moe_down2_q8_0_i8"
         } else {
-            ("qg_g16_moe_down2_q8_0", true, 4)
-        }
+            "qg_g16_moe_down2_q8_0"
+        };
+        (n, false, 4)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -714,7 +720,7 @@ pub fn moe_down(
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let tg_threads =
-        if matches!(name, "qg_g16_moe_down2_q8_0_m1" | "qg_g16_moe_down2_q8_0") {
+        if matches!(name, "qg_g16_moe_down2_q8_0" | "qg_g16_moe_down2_q8_0_i8") {
             128
         } else {
             256
@@ -1926,7 +1932,8 @@ pub fn hc_read_gguf(
         "qg_hc_read_up_mix_q6_k_m3",
         "qg_hc_read_up_mix_q6_k_m4",
     ];
-    let down_q8_r1 = down.ty == GgmlType::Q8_0 && ctx.matrix_units();
+    let down_q8_r1 =
+        down.ty == GgmlType::Q8_0 && ctx.matrix_units() && ctx.shader_int8();
     let down_name = match down.ty {
         GgmlType::F16 => DOWN_F16[m - 1],
         GgmlType::Bf16 => DOWN_BF16[m - 1],

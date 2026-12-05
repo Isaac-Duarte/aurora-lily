@@ -118,19 +118,30 @@ fn spirv_capabilities_reads_the_leading_capabilities() {
     assert_eq!(spirv_capabilities(&header).count(), 0);
 }
 
-/// Without matrix units a bfloat or cooperative-matrix kernel is refused
-/// with an error (Mesa would fail compiling it or crash), and every other
+/// Kernels whose required SPIR-V capabilities or cooperative-matrix dimensions
+/// exceed what the device enabled are refused with an error, and every other
 /// kernel still builds.
 #[test]
 fn matrix_unit_kernels_are_refused_without_matrix_units() {
     let ctx = MetalContext::new().expect("context");
     for &(name, bytes) in KERNELS {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).expect("spv");
-        let needs = spirv_capabilities(&words).any(|c| NEEDS_MATRIX_UNITS.contains(&c));
+        let needs_bf16 =
+            spirv_capabilities(&words).any(|c| NEEDS_BFLOAT16.contains(&c));
+        let needs_cmat =
+            spirv_capabilities(&words).any(|c| c == CAP_COOPERATIVE_MATRIX);
+        let unsupported = (needs_bf16 && !ctx.matrix_units() && !ctx.matrix8_bf16())
+            || (needs_cmat
+                && !ctx.matrix_units()
+                && !ctx.matrix8_bf16()
+                && !ctx.matrix8_f16())
+            || (!ctx.matrix_units()
+                && (ctx.matrix8_bf16() || ctx.matrix8_f16())
+                && spirv_needs_matrix16(&words));
         let module = ctx.dev.module(name);
-        if needs && !ctx.matrix_units() {
+        if unsupported {
             let err = module.expect_err(name).to_string();
-            assert!(err.contains("needs matrix units"), "{name}: {err}");
+            assert!(err.contains("which this GPU lacks"), "{name}: {err}");
         } else {
             module.unwrap_or_else(|e| panic!("{name}: {e:#}"));
         }
@@ -367,4 +378,18 @@ client_unreclaimable_limit 8107589632
 
     let unlimited = "client_limit 0\nclient_unreclaimable_limit 0\n";
     assert_eq!(parse_aurora_gpu_memory_limit(unlimited), None);
+}
+
+#[test]
+fn spirv_needs_matrix16_distinguishes_8x8_and_16x16_kernels() {
+    let words = |name: &str| {
+        let bytes = kernel_spirv(name).unwrap_or_else(|| {
+            panic!("kernel {name} missing from Vulkan SPIR-V table")
+        });
+        ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap()
+    };
+    assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_m8")));
+    assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_bias_m8")));
+    assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_scalar")));
+    assert!(spirv_needs_matrix16(&words("gemm_bf16_nt_nax")));
 }

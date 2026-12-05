@@ -575,10 +575,45 @@ fn matrix16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
     })
 }
 
+/// Whether a device's cooperative matrix shapes include the subgroup
+/// 8 x 8 x 8 bfloat product summed in f32 (supported on non-matrix-unit
+/// Apple Silicon GPUs via Borealis).
+fn matrix8_bf16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
+    use vk::ComponentTypeKHR as T;
+    props.iter().any(|p| {
+        p.scope == vk::ScopeKHR::SUBGROUP
+            && p.m_size == 8
+            && p.n_size == 8
+            && p.k_size == 8
+            && p.a_type == BFLOAT16_COMPONENT
+            && p.b_type == BFLOAT16_COMPONENT
+            && p.c_type == T::FLOAT32
+            && p.result_type == T::FLOAT32
+    })
+}
+
+/// Whether a device's cooperative matrix shapes include the subgroup
+/// 8 x 8 x 8 fp16 product summed in f32.
+fn matrix8_f16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
+    use vk::ComponentTypeKHR as T;
+    props.iter().any(|p| {
+        p.scope == vk::ScopeKHR::SUBGROUP
+            && p.m_size == 8
+            && p.n_size == 8
+            && p.k_size == 8
+            && p.a_type == T::FLOAT16
+            && p.b_type == T::FLOAT16
+            && p.c_type == T::FLOAT32
+            && p.result_type == T::FLOAT32
+    })
+}
+
 /// The SPIR-V capabilities a device without matrix units cannot run:
 /// BFloat16TypeKHR, BFloat16DotProductKHR, BFloat16CooperativeMatrixKHR,
 /// CooperativeMatrixKHR.
 const NEEDS_MATRIX_UNITS: [u32; 4] = [5116, 5117, 5118, 6022];
+const NEEDS_BFLOAT16: [u32; 3] = [5116, 5117, 5118];
+const CAP_COOPERATIVE_MATRIX: u32 = 6022;
 
 /// The capabilities a SPIR-V module declares: its `OpCapability`
 /// instructions, which follow the 5-word header.
@@ -593,6 +628,34 @@ fn spirv_capabilities(words: &[u32]) -> impl Iterator<Item = u32> + '_ {
             cap
         })
     })
+}
+
+/// Whether a SPIR-V module declares any `OpTypeCooperativeMatrixKHR` with rows
+/// or columns larger than 8 (e.g. 16x16 matrix-unit shaders).
+fn spirv_needs_matrix16(words: &[u32]) -> bool {
+    let mut consts = HashMap::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let first = words[at];
+        let count = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if count == 0 || at + count > words.len() {
+            break;
+        }
+        // OpConstant (43) with a single 32-bit literal word.
+        if op == 43 && count == 4 {
+            consts.insert(words[at + 2], words[at + 3]);
+        } else if op == 4456 && count >= 7 {
+            // OpTypeCooperativeMatrixKHR: id, component, scope, rows, cols, use.
+            let rows = consts.get(&words[at + 4]).copied().unwrap_or(0);
+            let cols = consts.get(&words[at + 5]).copied().unwrap_or(0);
+            if rows > 8 || cols > 8 {
+                return true;
+            }
+        }
+        at += count;
+    }
+    false
 }
 
 /// Embedded SPIR-V bytes of a compiled Vulkan kernel, if built into this crate.
@@ -653,9 +716,15 @@ struct Dev {
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
-    /// enabled: the matrix-unit kernels (GEMMs, `_mu` kernels) need both.
-    /// Without them (an M4) only the kernels without matrix operations run.
+    /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
+    /// `_mu`) need both.
     matrix_units: bool,
+    /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
+    /// enabled with subgroup 8x8x8 BF16 -> F32 shapes (`_m8` kernels).
+    matrix8_bf16: bool,
+    /// Whether VK_KHR_cooperative_matrix and shaderFloat16 are enabled with
+    /// subgroup 8x8x8 FP16 -> F32 shapes.
+    matrix8_f16: bool,
     /// Whether VK_NV_cooperative_matrix2's conversions, reductions and
     /// per-element operations are enabled (the operations on a matrix in
     /// registers that the `_cm2` kernels use).
@@ -774,17 +843,24 @@ impl Dev {
             let has = |name: &CStr| {
                 extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
             };
-            // Matrix units: VK_KHR_cooperative_matrix and bfloat with the
-            // 16 x 16 products the kernels use (Honeykrisp on an M5). An M4
-            // offers the extensions with 8 x 8 products only. Without them the
-            // models that have a path without matrix operations still run.
-            let matrix_units = has(COOPERATIVE_MATRIX_EXTENSION)
-                && has(BFLOAT16_EXTENSION)
-                && matrix16(
-                    &ash::khr::cooperative_matrix::Instance::new(&entry, &instance)
-                        .get_physical_device_cooperative_matrix_properties(physical)
-                        .context("querying the cooperative matrix shapes")?,
-                );
+            let coop_inst = has(COOPERATIVE_MATRIX_EXTENSION).then(|| {
+                ash::khr::cooperative_matrix::Instance::new(&entry, &instance)
+            });
+            let coop_props = match &coop_inst {
+                Some(inst) => inst
+                    .get_physical_device_cooperative_matrix_properties(physical)
+                    .context("querying the cooperative matrix shapes")?,
+                None => Vec::new(),
+            };
+            let has_cmat_ext = has(COOPERATIVE_MATRIX_EXTENSION);
+            let has_bf16_ext = has(BFLOAT16_EXTENSION);
+            let want_matrix_units =
+                has_cmat_ext && has_bf16_ext && matrix16(&coop_props);
+            let want_matrix8_bf16 =
+                has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
+            let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
+            let query_cmat = want_matrix_units || want_matrix8_bf16 || want_matrix8_f16;
+            let query_bf16 = want_matrix_units || want_matrix8_bf16;
             let queue_family = instance
                 .get_physical_device_queue_family_properties(physical)
                 .iter()
@@ -802,24 +878,26 @@ impl Dev {
                 shader_bfloat16_cooperative_matrix: 0,
             };
             // Memory priorities, when the driver can keep memory resident:
-            // chained after bfloat while queried, and kept there (enabled)
-            // only when both features are there.
+            // linked into the optional tail while queried, and pruned when
+            // either feature is absent.
             let can_prioritize = has(ash::ext::memory_priority::NAME)
                 && has(ash::ext::pageable_device_local_memory::NAME);
             let mut pageable =
                 vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
             let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+            let mut tail: *mut std::ffi::c_void = std::ptr::null_mut();
             if can_prioritize {
                 priority.p_next = (&raw mut pageable).cast();
-                bfloat.p_next = (&raw mut priority).cast();
+                tail = (&raw mut priority).cast();
             }
             // VK_NV_cooperative_matrix2, when the device has it: chained
-            // between bfloat and the memory priorities while queried, and
-            // kept there (enabled as queried) when it offers any feature.
-            let has_cooperative2 = matrix_units && has(COOPERATIVE_MATRIX2_EXTENSION);
+            // ahead of memory priorities while queried, and pruned when it
+            // offers no feature or 16x16 matrix units are unavailable.
+            let has_cooperative2 =
+                want_matrix_units && has(COOPERATIVE_MATRIX2_EXTENSION);
             let mut cooperative2 = CooperativeMatrix2Features {
                 s_type: COOPERATIVE_MATRIX2_FEATURES,
-                p_next: bfloat.p_next,
+                p_next: tail,
                 workgroup_scope: 0,
                 flexible_dimensions: 0,
                 reductions: 0,
@@ -829,28 +907,29 @@ impl Dev {
                 block_loads: 0,
             };
             if has_cooperative2 {
-                bfloat.p_next = (&raw mut cooperative2).cast();
+                tail = (&raw mut cooperative2).cast();
+            }
+            if query_bf16 {
+                bfloat.p_next = tail;
+                tail = (&raw mut bfloat).cast();
             }
             let mut cooperative =
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
-            cooperative.p_next = (&raw mut bfloat).cast();
+            if query_cmat {
+                cooperative.p_next = tail;
+                tail = (&raw mut cooperative).cast();
+            }
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
-            // Without matrix units neither `cooperative` nor `bfloat` is in
-            // the chain; the optional structures linked after bfloat are
-            // linked after v11 (the chain's last) instead.
-            if !matrix_units {
-                v11.p_next =
-                    std::mem::replace(&mut bfloat.p_next, std::ptr::null_mut());
-            }
+            // Keep v13 -> v12 -> v11 at the head of the p_next chain and attach
+            // all optional feature structs after v11 so pruning any optional
+            // struct never drops v13/v12/v11.
+            v11.p_next = tail;
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v11)
                 .push_next(&mut v12)
                 .push_next(&mut v13);
-            if matrix_units {
-                features = features.push_next(&mut cooperative);
-            }
             instance.get_physical_device_features2(physical, &mut features);
             let core = features.features;
             ensure!(
@@ -859,7 +938,7 @@ impl Dev {
             );
             // Of the core features only the integer widths: a feature that
             // is enabled is paid for whether it is used or not. With sparse
-            // residency on, Honeykrisp compiles a residency lookup around
+            // residency on, Borealis compiles a residency lookup around
             // every load through a pointer (measured on the MoE gathers,
             // 2026-11-10); robust buffer access is a bounds check each.
             features.features = vk::PhysicalDeviceFeatures::default()
@@ -867,43 +946,30 @@ impl Dev {
                 .shader_int16(true);
             // Nor capture/replay of buffer addresses, which lily never uses:
             // with it a driver must assume memory can have a second GPU
-            // address, and Honeykrisp on M5 then flushes with memory scope
+            // address, and Borealis on M5 then flushes with memory scope
             // at every barrier.
             // SAFETY: walks the chain built above through the pointers it
-            // holds: `push_next` stored the borrows of v11, v12, v13 and
-            // `cooperative`, and the tail linked by hand (bfloat and the
-            // optional structures) holds `&raw mut` pointers. Every entry is
-            // a live feature structure on this stack frame. Until
-            // `create_device` reads the chain, v11/v12/v13/`cooperative` get
-            // no direct access or fresh reference; the hand-linked tail only
-            // gets the field reads and link pruning below, which do not touch
-            // v12.
-            // Raw place accesses only, so the header reads do not narrow the
-            // pointers to the header's size.
-            let prioritize = can_prioritize
-                && priority.memory_priority == vk::TRUE
-                && pageable.pageable_device_local_memory == vk::TRUE;
+            // holds: `push_next` stored the borrows of v11, v12, v13, and
+            // `v11.p_next` holds `&raw mut` pointers to the optional stack
+            // structs. Every entry is a live feature structure on this stack
+            // frame. Until `create_device` reads the chain, v11/v12/v13 get no
+            // direct access or fresh reference; all reads and link pruning
+            // below traverse through `features.p_next` via raw pointers.
             let mut found = false;
+            let mut v12_vulkan_memory_model = false;
+            let mut v12_shader_float16 = false;
             let mut next = features.p_next.cast::<vk::BaseOutStructure>();
             while !next.is_null() {
                 if (*next).s_type
                     == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
                 {
-                    let v12 = next.cast::<vk::PhysicalDeviceVulkan12Features>();
-                    (*v12).buffer_device_address_capture_replay = vk::FALSE;
-                    (*v12).buffer_device_address_multi_device = vk::FALSE;
+                    let v12_ptr = next.cast::<vk::PhysicalDeviceVulkan12Features>();
+                    v12_vulkan_memory_model =
+                        (*v12_ptr).vulkan_memory_model == vk::TRUE;
+                    v12_shader_float16 = (*v12_ptr).shader_float16 == vk::TRUE;
+                    (*v12_ptr).buffer_device_address_capture_replay = vk::FALSE;
+                    (*v12_ptr).buffer_device_address_multi_device = vk::FALSE;
                     found = true;
-                }
-                // Without matrix units the memory priorities end the
-                // chain after v11: unlinked here when not enabled.
-                let after = (*next).p_next;
-                if !matrix_units
-                    && !prioritize
-                    && !after.is_null()
-                    && (*after).s_type
-                        == vk::StructureType::PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT
-                {
-                    (*next).p_next = std::ptr::null_mut();
                 }
                 next = (*next).p_next;
             }
@@ -911,7 +977,25 @@ impl Dev {
                 found,
                 "the Vulkan 1.2 features are not in the device feature chain"
             );
-            let enable_cooperative2 = has_cooperative2
+            let prioritize = can_prioritize
+                && priority.memory_priority == vk::TRUE
+                && pageable.pageable_device_local_memory == vk::TRUE;
+            let coop_ok = query_cmat && cooperative.cooperative_matrix == vk::TRUE;
+            let bf16_ok = query_bf16
+                && bfloat.shader_bfloat16_type == vk::TRUE
+                && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
+            let matrix_units =
+                want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
+            let matrix8_bf16 =
+                want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
+            let matrix8_f16 = want_matrix8_f16
+                && coop_ok
+                && v12_shader_float16
+                && v12_vulkan_memory_model;
+            let enable_cmat = matrix_units || matrix8_bf16 || matrix8_f16;
+            let enable_bf16 = matrix_units || matrix8_bf16;
+            let enable_cooperative2 = matrix_units
+                && has_cooperative2
                 && [
                     cooperative2.workgroup_scope,
                     cooperative2.flexible_dimensions,
@@ -922,17 +1006,36 @@ impl Dev {
                     cooperative2.block_loads,
                 ]
                 .contains(&vk::TRUE);
-            if has_cooperative2 && !enable_cooperative2 {
-                bfloat.p_next = cooperative2.p_next;
-            }
-            if !prioritize {
-                if enable_cooperative2 {
-                    cooperative2.p_next = std::ptr::null_mut();
-                } else {
-                    bfloat.p_next = std::ptr::null_mut();
+            let mut unlink_stype = |target: vk::StructureType| {
+                let mut cur = (&raw mut features).cast::<vk::BaseOutStructure>();
+                while !cur.is_null() {
+                    let after = (*cur).p_next;
+                    if !after.is_null() && (*after).s_type == target {
+                        (*cur).p_next = (*after).p_next;
+                    } else {
+                        cur = after;
+                    }
                 }
+            };
+            if query_cmat && !enable_cmat {
+                unlink_stype(
+                    vk::StructureType::PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                );
             }
-            let _ = bfloat.p_next;
+            if query_bf16 && !enable_bf16 {
+                unlink_stype(BFLOAT16_FEATURES);
+            }
+            if has_cooperative2 && !enable_cooperative2 {
+                unlink_stype(COOPERATIVE_MATRIX2_FEATURES);
+            }
+            if can_prioritize && !prioritize {
+                unlink_stype(
+                    vk::StructureType::PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+                );
+                unlink_stype(
+                    vk::StructureType::PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+                );
+            }
             let cooperative_matrix_register_ops = enable_cooperative2
                 && cooperative2.conversions == vk::TRUE
                 && cooperative2.reductions == vk::TRUE
@@ -947,8 +1050,10 @@ impl Dev {
                 .queue_family_index(queue_family)
                 .queue_priorities(&[1.0])];
             let mut names = Vec::new();
-            if matrix_units {
+            if enable_cmat {
                 names.push(COOPERATIVE_MATRIX_EXTENSION.as_ptr());
+            }
+            if enable_bf16 {
                 names.push(BFLOAT16_EXTENSION.as_ptr());
             }
             if prioritize {
@@ -1177,6 +1282,8 @@ impl Dev {
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
+                matrix8_bf16,
+                matrix8_f16,
                 cooperative_matrix_register_ops,
                 g16,
                 subgroup32,
@@ -1216,12 +1323,28 @@ impl Dev {
         // cooperative matrices: a module declaring them is invalid there,
         // and Mesa's compiler fails on it or crashes the process.
         if !self.matrix_units
+            && !self.matrix8_bf16
             && let Some(cap) =
-                spirv_capabilities(&words).find(|c| NEEDS_MATRIX_UNITS.contains(c))
+                spirv_capabilities(&words).find(|c| NEEDS_BFLOAT16.contains(c))
         {
             bail!(
-                "kernel '{name}' needs matrix units (SPIR-V capability {cap}), which this GPU lacks"
+                "kernel '{name}' needs bfloat16 (SPIR-V capability {cap}), which this GPU lacks"
             );
+        }
+        if !self.matrix_units
+            && !self.matrix8_bf16
+            && !self.matrix8_f16
+            && spirv_capabilities(&words).any(|c| c == CAP_COOPERATIVE_MATRIX)
+        {
+            bail!(
+                "kernel '{name}' needs cooperative matrices (SPIR-V capability {CAP_COOPERATIVE_MATRIX}), which this GPU lacks"
+            );
+        }
+        if !self.matrix_units
+            && (self.matrix8_bf16 || self.matrix8_f16)
+            && spirv_needs_matrix16(&words)
+        {
+            bail!("kernel '{name}' needs 16x16 matrix units, which this GPU lacks");
         }
         // SAFETY: `words` is a SPIR-V module.
         let module = unsafe {
@@ -3381,10 +3504,22 @@ impl MetalContext {
         self.dev.priority.is_some()
     }
 
-    /// Whether the device has matrix units (VK_KHR_cooperative_matrix with
-    /// bfloat): without them a kernel with matrix operations cannot run.
+    /// Whether the device has 16x16x16 matrix units (VK_KHR_cooperative_matrix
+    /// with bfloat): without them 16x16 matrix kernels cannot run.
     pub fn matrix_units(&self) -> bool {
         self.dev.matrix_units
+    }
+
+    /// Whether the device supports subgroup 8x8x8 BF16 -> F32 cooperative
+    /// matrices (VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16).
+    pub fn matrix8_bf16(&self) -> bool {
+        self.dev.matrix8_bf16
+    }
+
+    /// Whether the device supports subgroup 8x8x8 FP16 -> F32 cooperative
+    /// matrices (VK_KHR_cooperative_matrix + shaderFloat16).
+    pub fn matrix8_f16(&self) -> bool {
+        self.dev.matrix8_f16
     }
 
     /// Maximum 1D compute workgroup size supported by the device.

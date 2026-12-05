@@ -52,13 +52,18 @@ float glm53_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 // Q8_0 34-byte blocks of 32; K-quants 256-value blocks.
 
 // --- Q8_0: f16 d, 32 int8. Block base is 2-byte aligned. ---
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer GlmU16x4 { u16vec4 v[]; };
+
 void glm53_decode_q8_0(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t) * 34u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
-    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        const uint pair = uint(U16(b + 2u).v[i]);
-        w[2u * i] = d * float(int(pair << 24) >> 24);
-        w[2u * i + 1u] = d * float(int(pair << 16) >> 24);
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec4 qv = GlmU16x4(b + 2u + 8u * g).v[0];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const uint pair = uint(qv[k]);
+            w[8u * g + 2u * k] = d * float(int(pair << 24) >> 24);
+            w[8u * g + 2u * k + 1u] = d * float(int(pair << 16) >> 24);
+        }
     }
 }
 
@@ -229,18 +234,12 @@ void glm53_decode_iq4_nl(uint64_t row, uint t, out float w[32]) {
 // The 6-bit scale and min of sub-block j of a Q4_K/Q5_K block at b (scale
 // bytes at b + 4..16).
 void glm53_k4_scale_min(uint64_t b, uint j, out uint sc, out uint m) {
-    const uvec3 sw = uvec3(U16(b + 4u).v[0] | (uint(U16(b + 4u).v[1]) << 16u),
-                           U16(b + 4u).v[2] | (uint(U16(b + 4u).v[3]) << 16u),
-                           U16(b + 4u).v[4] | (uint(U16(b + 4u).v[5]) << 16u));
-    #define K4_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
-    if (j < 4u) {
-        sc = K4_BYTE(j) & 63u;
-        m = K4_BYTE(j + 4u) & 63u;
-    } else {
-        sc = (K4_BYTE(j + 4u) & 0xfu) | ((K4_BYTE(j - 4u) >> 6u) << 4u);
-        m = (K4_BYTE(j + 4u) >> 4u) | ((K4_BYTE(j) >> 6u) << 4u);
-    }
-    #undef K4_BYTE
+    const uvec4 header = U32x4(b).v[0];
+    const uint shift = 8u * (j & 3u);
+    const uint scale_byte = header.y >> shift, min_byte = header.z >> shift;
+    const uint extra = header.w >> shift;
+    sc = j < 4u ? scale_byte & 63u : (extra & 15u) | ((scale_byte >> 2u) & 48u);
+    m = j < 4u ? min_byte & 63u : ((extra >> 4u) & 15u) | ((min_byte >> 2u) & 48u);
 }
 
 // --- Q5_K: f16 d, f16 dmin, 12 scale bytes (Q4_K's), 32 bytes of high
@@ -250,21 +249,19 @@ void glm53_k4_scale_min(uint64_t b, uint j, out uint sc, out uint m) {
 void glm53_decode_q5_k(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 176u;
     const uint j = t & 7u;
-    const uint dd = U32(b).v[0];
-    const float d = glm53_h2f(dd & 0xffffu);
-    const float dmin = glm53_h2f(dd >> 16u);
-    uint sc, m;
-    glm53_k4_scale_min(b, j, sc, m);
-    const float scale = d * float(sc);
-    const float minv = dmin * float(m);
+    const vec2 factors = glm53_q4k_factors(b, j);
     const uint shift = (j & 1u) * 4u;
     const uint64_t qs = b + 48u + (j >> 1u) * 32u;
-    [[unroll]] for (uint c = 0u; c < 8u; c++) {
-        const uint word = U32(qs).v[c] >> shift;
-        const uint hw = U32(b + 16u).v[c] >> j;
-        [[unroll]] for (uint k = 0u; k < 4u; k++) {
-            const uint q = ((word >> (8u * k)) & 0xfu) | (((hw >> (8u * k)) & 1u) << 4u);
-            w[4u * c + k] = scale * float(q) - minv;
+    [[unroll]] for (uint q = 0u; q < 2u; q++) {
+        const uvec4 v = U32x4(qs + 16u * q).v[0];
+        const uvec4 h = U32x4(b + 16u + 16u * q).v[0] >> j;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint word = ((v[c] >> shift) & 0x0f0f0f0fu) | ((h[c] << 4u) & 0x10101010u);
+            const u16vec2 even = unpack16(word & 0x00ff00ffu);
+            const u16vec2 odd = unpack16((word >> 8u) & 0x00ff00ffu);
+            const vec4 codes = vec4(even.x, odd.x, even.y, odd.y);
+            [[unroll]] for (uint k = 0u; k < 4u; k++)
+                w[16u * q + 4u * c + k] = factors.x * codes[k] - factors.y;
         }
     }
 }
@@ -284,13 +281,18 @@ void glm53_decode_q6_k(uint64_t row, uint t, out float w[32]) {
     const uint64_t ql = b + 64u * n + 32u * (q & 1u);
     const uint64_t qh = b + 128u + 32u * n;
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
-    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        const uint lo = uint(U16(ql).v[i]) >> lshift;
-        const uint hi = uint(U16(qh).v[i]) >> hshift;
-        [[unroll]] for (uint k = 0u; k < 2u; k++) {
-            const uint c = ((lo >> (8u * k)) & 0xfu) | (((hi >> (8u * k)) & 3u) << 4u);
-            GLM53_PRECISE_MUL(v, i < 8u ? s0 : s1, float(int(c) - 32));
-            w[2u * i + k] = v;
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec4 lv = GlmU16x4(ql + 8u * g).v[0];
+        const u16vec4 hv = GlmU16x4(qh + 8u * g).v[0];
+        const float sc = g < 2u ? s0 : s1;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            const uint lo = uint(lv[j]) >> lshift;
+            const uint hi = uint(hv[j]) >> hshift;
+            [[unroll]] for (uint k = 0u; k < 2u; k++) {
+                const uint c = ((lo >> (8u * k)) & 0xfu) | (((hi >> (8u * k)) & 3u) << 4u);
+                GLM53_PRECISE_MUL(v, sc, float(int(c) - 32));
+                w[8u * g + 2u * j + k] = v;
+            }
         }
     }
 }

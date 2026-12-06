@@ -967,6 +967,252 @@ fn attention_mu_matches_cpu_swa_and_global() {
 }
 
 #[test]
+fn attention_m8_matches_cpu_swa_and_global() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() || ctx.max_workgroup_invocations() < 128 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(301);
+    let (nh, nkv, hd, ext, window, slots) = (6, 2, 128, 64, 160, 256);
+    for (is_swa, n_prefill, n_step, out_bf16) in [
+        (true, 170, 19, false),
+        (false, 140, 21, false),
+        (true, 220, 13, true),
+    ] {
+        let total = n_prefill + n_step;
+        let cap = if is_swa { slots } else { total.max(256) };
+        let k_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let v_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let q_step = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let q_clip = f32s(&mut rng, nh * hd, 0.5, 1.5);
+        let gate = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let rel_tab = f32s(&mut rng, n_step * nh * ext, -0.5, 0.5);
+        let sinks = f32s(&mut rng, n_step * nh, -0.5, 0.5);
+
+        let tk_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tv_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tk_in = Tensor::from_f32(&ctx, &k_all, &[total, nkv * hd]).unwrap();
+        let tv_in = Tensor::from_f32(&ctx, &v_all, &[total, nkv * hd]).unwrap();
+        let tq = Tensor::from_f32(&ctx, &q_step, &[n_step, nh * hd]).unwrap();
+        let tqc = Tensor::from_f32(&ctx, &q_clip, &[nh, hd]).unwrap();
+        let tgate = Tensor::from_f32(&ctx, &gate, &[n_step, nh * hd]).unwrap();
+        let trel = Tensor::from_f32(&ctx, &rel_tab, &[n_step, nh * ext]).unwrap();
+        let tsink = Tensor::from_f32(&ctx, &sinks, &[n_step, nh]).unwrap();
+        let out_dtype = if out_bf16 { DType::BF16 } else { DType::F32 };
+        let tout = Tensor::zeros(&ctx, &[n_step, nh * hd], out_dtype).unwrap();
+
+        let (qk_clip, lf, la) = (
+            22.627_417f32,
+            if is_swa { 0 } else { 128 },
+            if is_swa { 0.0 } else { 0.1 },
+        );
+        let pass = ctx.begin_concurrent().unwrap();
+        kv_store(&ctx, &pass, &tk_in, &tv_in, &tk_cache, &tv_cache, total, nkv * hd, 0, cap, is_swa)
+            .unwrap();
+        pass.memory_barrier().unwrap();
+        attention_m8(
+            &ctx,
+            &pass,
+            &tq,
+            &tk_cache,
+            &tv_cache,
+            &trel,
+            &tsink,
+            &tout,
+            Some(&tgate),
+            Some(&tqc),
+            n_step,
+            nh,
+            nkv,
+            n_prefill,
+            cap,
+            is_swa,
+            window,
+            ext,
+            qk_clip,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let k16: Vec<f32> = k_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let v16: Vec<f32> = v_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let mut exp = vec![0.0f32; n_step * nh * hd];
+        let pos_k: Vec<usize> = (0..total).collect();
+        for r in 0..n_step {
+            let pos_q = n_prefill + r;
+            let tau = if lf > 0 { cref::log_scale_tau(pos_q, lf, la) } else { 1.0 };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let k_head: Vec<f32> = (0..total)
+                    .flat_map(|t| k16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let v_head: Vec<f32> = (0..total)
+                    .flat_map(|t| v16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let q_raw = &q_step[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                let qv: Vec<f32> = cref::l2_clip(q_raw, Some(&q_clip[h * hd..(h + 1) * hd]), qk_clip)
+                    .into_iter()
+                    .map(|v| v * tau)
+                    .collect();
+                let rt = &rel_tab[(r * nh + h) * ext..(r * nh + h + 1) * ext];
+                let mut o = cref::rel_sink_attention(
+                    &qv,
+                    &k_head,
+                    &v_head,
+                    rt,
+                    sinks[r * nh + h],
+                    pos_q,
+                    &pos_k,
+                    if is_swa { Some(window) } else { None },
+                );
+                let g_slice = &gate[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                for (oi, &gi) in o.iter_mut().zip(g_slice) {
+                    *oi /= 1.0 + (-gi).exp();
+                }
+                exp[(r * nh + h) * hd..(r * nh + h + 1) * hd].copy_from_slice(&o);
+            }
+        }
+        let tol = if out_bf16 { 1.5e-2 } else { 5e-3 };
+        assert_close(&tout.to_f32().unwrap(), &exp, tol, tol);
+    }
+}
+
+#[test]
+fn attention_m8_rel_matches_cpu_swa_and_global() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() || ctx.max_workgroup_invocations() < 128 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(317);
+    let (nh, nkv, hd, rel_len, ext, window, slots) = (6, 2, 128, 16, 192, 160, 256);
+    for (is_swa, n_prefill, n_step) in [(true, 220, 19), (false, 140, 21)] {
+        let total = n_prefill + n_step;
+        let cap = if is_swa { slots } else { total.max(256) };
+        let k_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let v_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let q_step = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let q_clip = f32s(&mut rng, nh * hd, 0.5, 1.5);
+        let r_step = f32s(&mut rng, n_step * nh * rel_len, -1.5, 1.5);
+        let rel_bias = f32s(&mut rng, ext * rel_len, -0.3, 0.3);
+        let rel_clip = f32s(&mut rng, nh * rel_len, 0.5, 1.5);
+        let gate = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let sinks = f32s(&mut rng, n_step * nh, -0.5, 0.5);
+
+        let tk_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tv_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tk_in = Tensor::from_f32(&ctx, &k_all, &[total, nkv * hd]).unwrap();
+        let tv_in = Tensor::from_f32(&ctx, &v_all, &[total, nkv * hd]).unwrap();
+        let tq = Tensor::from_f32(&ctx, &q_step, &[n_step, nh * hd]).unwrap();
+        let tqc = Tensor::from_f32(&ctx, &q_clip, &[nh, hd]).unwrap();
+        let tr = Tensor::from_f32(&ctx, &r_step, &[n_step, nh * rel_len]).unwrap();
+        let tw_rb = QWeight::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&rel_bias),
+            GgmlType::F32,
+            rel_len,
+            ext,
+        )
+        .unwrap();
+        let trc = Tensor::from_f32(&ctx, &rel_clip, &[nh, rel_len]).unwrap();
+        let tgate = Tensor::from_f32(&ctx, &gate, &[n_step, nh * hd]).unwrap();
+        let tsink = Tensor::from_f32(&ctx, &sinks, &[n_step, nh]).unwrap();
+        let tout = Tensor::zeros(&ctx, &[n_step, nh * hd], DType::F32).unwrap();
+
+        let (qk_clip, rel_clip_thr, lf, la) = (
+            22.627_417f32,
+            4.0f32,
+            if is_swa { 0 } else { 128 },
+            if is_swa { 0.0 } else { 0.1 },
+        );
+        let pass = ctx.begin_concurrent().unwrap();
+        kv_store(&ctx, &pass, &tk_in, &tv_in, &tk_cache, &tv_cache, total, nkv * hd, 0, cap, is_swa)
+            .unwrap();
+        pass.memory_barrier().unwrap();
+        attention_m8_rel(
+            &ctx,
+            &pass,
+            &tq,
+            &tk_cache,
+            &tv_cache,
+            &tr,
+            &tw_rb,
+            Some(&trc),
+            &tsink,
+            &tout,
+            Some(&tgate),
+            Some(&tqc),
+            n_step,
+            nh,
+            nkv,
+            n_prefill,
+            cap,
+            is_swa,
+            window,
+            ext,
+            qk_clip,
+            rel_clip_thr,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let k16: Vec<f32> = k_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let v16: Vec<f32> = v_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let mut exp = vec![0.0f32; n_step * nh * hd];
+        let pos_k: Vec<usize> = (0..total).collect();
+        for r in 0..n_step {
+            let pos_q = n_prefill + r;
+            let tau = if lf > 0 { cref::log_scale_tau(pos_q, lf, la) } else { 1.0 };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let k_head: Vec<f32> = (0..total)
+                    .flat_map(|t| k16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let v_head: Vec<f32> = (0..total)
+                    .flat_map(|t| v16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let q_raw = &q_step[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                let qv: Vec<f32> = cref::l2_clip(q_raw, Some(&q_clip[h * hd..(h + 1) * hd]), qk_clip)
+                    .into_iter()
+                    .map(|v| v * tau)
+                    .collect();
+                let r_raw = &r_step[(r * nh + h) * rel_len..(r * nh + h + 1) * rel_len];
+                let rv: Vec<f32> =
+                    cref::l2_clip(r_raw, Some(&rel_clip[h * rel_len..(h + 1) * rel_len]), rel_clip_thr)
+                        .into_iter()
+                        .map(|v| v * tau)
+                        .collect();
+                let rt: Vec<f32> = (0..ext)
+                    .map(|d| {
+                        let b = &rel_bias[d * rel_len..(d + 1) * rel_len];
+                        rv.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+                    })
+                    .collect();
+                let mut o = cref::rel_sink_attention(
+                    &qv,
+                    &k_head,
+                    &v_head,
+                    &rt,
+                    sinks[r * nh + h],
+                    pos_q,
+                    &pos_k,
+                    if is_swa { Some(window) } else { None },
+                );
+                let g_slice = &gate[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                for (oi, &gi) in o.iter_mut().zip(g_slice) {
+                    *oi /= 1.0 + (-gi).exp();
+                }
+                exp[(r * nh + h) * hd..(r * nh + h + 1) * hd].copy_from_slice(&o);
+            }
+        }
+        assert_close(&tout.to_f32().unwrap(), &exp, 5e-3, 5e-3);
+    }
+}
+
+#[test]
 fn attention_mu_split_matches_cpu_swa_and_global() {
     let ctx = ctx();
     if !ctx.matrix_units() {

@@ -5156,3 +5156,95 @@ fn moe_kquant_and_iq4_xs_stream_match_cpu_across_row_counts() {
         assert_eq!(got[1], 0.0, "{ty:?} k=512 sc=0 must return 0.0 (not NaN), got {}", got[1]);
     }
 }
+
+#[test]
+fn moe_grouped_sgemm_m8_preserves_fp16_cancellation_and_subnormal_replay() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    // 1. Q4_K and Q5_K FP16-exact cancellation across two superblocks (K=512):
+    //    d0 = 32.0, d1 = 32.0625, scale = 1, min = 0, code = 1, x[0] = +1, x[256] = -1
+    //    -> 32.0 - 32.0625 = -0.0625 (exact in FP16; would round to 0 in BF16).
+    let (m, used, experts, ff, k) = (4usize, 1usize, 1usize, 32usize, 512usize);
+    let sel = vec![0u32; m];
+    let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[m], DType::U32).unwrap();
+    let mut x = vec![0.0f32; m * k];
+    for r in 0..m {
+        x[r * k] = 1.0;
+        x[r * k + 256] = -1.0;
+    }
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m * k]).unwrap();
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+        let bb = ty.block_bytes();
+        let qs_off = if ty == GgmlType::Q4K { 16usize } else { 48usize };
+        let mut gu_raw = vec![0u8; ff * 2 * bb];
+        let mut up_raw = vec![0u8; ff * 2 * bb];
+        for r in 0..ff {
+            // Superblock 0: d = 32.0, sc[0] = 1, m[0] = 0, q[0] = 1 -> w[0] = +32.0
+            let b0 = (r * 2) * bb;
+            put_f16(&mut gu_raw, b0, 32.0);
+            gu_raw[b0 + 4] = 1;
+            gu_raw[b0 + qs_off] = 1;
+            // Superblock 1: d = 32.0625, sc[0] = 1, m[0] = 0, q[0] = 1 -> w[256] = +32.0625
+            let b1 = (r * 2 + 1) * bb;
+            put_f16(&mut gu_raw, b1, 32.0625);
+            gu_raw[b1 + 4] = 1;
+            gu_raw[b1 + qs_off] = 1;
+            // Up: w[0] = 1.0, rest 0 -> up dot = 1.0
+            put_f16(&mut up_raw, b0, 1.0);
+            up_raw[b0 + 4] = 1;
+            up_raw[b0 + qs_off] = 1;
+        }
+        let w_gate = QWeight::from_bytes(&ctx, &gu_raw, ty, k, ff).unwrap();
+        let w_up = QWeight::from_bytes(&ctx, &up_raw, ty, k, ff).unwrap();
+        let w_dn =
+            QWeight::from_bytes(&ctx, &vec![0u8; k * 2 * bb], ty, k, k).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, m, experts, k, k).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm_routed(
+                &ctx, p, &w_gate, &w_up, &w_dn, ff, k, &tx, &tsel, &sc, None, m, used, experts,
+            )
+            .unwrap();
+        });
+        let got_act = sc.act.to_f32().unwrap();
+        let g = -0.0625f32;
+        let expect = half::bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        for r in 0..m {
+            assert_eq!(
+                got_act[r * k], expect,
+                "{ty:?} FP16 cancellation mismatch at r={r}: got={:e}, want={expect:e}",
+                got_act[r * k]
+            );
+        }
+
+        // 2. Exact zero-weight cancellation with non-FP16-exact d*sc:
+        //    d = dm = 1 + 2^-10, sc = 3, m = 9, q = 3 -> (d*3)*3 - d*9 = 0.0.
+        let mut z_raw = vec![0u8; ff * 2 * bb];
+        let d_val = 1.0f32 + 2.0f32.powi(-10);
+        for r in 0..ff {
+            let b0 = (r * 2) * bb;
+            put_f16(&mut z_raw, b0, d_val);
+            put_f16(&mut z_raw, b0 + 2, d_val);
+            z_raw[b0 + 4] = 3; // sc[0] = 3
+            z_raw[b0 + 8] = 9; // m[0] = 9
+            z_raw[b0 + qs_off] = 3; // q[0] = 3 -> 3*3 - 9 = 0
+        }
+        let w_zero = QWeight::from_bytes(&ctx, &z_raw, ty, k, ff).unwrap();
+        let sc_z = MoeGroupScratch::new(&ctx, m, experts, k, k).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm_routed(
+                &ctx, p, &w_zero, &w_up, &w_dn, ff, k, &tx, &tsel, &sc_z, None, m, used, experts,
+            )
+            .unwrap();
+        });
+        let got_z = sc_z.act.to_f32().unwrap();
+        for r in 0..m {
+            assert_eq!(
+                got_z[r * k], 0.0,
+                "{ty:?} exact zero-weight cancellation failed at r={r}: got={:e}",
+                got_z[r * k]
+            );
+        }
+    }
+}

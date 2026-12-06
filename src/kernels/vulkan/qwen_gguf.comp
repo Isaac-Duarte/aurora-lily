@@ -1331,7 +1331,10 @@ void main() {
 shared uint counts[512];
 shared uint offsets[512];
 #if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
-shared uint sel_buf[512];
+// 24 slices x 256 experts packed as uint16_t pairs (12,288 B; total shared = 16,384 B).
+// Also reused as sel_buf[512] when E > 256 or n > 65534.
+#define QG_GRP_SLICES 24u
+shared uint qg_grp_scratch[QG_GRP_SLICES * 128u];
 #endif
 void main() {
 #if defined(KERNEL_qg_moe_group_slots) || defined(KERNEL_qg_moe_group_slots_fast)
@@ -1346,10 +1349,39 @@ void main() {
 #endif
     const uint tid = gl_LocalInvocationIndex;
     const uint stride = gl_WorkGroupSize.x;
-    for (uint e = tid; e < E; e += stride) counts[e] = 0u;
-    barrier();
-    for (uint p = tid; p < n; p += stride) atomicAdd(counts[min(U32(arg(0)).v[p], E - 1u)], 1u);
-    barrier();
+
+#if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
+    const bool use_sliced = (E <= 256u) && (n >= 256u) && (n <= 65534u);
+    const uint slice_len = use_sliced ? ((n + QG_GRP_SLICES - 1u) / QG_GRP_SLICES) : 1u;
+    if (use_sliced) {
+        for (uint i = tid; i < QG_GRP_SLICES * 128u; i += stride) {
+            qg_grp_scratch[i] = 0u;
+        }
+        barrier();
+        for (uint p = tid; p < n; p += stride) {
+            const uint s = p / slice_len;
+            const uint e = min(U32(arg(0)).v[p], E - 1u);
+            atomicAdd(qg_grp_scratch[s * 128u + (e >> 1u)], (e & 1u) == 0u ? 1u : 65536u);
+        }
+        barrier();
+        for (uint e = tid; e < E; e += stride) {
+            uint run = 0u;
+            const uint w = e >> 1u;
+            const uint sh = (e & 1u) * 16u;
+            for (uint s = 0u; s < QG_GRP_SLICES; s++) {
+                run += (qg_grp_scratch[s * 128u + w] >> sh) & 0xffffu;
+            }
+            counts[e] = run;
+        }
+        barrier();
+    } else
+#endif
+    {
+        for (uint e = tid; e < E; e += stride) counts[e] = 0u;
+        barrier();
+        for (uint p = tid; p < n; p += stride) atomicAdd(counts[min(U32(arg(0)).v[p], E - 1u)], 1u);
+        barrier();
+    }
     if (tid == 0u) {
         uint at = 0u, tiles = 0u;
         for (uint e = 0u; e < E; e++) {
@@ -1382,25 +1414,66 @@ void main() {
         U32(arg(1)).v[dst] = p;
     }
 #else
-    // Deterministic scatter for SGEMM and verify grouped MoE, where tile
-    // membership can affect FP16/FP32 fallback or tail tile arithmetic.
-    for (uint base = 0u; base < n; base += 512u) {
-        const uint chunk = min(512u, n - base);
-        for (uint i = tid; i < chunk; i += stride) {
-            sel_buf[i] = min(U32(arg(0)).v[base + i], E - 1u);
-        }
-        barrier();
-        for (uint e = tid; e < E; e += stride) {
-            if (counts[e] == 0u) continue;
-            uint k = offsets[e];
-            for (uint i = 0u; i < chunk; i++) {
-                if (sel_buf[i] == e) {
-                    U32(arg(1)).v[k++] = base + i;
-                }
+    if (use_sliced) {
+        // Compute exact per-slice exclusive starting offsets in place (128 threads,
+        // each owning one even/odd expert pair -> zero atomics, zero races).
+        for (uint w = tid; w < 128u; w += stride) {
+            const uint e0 = 2u * w;
+            const uint e1 = e0 + 1u;
+            uint off0 = e0 < E ? offsets[e0] : 0u;
+            uint off1 = e1 < E ? offsets[e1] : 0u;
+            for (uint s = 0u; s < QG_GRP_SLICES; s++) {
+                const uint idx = s * 128u + w;
+                const uint packed = qg_grp_scratch[idx];
+                const uint c0 = packed & 0xffffu;
+                const uint c1 = packed >> 16u;
+                qg_grp_scratch[idx] = off0 | (off1 << 16u);
+                off0 += c0;
+                off1 += c1;
             }
-            offsets[e] = k;
         }
         barrier();
+        // 24-way parallel bit-exact deterministic scatter: thread s walks only
+        // slice [s * slice_len, min((s+1) * slice_len, n)) with private counters.
+        for (uint s = tid; s < QG_GRP_SLICES; s += stride) {
+            const uint p0 = s * slice_len;
+            const uint p1 = min(p0 + slice_len, n);
+            const uint base_w = s * 128u;
+            for (uint p = p0; p < p1; p++) {
+                const uint e = min(U32(arg(0)).v[p], E - 1u);
+                const uint idx = base_w + (e >> 1u);
+                const uint packed = qg_grp_scratch[idx];
+                uint dst;
+                if ((e & 1u) == 0u) {
+                    dst = packed & 0xffffu;
+                    qg_grp_scratch[idx] = packed + 1u;
+                } else {
+                    dst = packed >> 16u;
+                    qg_grp_scratch[idx] = packed + 65536u;
+                }
+                U32(arg(1)).v[dst] = p;
+            }
+        }
+    } else {
+        // Fallback deterministic scatter for E > 256, n < 256, or n > 65534.
+        for (uint base = 0u; base < n; base += 512u) {
+            const uint chunk = min(512u, n - base);
+            for (uint i = tid; i < chunk; i += stride) {
+                qg_grp_scratch[i] = min(U32(arg(0)).v[base + i], E - 1u);
+            }
+            barrier();
+            for (uint e = tid; e < E; e += stride) {
+                if (counts[e] == 0u) continue;
+                uint k = offsets[e];
+                for (uint i = 0u; i < chunk; i++) {
+                    if (qg_grp_scratch[i] == e) {
+                        U32(arg(1)).v[k++] = base + i;
+                    }
+                }
+                offsets[e] = k;
+            }
+            barrier();
+        }
     }
 #endif
 }

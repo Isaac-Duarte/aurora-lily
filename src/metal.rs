@@ -484,6 +484,16 @@ impl MetalContext {
         1024
     }
 
+    /// Maximum compute workgroup shared memory size supported by the device, in bytes.
+    pub fn max_workgroup_shared_memory(&self) -> usize {
+        32768
+    }
+
+    /// Whether compute shaders support subgroup arithmetic and vote operations.
+    pub fn subgroup_arithmetic_vote(&self) -> bool {
+        true
+    }
+
     /// Whether the GPU is an Apple G16 (an M4) whose decode GEMVs take the
     /// Vulkan G16 kernels (`gemv_g16.comp`): never on Metal, which keeps its
     /// own kernels.

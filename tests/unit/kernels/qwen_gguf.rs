@@ -4696,3 +4696,115 @@ fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
         );
     }
 }
+
+#[test]
+fn moe_grouped_sgemm_m8b_preserves_bf16_dynamic_range() {
+    let ctx = ctx();
+    if ctx.matrix_units()
+        || !ctx.matrix8_bf16()
+        || !ctx.matrix8_f16()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    // 1. Within-row mixed-range activations (1.0 alongside sub-FP16 values down to
+    //    2^-32) through Q8_0 gate/up and MXFP4 down (d = 2^-32, ex = 96): native
+    //    BF16 preserves both columns and sub-FP16 MXFP4 scales without flushing.
+    let (m, used, experts, ff, hidden) = (8usize, 1usize, 1usize, 32usize, 64usize);
+    let mut gate_raw = vec![0u8; ff * (hidden / 32) * 34];
+    let one_f16 = half::f16::from_f32(1.0).to_bits().to_le_bytes();
+    for r in 0..ff {
+        let base = r * (hidden / 32) * 34;
+        gate_raw[base..base + 2].copy_from_slice(&one_f16);
+        if r == 0 {
+            gate_raw[base + 2 + 1] = 1u8; // col 1 only -> selects tiny x[1]
+        } else if r == 1 {
+            gate_raw[base + 2 + 0] = 1u8; // col 0 only -> selects x[0] = 1.0
+        }
+    }
+    let w_gate = QWeight::from_bytes(&ctx, &gate_raw, GgmlType::Q8_0, hidden, ff).unwrap();
+    let mut up_raw = vec![0u8; ff * (hidden / 32) * 34];
+    for r in 0..ff {
+        let base = r * (hidden / 32) * 34;
+        up_raw[base..base + 2].copy_from_slice(&one_f16);
+        up_raw[base + 2 + 0] = 1u8; // up = 1.0 on all rows via x[0] = 1.0
+    }
+    let w_up = QWeight::from_bytes(&ctx, &up_raw, GgmlType::Q8_0, hidden, ff).unwrap();
+    // MXFP4 down: row 0 reads act[0] with d = 2^-32 (ex = 96, code 1 -> 2 * 0.5 = 1.0).
+    let mut dn_raw = vec![0u8; hidden * (ff / 32) * 17];
+    dn_raw[0] = 96u8; // E8M0 ex=96 -> 2^(96-128) = 2^-32
+    dn_raw[1] = 0x01u8; // col 0 = code 1 (+1.0 after 2x scale), col 16 = 0
+    let w_dn = QWeight::from_bytes(&ctx, &dn_raw, GgmlType::Mxfp4, ff, hidden).unwrap();
+
+    let tinies: [f32; 4] = [
+        2.0f32.powi(-32),
+        1.5f32 * 2.0f32.powi(-24),
+        1.25f32 * 2.0f32.powi(-23),
+        1.25f32 * 2.0f32.powi(-16),
+    ];
+    let mut x = vec![0.0f32; m * hidden];
+    for r in 0..m {
+        x[r * hidden] = 1.0;
+        x[r * hidden + 1] = tinies[r % tinies.len()];
+    }
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m * hidden]).unwrap();
+    let sel = vec![0u32; m];
+    let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[m], DType::U32).unwrap();
+    let sc = MoeGroupScratch::new(&ctx, m, experts, ff, hidden).unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_gate, &w_up, &w_dn, ff, hidden, &tx, &tsel, &sc, None, m, used, experts,
+        )
+        .unwrap();
+    });
+    let got_act = sc.act.to_f32().unwrap();
+    let got_dn = sc.down.to_f32().unwrap();
+    for r in 0..m {
+        let g = tinies[r % tinies.len()];
+        let expect_act0 = half::bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        assert_eq!(
+            got_act[r * ff], expect_act0,
+            "m8b mixed-range act[{r},0]: got={:e}, want={expect_act0:e}",
+            got_act[r * ff]
+        );
+        let expect_act1 = half::bf16::from_f32(1.0f32 / (1.0 + (-1.0f32).exp())).to_f32();
+        assert_eq!(got_act[r * ff + 1], expect_act1, "m8b mixed-range act[{r},1]");
+        let expect_dn0 = half::bf16::from_f32(expect_act0 * 2.0f32.powi(-32)).to_f32();
+        assert_eq!(
+            got_dn[r * hidden], expect_dn0,
+            "m8b MXFP4 d=2^-32 down[{r},0]: got={:e}, want={expect_dn0:e}",
+            got_dn[r * hidden]
+        );
+    }
+
+    // 2. BF16 weights above FP16 max (131072.0): native BF16 avoids overflow.
+    let mut bf_raw = vec![0u8; ff * hidden * 2];
+    let big = half::bf16::from_f32(131072.0).to_le_bytes();
+    bf_raw[0..2].copy_from_slice(&big);
+    let w_bf_gu = QWeight::from_bytes(&ctx, &bf_raw, GgmlType::Bf16, hidden, ff).unwrap();
+    let mut bf_dn_raw = vec![0u8; hidden * ff * 2];
+    bf_dn_raw[0..2].copy_from_slice(&half::bf16::from_f32(1.0).to_le_bytes());
+    let w_bf_dn = QWeight::from_bytes(&ctx, &bf_dn_raw, GgmlType::Bf16, ff, hidden).unwrap();
+    let mut x_bf = vec![0.0f32; m * hidden];
+    for r in 0..m {
+        x_bf[r * hidden] = 0.0078125; // 2^-7 -> 131072 * 2^-7 = 1024
+    }
+    let tx_bf = Tensor::from_f32_as_bf16(&ctx, &x_bf, &[m * hidden]).unwrap();
+    let sc_bf = MoeGroupScratch::new(&ctx, m, experts, ff, hidden).unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_bf_gu, &w_bf_gu, &w_bf_dn, ff, hidden, &tx_bf, &tsel, &sc_bf, None, m,
+            used, experts,
+        )
+        .unwrap();
+    });
+    let got_bf_dn = sc_bf.down.to_f32().unwrap();
+    let expect_bf = half::bf16::from_f32(1024.0 * 1024.0).to_f32();
+    for r in 0..m {
+        assert_eq!(
+            got_bf_dn[r * hidden], expect_bf,
+            "m8b BF16 131072 weight down[{r},0]: got={}, want={expect_bf}",
+            got_bf_dn[r * hidden]
+        );
+    }
+}

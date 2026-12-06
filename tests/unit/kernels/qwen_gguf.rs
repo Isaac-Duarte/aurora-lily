@@ -4479,3 +4479,109 @@ fn hc_inject_rmsnorm_inj_q8_0_matches_unfused_and_cpu() {
         );
     }
 }
+
+/// Deterministic `qg_moe_group` and `qg_moe_group_slots` (24-slice `uint16_t`
+/// fast path for `E <= 256 && 256 <= n <= 65534`, plus fallback outside those
+/// bounds) must produce bit-identical pair order and tile descriptors to a CPU
+/// stable counting sort across every boundary and workgroup stride.
+#[test]
+fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x24_65534);
+    let cases: &[(usize, usize, usize, bool, usize, Option<u32>)] = &[
+        (255, 256, 32, false, 1024, None),   // below sliced threshold (fallback)
+        (256, 256, 32, false, 1024, None),   // exact sliced entry
+        (4096, 256, 32, false, 1024, None),  // 512p regime
+        (16384, 256, 32, false, 1024, None), // 2048p regime
+        (4096, 256, 32, true, 1024, None),   // slots indirection
+        (4096, 256, 32, false, 64, None),    // low workgroup stride < 128
+        (65534, 1, 64, false, 1024, Some(0)), // max single even expert (no 16-bit carry)
+        (65534, 2, 64, false, 1024, Some(1)), // max single odd expert (high 16-bit lane)
+        (65535, 16, 64, false, 1024, None),  // above 65534 (fallback)
+        (512, 257, 32, false, 1024, None),   // E > 256 (fallback)
+    ];
+    for &(n, experts, cap, use_slots, max_wg, fixed_e) in cases {
+        let sel: Vec<u32> = (0..n)
+            .map(|i| match fixed_e {
+                Some(e) => e,
+                None if i % 97 == 0 => (experts + 5) as u32, // OOB clamp check
+                None => rng.gen_range(0..experts as u32),
+            })
+            .collect();
+        let n_slots = experts.div_ceil(2).max(1);
+        let slot_vec: Vec<u32> = (0..experts)
+            .map(|e| if e % 3 == 0 { (n_slots + 1) as u32 } else { (e % n_slots) as u32 })
+            .collect();
+
+        // CPU stable counting sort reference.
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); experts];
+        for (p, &raw_e) in sel.iter().enumerate() {
+            let e = (raw_e as usize).min(experts - 1);
+            buckets[e].push(p as u32);
+        }
+        let mut want_pairs = Vec::with_capacity(n);
+        let mut want_tiles = Vec::new();
+        for (e, b) in buckets.iter().enumerate() {
+            let at = want_pairs.len() as u32;
+            want_pairs.extend_from_slice(b);
+            let id = if use_slots {
+                if !b.is_empty() && (slot_vec[e] as usize) < n_slots {
+                    slot_vec[e]
+                } else {
+                    u32::MAX
+                }
+            } else {
+                e as u32
+            };
+            let mut s = 0usize;
+            while s < b.len() {
+                want_tiles.push(id);
+                want_tiles.push(at + s as u32);
+                want_tiles.push(cap.min(b.len() - s) as u32);
+                s += cap;
+            }
+        }
+        let want_tc = (want_tiles.len() / 3) as u32;
+
+        let u32_bytes = |xs: &[u32]| -> Vec<u8> {
+            xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let t_sel = Tensor::from_bytes(&ctx, &u32_bytes(&sel), &[n], DType::U32).unwrap();
+        let t_slots = use_slots.then(|| {
+            Tensor::from_bytes(&ctx, &u32_bytes(&slot_vec), &[experts], DType::U32).unwrap()
+        });
+        let sc = MoeGroupScratch::new(&ctx, n, experts, 1, 1).unwrap();
+        run(&ctx, |p| {
+            dispatch_moe_group(
+                &ctx,
+                p,
+                &t_sel,
+                &sc,
+                t_slots.as_ref(),
+                n,
+                experts,
+                n_slots,
+                cap,
+                max_wg,
+                false,
+            )
+            .unwrap();
+        });
+        let got_pairs = sc.pairs.to_u32().unwrap();
+        let got_tc = sc.tile_count.to_u32().unwrap()[0];
+        let got_tiles = sc.tiles.to_u32().unwrap();
+        assert_eq!(
+            got_tc, want_tc,
+            "tile_count mismatch (n={n}, E={experts}, slots={use_slots}, max_wg={max_wg})"
+        );
+        assert_eq!(
+            &got_tiles[..want_tiles.len()],
+            &want_tiles[..],
+            "tiles mismatch (n={n}, E={experts}, slots={use_slots}, max_wg={max_wg})"
+        );
+        assert_eq!(
+            got_pairs, want_pairs,
+            "pairs mismatch (n={n}, E={experts}, slots={use_slots}, max_wg={max_wg})"
+        );
+    }
+}

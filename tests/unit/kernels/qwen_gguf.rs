@@ -4928,7 +4928,10 @@ fn moe_kquant_and_iq4_xs_stream_match_cpu_across_row_counts() {
         assert!(got[0].is_finite() && (got[0] - expect0).abs() <= expect0 * 0.02,
             "{ty:?} k=512 scale-before-product overflow: got[0]={:e}, expect={expect0:e}", got[0]);
         assert_eq!(got[1], 0.0, "{ty:?} k=512 sc=0 must return 0.0 (not NaN), got {}", got[1]);
+    }
+}
 
+#[test]
 fn moe_grouped_sgemm_m8_preserves_fp16_cancellation_and_subnormal_replay() {
     let ctx = ctx();
     if ctx.matrix_units() || !ctx.matrix8_f16() {

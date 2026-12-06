@@ -628,10 +628,10 @@ thread_local! {
 /// Causal prefill SDPA: `q`/`out` are `[M, NQ, D]`; token `m` attends to cache
 /// positions `0..base_len + m + 1` (the chunk's own K/V must already be
 /// scattered). Without 16x16 matrix units, `sdpa_prefill_m8` handles chunks of
-/// `m >= 32` with `base_len + m >= 256` when 8x8x8 FP16 cooperative matrices
-/// are supported, `sdpa_prefill_tiled` (2 query rows x 4 keys, zero shared
-/// memory) handles smaller multi-row chunks, and `sdpa_prefill_rows` handles
-/// single-row chunks.
+/// `m >= 32` with `base_len + m >= 256` when 8x8x8 BF16 cooperative matrices
+/// and the required workgroup/shared-memory/subgroup limits are supported,
+/// `sdpa_prefill_tiled` (2 query rows x 4 keys, zero shared memory) handles
+/// smaller multi-row chunks, and `sdpa_prefill_rows` handles single-row chunks.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_prefill<'t>(
     ctx: &MetalContext,
@@ -649,13 +649,16 @@ pub fn sdpa_prefill<'t>(
     if kernel == SDPA_PREFILL_ROWS_KERNEL {
         if sdpa_prefill_m8_eligible(
             ctx.matrix_units(),
-            ctx.matrix8_f16(),
+            ctx.matrix8_bf16() && ctx.matrix8_f16(),
             ctx.max_workgroup_invocations(),
             ctx.max_workgroup_shared_memory(),
             ctx.subgroup_arithmetic_vote(),
             m_rows,
             base_len.max,
-        ) {
+        ) && q.binding().1.is_multiple_of(4)
+            && k_cache.binding().1.is_multiple_of(4)
+            && v_cache.binding().1.is_multiple_of(4)
+        {
             kernel = SDPA_PREFILL_M8_KERNEL;
         } else if m_rows >= SDPA_PREFILL_TILED_MIN_ROWS {
             kernel = SDPA_PREFILL_TILED_KERNEL;
@@ -800,13 +803,13 @@ pub(crate) const SDPA_PREFILL_ROWS_KERNEL: &str = "sdpa_prefill_rows";
 /// Register-tiled causal prompt attention without matrix units (attention.comp's
 /// `sdpa_prefill_tiled`): zero shared memory, 2 query rows x 4 keys per step.
 pub(crate) const SDPA_PREFILL_TILED_KERNEL: &str = "sdpa_prefill_tiled";
-/// Cooperative-matrix 8x8x8 FP16 -> F32 causal flash-attention prefill
+/// Cooperative-matrix 8x8x8 BF16 -> F32 causal flash-attention prefill
 /// (`vulkan/attention_m8.comp`): BQ=32, BK=64, 256 threads.
 pub(crate) const SDPA_PREFILL_M8_KERNEL: &str = "sdpa_prefill_m8";
 /// Query token count `m` threshold where [`sdpa_prefill_rows`] upgrades to
 /// [`SDPA_PREFILL_TILED_KERNEL`].
 pub(crate) const SDPA_PREFILL_TILED_MIN_ROWS: usize = 2;
-/// Query token count `m` threshold where non-matrix-unit GPUs with 8x8x8 FP16
+/// Query token count `m` threshold where non-matrix-unit GPUs with 8x8x8 BF16
 /// cooperative matrices upgrade to [`SDPA_PREFILL_M8_KERNEL`] (at least one
 /// full 32-row query tile).
 pub(crate) const SDPA_PREFILL_M8_MIN_ROWS: usize = 32;
@@ -817,15 +820,15 @@ pub(crate) const SDPA_PREFILL_M8_MIN_CTX: usize = 256;
 pub(crate) const SDPA_PREFILL_M8_THREADS: usize = 256;
 /// Exact workgroup shared-memory footprint (bytes) of [`SDPA_PREFILL_M8_KERNEL`]:
 /// `fa_qp` (32*72*2 = 4608) + `fa_kv` (64*72*2 = 9216) + `fa_s` (32*64*4 = 8192)
-/// + `fa_max`/`fa_sum`/`fa_corr` (3*32*4 = 384) + `fa_ovf`/`fa_max_v` (8) = 22408 B.
-pub(crate) const SDPA_PREFILL_M8_SHARED_BYTES: usize = 22_408;
+/// + `fa_sum`/`fa_corr` (2*32*4 = 256) = 22272 B.
+pub(crate) const SDPA_PREFILL_M8_SHARED_BYTES: usize = 22_272;
 
 /// Pure capability and geometry gate for upgrading `sdpa_prefill_rows` to
 /// [`SDPA_PREFILL_M8_KERNEL`] without exceeding Vulkan 1.3 device limits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sdpa_prefill_m8_eligible(
     matrix_units: bool,
-    matrix8_f16: bool,
+    matrix8_bf16: bool,
     max_workgroup_invocations: usize,
     max_workgroup_shared_memory: usize,
     subgroup_arithmetic_vote: bool,
@@ -833,7 +836,7 @@ pub(crate) fn sdpa_prefill_m8_eligible(
     base_max: usize,
 ) -> bool {
     !matrix_units
-        && matrix8_f16
+        && matrix8_bf16
         && max_workgroup_invocations >= SDPA_PREFILL_M8_THREADS
         && max_workgroup_shared_memory >= SDPA_PREFILL_M8_SHARED_BYTES
         && subgroup_arithmetic_vote

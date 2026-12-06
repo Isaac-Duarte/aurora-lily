@@ -90,7 +90,7 @@ fn g16_gemv_name(
         rows8!("q6_k"),
         rows8!("q8_0"),
         rows8!("bf16"),
-        rows4!("bf16_narrow"),
+        rows8!("bf16_narrow"),
     ];
     let (t, rows_per_tg) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) => (0, 32),
@@ -98,11 +98,7 @@ fn g16_gemv_name(
         GgmlType::Q6K if k.is_multiple_of(256) => (2, 32),
         GgmlType::Q8_0 if k.is_multiple_of(32) => (3, 16),
         GgmlType::Bf16
-            if m <= GEMV_MAX_ROWS
-                && k.is_multiple_of(32)
-                && k >= 512
-                && total_rows <= 640
-                && w_aligned4 =>
+            if k.is_multiple_of(32) && k >= 512 && total_rows <= 640 && w_aligned4 =>
         {
             (5, 8)
         }
@@ -114,12 +110,19 @@ fn g16_gemv_name(
 
 /// Whether [`gemv_sets`] handles `m` (`1..=GEMV_MAX_ROWS_WIDE`) in a single
 /// pass for weight type `ty` and width `k` (reading weights once for all rows).
-pub fn gemv_supports_wide(ty: GgmlType, k: usize, total_rows: usize, m: usize) -> bool {
+pub fn gemv_supports_wide(
+    ctx: &MetalContext,
+    ty: GgmlType,
+    k: usize,
+    total_rows: usize,
+    m: usize,
+) -> bool {
     if m <= GEMV_MAX_ROWS {
         return true;
     }
     if m > GEMV_MAX_ROWS_WIDE
         || !g16_kernels_enabled()
+        || ctx.max_workgroup_invocations() < 256
         || !k.is_multiple_of(32)
         || k == 0
     {
@@ -1820,8 +1823,10 @@ pub fn sgemm_part(
     } else {
         sgemm_name(w.ty, small)
     }
-        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
-    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+    .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    sgemm_part_dispatch(
+        ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
+    )
 }
 
 #[cfg(test)]
@@ -1846,7 +1851,9 @@ fn sgemm_part_m8_f16(
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
     let name = sgemm_m8_f16_name(w.ty, small)
         .ok_or_else(|| anyhow::anyhow!("no qg_sgemm_f16_m8 kernel for {:?}", w.ty))?;
-    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+    sgemm_part_dispatch(
+        ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

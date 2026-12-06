@@ -596,6 +596,14 @@ void main() {
 #define QG16_BF16N_M 3u
 #elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m4)
 #define QG16_BF16N_M 4u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m5)
+#define QG16_BF16N_M 5u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m6)
+#define QG16_BF16N_M 6u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m7)
+#define QG16_BF16N_M 7u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m8)
+#define QG16_BF16N_M 8u
 #endif
 #ifdef QG16_BF16N_M
 void main() {

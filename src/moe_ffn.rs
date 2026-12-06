@@ -139,7 +139,7 @@ pub(crate) fn gguf_project_sets(
         && !gguf.iter().all(|(g, _)| {
             g.parts
                 .iter()
-                .all(|p| qwen_gguf::gemv_supports_wide(p.ty, p.cols, p.rows, m))
+                .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m))
         })
     {
         return Ok(false);
@@ -321,7 +321,7 @@ fn gguf_project_mat(
     let wide_ok = m <= qwen_gguf::GEMV_MAX_ROWS_WIDE
         && g.parts
             .iter()
-            .all(|p| qwen_gguf::gemv_supports_wide(p.ty, p.cols, p.rows, m));
+            .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m));
     if wide_ok {
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
     }
@@ -391,7 +391,7 @@ fn gguf_project_mat(
         let wide_ok = m <= qwen_gguf::GEMV_MAX_ROWS_WIDE
             && g.parts
                 .iter()
-                .all(|p| qwen_gguf::gemv_supports_wide(p.ty, p.cols, p.rows, m));
+                .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m));
         if wide_ok {
             return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
         }

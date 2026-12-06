@@ -313,18 +313,86 @@ fn ple_decode_fused_step_matches_unfused() {
     #[cfg(target_os = "linux")]
     assert!(ran, "expected fused PLE decode path on Linux");
     if ran {
-        cpu_ref::assert_close(
-            &fused_hyper.to_f32().unwrap(),
-            &ref_hyper.to_f32().unwrap(),
-            1e-2,
-            1e-2,
+        assert_eq!(
+            fused_hyper.raw_bytes(),
+            ref_hyper.raw_bytes(),
+            "fused PLE hyper must be bit-identical to 4-dispatch chain"
         );
-        cpu_ref::assert_close(
-            &fused_win.to_f32().unwrap(),
-            &ref_win.to_f32().unwrap(),
-            1e-2,
-            1e-2,
+        assert_eq!(
+            fused_win.raw_bytes(),
+            ref_win.raw_bytes(),
+            "fused PLE window must be bit-identical to 4-dispatch chain"
         );
+    }
+
+    // Cancellation case (`H = 512`, `kn = 1`, `query = [2^24, -0.25, ..., -2^24]`):
+    // verifies step 2 preserves `ple_gate_value_bf16`'s exact stride-256 reduction order.
+    {
+        let (ch, cg) = (512usize, 1usize);
+        let cc = ch * cg;
+        let key_c = vec![1.0f32; cc];
+        let nk_c = vec![0.0f32; cc];
+        let mut qn_c = vec![0.0f32; cc];
+        qn_c[0] = (1u32 << 24) as f32;
+        qn_c[1] = -0.25;
+        qn_c[256] = -((1u32 << 24) as f32);
+        let val_c = vec![1.0f32; ch];
+        let nc_c = vec![0.0f32; cc];
+        let win_c = vec![0.25f32; cc * s];
+        let cw_c = vec![0.5f32; kd * cc];
+        let hyp_c = vec![0.125f32; cc];
+
+        let t_kc = Tensor::from_f32_as_bf16(&ctx, &key_c, &[cg, ch]).unwrap();
+        let t_nkc = Tensor::from_f32_as_bf16(&ctx, &nk_c, &[cg, ch]).unwrap();
+        let t_qnc = Tensor::from_f32_as_bf16(&ctx, &qn_c, &[cg, ch]).unwrap();
+        let t_vc = Tensor::from_f32_as_bf16(&ctx, &val_c, &[ch]).unwrap();
+        let t_ncc = Tensor::from_f32_as_bf16(&ctx, &nc_c, &[cg, ch]).unwrap();
+        let t_cwc = Tensor::from_f32_as_bf16(&ctx, &cw_c, &[kd, cc]).unwrap();
+
+        let ref_kn = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_g = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_gn = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_wc = Tensor::from_f32_as_bf16(&ctx, &win_c, &[cc, s]).unwrap();
+        let ref_hc = Tensor::from_f32_as_bf16(&ctx, &hyp_c, &[cg, ch]).unwrap();
+        let pass = ctx.begin().unwrap();
+        crate::kernels::hc::rmsnorm_grouped_bf16(
+            &ctx, &pass, &t_kc, &t_nkc, &ref_kn, ch, cg, eps, w_bias,
+        )
+        .unwrap();
+        pass.level_barrier(&[&ref_kn]).unwrap();
+        ple_gate_value_bf16(&ctx, &pass, &ref_kn, &t_qnc, &t_vc, &ref_g, ch, cg)
+            .unwrap();
+        pass.level_barrier(&[&ref_g]).unwrap();
+        crate::kernels::hc::rmsnorm_grouped_bf16(
+            &ctx, &pass, &ref_g, &t_ncc, &ref_gn, ch, cg, eps, w_bias,
+        )
+        .unwrap();
+        pass.level_barrier(&[&ref_gn]).unwrap();
+        ple_conv1d_step(&ctx, &pass, &ref_wc, &ref_gn, &t_cwc, &ref_g, &ref_hc, dil)
+            .unwrap();
+        pass.commit_wait().unwrap();
+
+        let fus_wc = Tensor::from_f32_as_bf16(&ctx, &win_c, &[cc, s]).unwrap();
+        let fus_hc = Tensor::from_f32_as_bf16(&ctx, &hyp_c, &[cg, ch]).unwrap();
+        let pass = ctx.begin().unwrap();
+        let ran_c = ple_decode_fused_step(
+            &ctx, &pass, &t_kc, &t_nkc, &t_qnc, &t_vc, &t_ncc, &fus_wc, &t_cwc,
+            &fus_hc, ch, cg, dil, eps, w_bias,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        if ran_c {
+            assert_eq!(
+                fus_hc.raw_bytes(),
+                ref_hc.raw_bytes(),
+                "cancellation case hyper diverged from 4-dispatch chain"
+            );
+            assert_eq!(
+                fus_wc.raw_bytes(),
+                ref_wc.raw_bytes(),
+                "cancellation case window diverged from 4-dispatch chain"
+            );
+        }
     }
 
     // Overlapping `key == hyper` must decline the fused path cleanly.

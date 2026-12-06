@@ -175,6 +175,7 @@ void main() {
 #ifdef KERNEL_ple_decode_fused_bf16
 shared float ple_partial[TG / 32];
 shared float ple_scalar;
+shared uint ple_kn[TG * 4];
 vec4 ple_round_bf16_v4(vec4 v) {
     uvec4 u = floatBitsToUint(v);
     return uintBitsToFloat(uvec4(
@@ -196,7 +197,7 @@ void main() {
     uint C = G * H;
     uint S = (KD - 1u) * DIL;
 
-    // 1. rmsnorm_grouped(key, norm_key)
+    // 1. rmsnorm_grouped(key, norm_key), matching hc.comp's vectorized reduction order.
     vec4 k0 = vec4(0.0), k1 = vec4(0.0);
     float acc = 0.0;
     if (tid < h8) {
@@ -216,18 +217,28 @@ void main() {
     barrier();
     float ir_k = ple_scalar;
 
-    // 2. dot(key_n, query_n) -> sigmoid(signed_sqrt(dot / sqrt(H)))
-    float dot_kq = 0.0;
+    // Stage BF16 normalized key into shared memory so step 2 reduces with the
+    // exact stride-TG order of ple_gate_value_bf16 (bit-identical under cancellation).
     if (tid < h8) {
         uvec4 nkv = U32x4(arg(1) + seg_off).v[tid];
         vec4 nk0 = uintBitsToFloat(uvec4(nkv.x << 16u, nkv.x & 0xFFFF0000u, nkv.y << 16u, nkv.y & 0xFFFF0000u));
         vec4 nk1 = uintBitsToFloat(uvec4(nkv.z << 16u, nkv.z & 0xFFFF0000u, nkv.w << 16u, nkv.w & 0xFFFF0000u));
-        vec4 kn0 = ple_round_bf16_v4((k0 * ir_k) * (vec4(w_bias) + nk0));
-        vec4 kn1 = ple_round_bf16_v4((k1 * ir_k) * (vec4(w_bias) + nk1));
-        uvec4 qv = U32x4(arg(2) + seg_off).v[tid];
-        vec4 q0 = uintBitsToFloat(uvec4(qv.x << 16u, qv.x & 0xFFFF0000u, qv.y << 16u, qv.y & 0xFFFF0000u));
-        vec4 q1 = uintBitsToFloat(uvec4(qv.z << 16u, qv.z & 0xFFFF0000u, qv.w << 16u, qv.w & 0xFFFF0000u));
-        dot_kq = dot(kn0, q0) + dot(kn1, q1);
+        uvec2 kn0_p = ple_bf16x4((k0 * ir_k) * (vec4(w_bias) + nk0));
+        uvec2 kn1_p = ple_bf16x4((k1 * ir_k) * (vec4(w_bias) + nk1));
+        ple_kn[4u * tid + 0u] = kn0_p.x;
+        ple_kn[4u * tid + 1u] = kn0_p.y;
+        ple_kn[4u * tid + 2u] = kn1_p.x;
+        ple_kn[4u * tid + 3u] = kn1_p.y;
+    }
+    barrier();
+
+    // 2. dot(key_n, query_n) -> sigmoid(signed_sqrt(dot / sqrt(H)))
+    U16 query_n = U16(arg(2) + seg_off);
+    float dot_kq = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        uint word = ple_kn[i >> 1u];
+        float kn = uintBitsToFloat(((i & 1u) == 0u) ? (word << 16u) : (word & 0xFFFF0000u));
+        dot_kq += kn * bf16_value(query_n.v[i]);
     }
     dot_kq = subgroupAdd(dot_kq);
     if (lane == 0u) ple_partial[sg] = dot_kq;

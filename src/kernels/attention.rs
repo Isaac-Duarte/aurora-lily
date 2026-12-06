@@ -1460,6 +1460,7 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
     split_scratch: (&Tensor, &Tensor),
 ) -> Result<()> {
     let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let format = Kv::pair_format(&k_kv, &v_kv)?;
     let (kvh, max_seq, d) = k_kv.shape();
     let nq = q.numel() / d;

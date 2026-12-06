@@ -418,13 +418,22 @@ pub fn gdn_prefill_scan_named(
 ) -> Result<()> {
     let num_heads = a_log.numel();
     let dim = GDN_HEAD_DIM;
+    ensure!(num_heads > 0, "a_log must contain at least one head");
     ensure!(
         num_k_heads > 0 && num_heads.is_multiple_of(num_k_heads),
         "v-heads {num_heads} not a multiple of k-heads {num_k_heads}"
     );
     let vpk = num_heads / num_k_heads;
+    ensure!(qkv.dtype() == DType::BF16, "qkv must be BF16");
+    ensure!(a.dtype() == DType::BF16, "a must be BF16");
+    ensure!(b.dtype() == DType::BF16, "b must be BF16");
+    ensure!(a_log.dtype() == DType::F32, "a_log must be F32");
+    ensure!(dt_bias.dtype() == DType::BF16, "dt_bias must be BF16");
+    ensure!(out.dtype() == DType::BF16, "out must be BF16");
+    ensure!(dt_bias.numel() == num_heads, "dt_bias not [H]");
     ensure!(a.numel().is_multiple_of(num_heads), "a not [M, H]");
     let m = a.numel() / num_heads;
+    ensure!(m > 0, "a must contain at least one row");
     ensure!(b.numel() == m * num_heads, "b not [M, H]");
     ensure!(
         qkv.numel() == m * (2 * num_k_heads + num_heads) * dim,
@@ -433,7 +442,6 @@ pub fn gdn_prefill_scan_named(
     ensure!(out.numel() == m * num_heads * dim, "out not [M, H, {dim}]");
     ensure!(state.numel() == num_heads * dim * dim, "state must be [H, {dim}, {dim}]");
     ensure!(state.dtype() == DType::F32, "GDN state must be F32");
-    ensure!(a_log.dtype() == DType::F32, "a_log must be F32");
     ensure!(
         staging.qk_norm.numel() == m * 2 * num_k_heads * dim
             && staging.qk_norm.dtype() == DType::BF16,

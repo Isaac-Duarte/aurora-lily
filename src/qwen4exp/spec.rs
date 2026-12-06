@@ -262,14 +262,18 @@ pub(super) struct SpecAhead {
 impl Qwen4ExpModel {
     /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
     /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
-    /// passes of one to four rows compute every row bit-identically (the gate
-    /// leaves greedy output unchanged). Disabled on legacy GGUF GEMVs whose
-    /// per-row-count rounding can differ across `m = 1..=4`.
-    fn draft_gated(&self) -> bool {
+    /// passes of one to four rows (`1 + drafts <= GATED_PREFILL_ROWS`) compute
+    /// every row bit-identically (the gate leaves greedy output unchanged).
+    /// Disabled on legacy GGUF GEMVs and on deeper chains (`drafts >= 4`),
+    /// where trimming across the four-row boundary can switch QSA split size
+    /// (`QSA_SMALL_ROWS`) or Q4_K/Q5_K GEMM-vs-GEMV reduction order.
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    fn draft_gated(&self, drafts: usize) -> bool {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
         }
         self.draft_gate
+            && drafts < super::model::GATED_PREFILL_ROWS
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
     }
 
@@ -703,7 +707,7 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated(drafts) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -739,7 +743,7 @@ impl Qwen4ExpModel {
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated(drafts) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -959,7 +963,7 @@ impl Qwen4ExpModel {
                     &head_params,
                     draft_step(draw0 + i),
                     i,
-                    self.draft_gated(),
+                    self.draft_gated(chain),
                 )?;
                 pass.level_barrier(&[&sp.draft_tokens])?;
                 if i + 1 < chain {
@@ -1127,7 +1131,7 @@ impl Qwen4ExpModel {
                         &head_params,
                         draft_step(draw0 + i),
                         i,
-                        self.draft_gated(),
+                        self.draft_gated(drafts),
                     )?;
                     pass.level_barrier(&[&sp.draft_tokens])?;
                     if i + 1 < drafts {

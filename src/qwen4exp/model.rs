@@ -98,7 +98,7 @@ pub const MAX_DRAFTS: usize = 7;
 /// few experts per layer as a small verify pass whose misses take well under
 /// the queue wait's time limit even when every one misses
 /// (`docs/low-ram-experts.md`, "Timed-out waits").
-const GATED_PREFILL_ROWS: usize = 4;
+pub(super) const GATED_PREFILL_ROWS: usize = 4;
 
 /// How the batched (multi-row) graph is encoded: the serial encoder orders
 /// every dispatch implicitly; the concurrent one runs a dependency level's

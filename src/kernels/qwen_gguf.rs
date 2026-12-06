@@ -46,7 +46,13 @@ pub(crate) fn use_verify_grouped_moe(ctx: &MetalContext) -> bool {
     !ctx.matrix_units() && g16_kernels_enabled() && !old_moe()
 }
 
-fn g16_gemv_name(ty: GgmlType, k: usize, m: usize) -> Option<&'static str> {
+fn g16_gemv_name(
+    ty: GgmlType,
+    k: usize,
+    m: usize,
+    total_rows: usize,
+    w_aligned4: bool,
+) -> Option<(&'static str, usize)> {
     macro_rules! rows {
         ($t:literal) => {
             [
@@ -57,17 +63,28 @@ fn g16_gemv_name(ty: GgmlType, k: usize, m: usize) -> Option<&'static str> {
             ]
         };
     }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 5] =
-        [rows!("q4_k"), rows!("q5_k"), rows!("q6_k"), rows!("q8_0"), rows!("bf16")];
-    let t = match ty {
-        GgmlType::Q4K if k.is_multiple_of(256) => 0,
-        GgmlType::Q5K if k.is_multiple_of(256) => 1,
-        GgmlType::Q6K if k.is_multiple_of(256) => 2,
-        GgmlType::Q8_0 if k.is_multiple_of(32) => 3,
-        GgmlType::Bf16 if k.is_multiple_of(32) => 4,
+    const NAMES: [[&str; GEMV_MAX_ROWS]; 6] = [
+        rows!("q4_k"),
+        rows!("q5_k"),
+        rows!("q6_k"),
+        rows!("q8_0"),
+        rows!("bf16"),
+        rows!("bf16_narrow"),
+    ];
+    let (t, rows_per_tg) = match ty {
+        GgmlType::Q4K if k.is_multiple_of(256) => (0, 32),
+        GgmlType::Q5K if k.is_multiple_of(256) => (1, 32),
+        GgmlType::Q6K if k.is_multiple_of(256) => (2, 32),
+        GgmlType::Q8_0 if k.is_multiple_of(32) => (3, 16),
+        GgmlType::Bf16
+            if k.is_multiple_of(32) && k >= 512 && total_rows <= 640 && w_aligned4 =>
+        {
+            (5, 8)
+        }
+        GgmlType::Bf16 if k.is_multiple_of(32) => (4, 32),
         _ => return None,
     };
-    NAMES[t].get(m.checked_sub(1)?).copied()
+    NAMES[t].get(m.checked_sub(1)?).copied().map(|n| (n, rows_per_tg))
 }
 
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
@@ -141,21 +158,21 @@ pub fn gemv_sets(
     // subgroups split their tasks (see the kernel).
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
-    let g16_name = if g16_kernels_enabled()
+    let w_aligned4 = sets.iter().all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let g16_sel = if g16_kernels_enabled()
         && split == 1
         && total_rows >= 32
+        && ctx.max_workgroup_invocations() >= 256
         && x_row_stride.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
     {
-        g16_gemv_name(w0.ty, k, m)
+        g16_gemv_name(w0.ty, k, m, total_rows, w_aligned4)
     } else {
         None
     };
-    let rows_per_tg = if g16_name.is_some() {
-        32
-    } else if split > 1 {
-        32 / width
-    } else {
-        8 * (32 / width)
+    let (g16_name, rows_per_tg) = match g16_sel {
+        Some((n, r)) => (Some(n), r),
+        None => (None, if split > 1 { 32 / width } else { 8 * (32 / width) }),
     };
     let mut groups = 0;
     let mut bf_mask = 0usize;

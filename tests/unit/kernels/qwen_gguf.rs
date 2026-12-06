@@ -1780,6 +1780,8 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_gemv_q8_0_m1",
         "qg_g16_gemv_q8_0_m4",
         "qg_g16_gemv_bf16_m1",
+        "qg_g16_gemv_bf16_narrow_m1",
+        "qg_g16_gemv_bf16_narrow_m4",
         "qg_g16_moe_gate_up_iq2_xxs",
         "qg_g16_moe_gate_up_iq1_m",
         "qg_g16_moe_gate_up_iq2_xs",
@@ -4477,5 +4479,114 @@ fn hc_inject_rmsnorm_inj_q8_0_matches_unfused_and_cpu() {
             .is_err(),
             "rmsnorm_grouped_inj_q8_0 out_hn overlapping norm must be rejected"
         );
+    }
+}
+
+#[test]
+fn g16_gemv_q8_r16_and_bf16_narrow_match_cpu_and_m1_to_m4_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9901_4080);
+
+    // 1. Q8_0 16-lane/row GEMV across small/exact/odd K and multi-set outputs,
+    // verifying CPU accuracy and bit-identical m=1 vs m=4 results.
+    for (n0, n1, k) in [(33usize, 17usize, 32usize), (64, 49, 512), (129, 33, 544), (256, 64, 2048)] {
+        let mut x_raw = vec![0.0f32; 4 * k];
+        for v in &mut x_raw {
+            *v = round_bf16(rng.gen_range(-1.5..1.5));
+        }
+        let make_q8 = |rows: usize, rng: &mut StdRng| -> (QWeight, Vec<f32>) {
+            let nb = k / 32;
+            let mut raw = Vec::with_capacity(rows * nb * 34);
+            let mut ref_w = Vec::with_capacity(rows * k);
+            for _ in 0..rows * nb {
+                let d_f16 = half::f16::from_f32(rng.gen_range(0.005..0.05));
+                let d = d_f16.to_f32();
+                raw.extend_from_slice(&d_f16.to_le_bytes());
+                for _ in 0..32 {
+                    let q: i8 = rng.gen_range(-127..=127);
+                    raw.push(q as u8);
+                    ref_w.push(d * q as f32);
+                }
+            }
+            (QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, rows).unwrap(), ref_w)
+        };
+        let (w0, ref0) = make_q8(n0, &mut rng);
+        let (w1, ref1) = make_q8(n1, &mut rng);
+        let tx4 = Tensor::from_f32_as_bf16(&ctx, &x_raw, &[4, k]).unwrap();
+        let y0_m4 = Tensor::zeros(&ctx, &[4, n0], DType::F32).unwrap();
+        let y1_m4 = Tensor::zeros(&ctx, &[4, n1], DType::BF16).unwrap();
+        run(&ctx, |p| gemv_sets(&ctx, p, &tx4, &[(&w0, &y0_m4), (&w1, &y1_m4)], 4, k, None).unwrap());
+        let got0_m4 = y0_m4.to_f32().unwrap();
+        let got1_m4 = y1_m4.to_f32().unwrap();
+
+        for row in 0..4 {
+            let tx1 = Tensor::from_f32_as_bf16(&ctx, &x_raw[row * k..(row + 1) * k], &[1, k]).unwrap();
+            let y0_m1 = Tensor::zeros(&ctx, &[1, n0], DType::F32).unwrap();
+            let y1_m1 = Tensor::zeros(&ctx, &[1, n1], DType::BF16).unwrap();
+            run(&ctx, |p| gemv_sets(&ctx, p, &tx1, &[(&w0, &y0_m1), (&w1, &y1_m1)], 1, k, None).unwrap());
+            let got0_m1 = y0_m1.to_f32().unwrap();
+            let got1_m1 = y1_m1.to_f32().unwrap();
+            assert_eq!(
+                &got0_m4[row * n0..(row + 1) * n0],
+                &got0_m1[..],
+                "Q8_0 m=4 vs m=1 F32 bit-drift at row={row} k={k}"
+            );
+            assert_eq!(
+                &got1_m4[row * n1..(row + 1) * n1],
+                &got1_m1[..],
+                "Q8_0 m=4 vs m=1 BF16 bit-drift at row={row} k={k}"
+            );
+            let xr = &x_raw[row * k..(row + 1) * k];
+            let cpu0: Vec<f32> = (0..n0).map(|r| dot(&ref0[r * k..(r + 1) * k], xr)).collect();
+            let cpu1: Vec<f32> = (0..n1).map(|r| round_bf16(dot(&ref1[r * k..(r + 1) * k], xr))).collect();
+            assert_close(&got0_m1, &cpu0, 1e-2, 2e-2);
+            assert_close(&got1_m1, &cpu1, 2e-2, 3e-2);
+        }
+    }
+
+    // 2. Narrow BF16 32-lane/row GEMV (N <= 640, K >= 512) across exact 512,
+    // 32-tail (544), 256-tail (768), and 2048, plus multi-set (512 + 128 = 640).
+    for (n0, n1, k) in [(33usize, 17usize, 512usize), (256, 33, 544), (128, 65, 768), (512, 128, 2048)] {
+        let mut x_raw = vec![0.0f32; 4 * k];
+        for v in &mut x_raw {
+            *v = round_bf16(rng.gen_range(-1.0..1.0));
+        }
+        let make_bf = |rows: usize, rng: &mut StdRng| -> (QWeight, Vec<f32>) {
+            let vals: Vec<f32> = (0..rows * k).map(|_| round_bf16(rng.gen_range(-1.0..1.0))).collect();
+            let bytes: Vec<u8> = vals.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+            (QWeight::from_bytes(&ctx, &bytes, GgmlType::Bf16, k, rows).unwrap(), vals)
+        };
+        let (w0, ref0) = make_bf(n0, &mut rng);
+        let (w1, ref1) = make_bf(n1, &mut rng);
+        let tx4 = Tensor::from_f32_as_bf16(&ctx, &x_raw, &[4, k]).unwrap();
+        let y0_m4 = Tensor::zeros(&ctx, &[4, n0], DType::F32).unwrap();
+        let y1_m4 = Tensor::zeros(&ctx, &[4, n1], DType::BF16).unwrap();
+        run(&ctx, |p| gemv_sets(&ctx, p, &tx4, &[(&w0, &y0_m4), (&w1, &y1_m4)], 4, k, None).unwrap());
+        let got0_m4 = y0_m4.to_f32().unwrap();
+        let got1_m4 = y1_m4.to_f32().unwrap();
+
+        for row in 0..4 {
+            let tx1 = Tensor::from_f32_as_bf16(&ctx, &x_raw[row * k..(row + 1) * k], &[1, k]).unwrap();
+            let y0_m1 = Tensor::zeros(&ctx, &[1, n0], DType::F32).unwrap();
+            let y1_m1 = Tensor::zeros(&ctx, &[1, n1], DType::BF16).unwrap();
+            run(&ctx, |p| gemv_sets(&ctx, p, &tx1, &[(&w0, &y0_m1), (&w1, &y1_m1)], 1, k, None).unwrap());
+            let got0_m1 = y0_m1.to_f32().unwrap();
+            let got1_m1 = y1_m1.to_f32().unwrap();
+            assert_eq!(
+                &got0_m4[row * n0..(row + 1) * n0],
+                &got0_m1[..],
+                "BF16 narrow m=4 vs m=1 F32 bit-drift at row={row} k={k}"
+            );
+            assert_eq!(
+                &got1_m4[row * n1..(row + 1) * n1],
+                &got1_m1[..],
+                "BF16 narrow m=4 vs m=1 BF16 bit-drift at row={row} k={k}"
+            );
+            let xr = &x_raw[row * k..(row + 1) * k];
+            let cpu0: Vec<f32> = (0..n0).map(|r| dot(&ref0[r * k..(r + 1) * k], xr)).collect();
+            let cpu1: Vec<f32> = (0..n1).map(|r| round_bf16(dot(&ref1[r * k..(r + 1) * k], xr))).collect();
+            assert_close(&got0_m1, &cpu0, 1e-2, 2e-2);
+            assert_close(&got1_m1, &cpu1, 2e-2, 3e-2);
+        }
     }
 }

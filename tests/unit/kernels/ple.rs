@@ -219,3 +219,134 @@ fn dilated_conv_prefill_matches_steps_and_cpu() {
         );
     }
 }
+
+#[test]
+fn ple_decode_fused_step_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4242);
+    let (h, g, kd, dil) = (2048usize, 4usize, 4usize, 2usize);
+    let c = g * h;
+    let s = (kd - 1) * dil;
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+
+    let key = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+    let norm_key = cpu_ref::round_bf16(&random(&mut rng, c, -0.5, 0.5));
+    let query_n = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+    let value = cpu_ref::round_bf16(&random(&mut rng, h, -1.0, 1.0));
+    let norm_conv = cpu_ref::round_bf16(&random(&mut rng, c, -0.5, 0.5));
+    let window = cpu_ref::round_bf16(&random(&mut rng, c * s, -1.0, 1.0));
+    let conv_w = cpu_ref::round_bf16(&random(&mut rng, kd * c, -0.5, 0.5));
+    let hyper = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+
+    let t_key = Tensor::from_f32_as_bf16(&ctx, &key, &[g, h]).unwrap();
+    let t_nk = Tensor::from_f32_as_bf16(&ctx, &norm_key, &[g, h]).unwrap();
+    let t_qn = Tensor::from_f32_as_bf16(&ctx, &query_n, &[g, h]).unwrap();
+    let t_val = Tensor::from_f32_as_bf16(&ctx, &value, &[h]).unwrap();
+    let t_nc = Tensor::from_f32_as_bf16(&ctx, &norm_conv, &[g, h]).unwrap();
+    let t_cw = Tensor::from_f32_as_bf16(&ctx, &conv_w, &[kd, c]).unwrap();
+
+    // Unfused 4-dispatch reference.
+    let ref_key_n = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_gated = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_gated_n = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_win = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).unwrap();
+    let ref_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[g, h]).unwrap();
+    let pass = ctx.begin().unwrap();
+    crate::kernels::hc::rmsnorm_grouped_bf16(
+        &ctx, &pass, &t_key, &t_nk, &ref_key_n, h, g, eps, w_bias,
+    )
+    .unwrap();
+    pass.level_barrier(&[&ref_key_n]).unwrap();
+    ple_gate_value_bf16(&ctx, &pass, &ref_key_n, &t_qn, &t_val, &ref_gated, h, g)
+        .unwrap();
+    pass.level_barrier(&[&ref_gated]).unwrap();
+    crate::kernels::hc::rmsnorm_grouped_bf16(
+        &ctx,
+        &pass,
+        &ref_gated,
+        &t_nc,
+        &ref_gated_n,
+        h,
+        g,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.level_barrier(&[&ref_gated_n]).unwrap();
+    ple_conv1d_step(
+        &ctx,
+        &pass,
+        &ref_win,
+        &ref_gated_n,
+        &t_cw,
+        &ref_gated,
+        &ref_hyper,
+        dil,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    // Fused 1-dispatch kernel.
+    let fused_win = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).unwrap();
+    let fused_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[g, h]).unwrap();
+    let pass = ctx.begin().unwrap();
+    let ran = ple_decode_fused_step(
+        &ctx,
+        &pass,
+        &t_key,
+        &t_nk,
+        &t_qn,
+        &t_val,
+        &t_nc,
+        &fused_win,
+        &t_cw,
+        &fused_hyper,
+        h,
+        g,
+        dil,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(ran, "expected fused PLE decode path on Linux");
+    if ran {
+        cpu_ref::assert_close(
+            &fused_hyper.to_f32().unwrap(),
+            &ref_hyper.to_f32().unwrap(),
+            1e-2,
+            1e-2,
+        );
+        cpu_ref::assert_close(
+            &fused_win.to_f32().unwrap(),
+            &ref_win.to_f32().unwrap(),
+            1e-2,
+            1e-2,
+        );
+    }
+
+    // Overlapping `key == hyper` must decline the fused path cleanly.
+    let pass = ctx.begin().unwrap();
+    let overlap_ran = ple_decode_fused_step(
+        &ctx,
+        &pass,
+        &fused_hyper,
+        &t_nk,
+        &t_qn,
+        &t_val,
+        &t_nc,
+        &fused_win,
+        &t_cw,
+        &fused_hyper,
+        h,
+        g,
+        dil,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert!(!overlap_ran, "must reject overlapping key/hyper buffers");
+}

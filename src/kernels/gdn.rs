@@ -551,6 +551,39 @@ pub fn gdn_prefill_scan_named(
         None => 0,
     };
 
+    #[cfg(target_os = "linux")]
+    if scan_name == GDN_SCAN_KERNEL
+        && (1..=16).contains(&m)
+        && ctx.max_workgroup_invocations() >= 128
+        && std::env::var_os("LILY_GDN_VERIFY_FUSED").is_none_or(|v| v != "0")
+    {
+        let scan = ctx.pipeline("gdn_verify_regscan", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &scan,
+            &[
+                qkv.binding(),
+                a.binding(),
+                b.binding(),
+                a_log.binding(),
+                dt_bias.binding(),
+                state.binding(),
+                out.binding(),
+                mid.unwrap_or(state).binding(),
+            ],
+            &[
+                &scale.to_ne_bytes(),
+                &u32_bytes(m),
+                &u32_bytes(num_heads),
+                &u32_bytes(vpk),
+                &u32_bytes(mid_count),
+            ],
+            Grid::Threadgroups {
+                groups: (num_heads, dim / 16, 1),
+                threadgroup: (32, 4, 1),
+            },
+        );
+    }
+
     gdn_qk_l2norm(ctx, pass, qkv, staging.qk_norm, scale, num_k_heads, num_heads)?;
     gdn_gates(ctx, pass, a, b, a_log, dt_bias, staging.decay, staging.beta)?;
     // The scan reads the staging the two dispatches above wrote.

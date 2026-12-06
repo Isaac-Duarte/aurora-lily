@@ -1777,11 +1777,23 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_gemv_q4_k_m4",
         "qg_g16_gemv_q5_k_m1",
         "qg_g16_gemv_q6_k_m1",
+        "qg_g16_gemv_q6_k_m5",
+        "qg_g16_gemv_q6_k_m6",
+        "qg_g16_gemv_q6_k_m7",
+        "qg_g16_gemv_q6_k_m8",
         "qg_g16_gemv_q8_0_m1",
         "qg_g16_gemv_q8_0_m4",
+        "qg_g16_gemv_q8_0_m5",
+        "qg_g16_gemv_q8_0_m6",
+        "qg_g16_gemv_q8_0_m7",
+        "qg_g16_gemv_q8_0_m8",
         "qg_g16_gemv_bf16_m1",
         "qg_g16_gemv_bf16_narrow_m1",
         "qg_g16_gemv_bf16_narrow_m4",
+        "qg_g16_gemv_bf16_m5",
+        "qg_g16_gemv_bf16_m6",
+        "qg_g16_gemv_bf16_m7",
+        "qg_g16_gemv_bf16_m8",
         "qg_g16_moe_gate_up_iq2_xxs",
         "qg_g16_moe_gate_up_iq1_m",
         "qg_g16_moe_gate_up_iq2_xs",
@@ -1827,6 +1839,14 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_hc_read_down_q8_0_r1_m2",
         "qg_hc_read_down_q8_0_r1_m3",
         "qg_hc_read_down_q8_0_r1_m4",
+        "qg_hc_read_down_q8_0_r1_m5",
+        "qg_hc_read_down_q8_0_r1_m6",
+        "qg_hc_read_down_q8_0_r1_m7",
+        "qg_hc_read_down_q8_0_r1_m8",
+        "qg_hc_read_up_mix_bf16_m5",
+        "qg_hc_read_up_mix_bf16_m6",
+        "qg_hc_read_up_mix_bf16_m7",
+        "qg_hc_read_up_mix_bf16_m8",
         "qg_hc_inject_rmsnorm_inj_q8_0",
         "qg_rmsnorm_grouped_inj_q8_0",
         "qg_moe_combine_vec8",
@@ -1871,11 +1891,13 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "ple_conv1d_prefill_bf16",
         "ple_conv1d_prefill_tiled_bf16",
         "ple_conv1d_step_bf16",
+        "ple_decode_fused_bf16",
         "gdn_step_gated",
         "gdn_step_regscan",
         "gdn_qk_l2norm",
         "gdn_gates",
         "gdn_prefill_regscan",
+        "gdn_verify_regscan",
         "conv1d_step_bf16",
         "conv1d_prefill_bf16",
         "conv1d_prefill_bf16_vec4",
@@ -1899,6 +1921,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "sdpa_decode_split64_bf16_bits",
         "sdpa_decode_split64_q8",
         "sdpa_decode_combine_bits",
+        "sdpa_decode_combine_bf16_gate_bits",
         "sdpa_prefill_rows",
         "moe_router_topk_e8",
         "moe_router_topk_rows_e8",
@@ -3461,33 +3484,38 @@ fn moe_down_q8_0_matches_cpu_and_is_row_count_invariant() {
         let wd =
             QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q8_0, ff, experts * h).unwrap();
         let cd = decode(GgmlType::Q8_0, &raw_d);
-        let (act_all, tact_all) = bf16_input(&ctx, &mut rng, 4 * used * ff);
-        let mut sel: Vec<u32> = (0..4 * used).map(|i| (i % experts) as u32).collect();
+        let max_m = 8usize;
+        let (act_all, tact_all) = bf16_input(&ctx, &mut rng, max_m * used * ff);
+        let mut sel: Vec<u32> =
+            (0..max_m * used).map(|i| (i % experts) as u32).collect();
         if clamp_last {
             // Exercise out-of-range expert ID clamping to `experts - 1`.
             sel[used - 1] = (experts + 5) as u32;
             sel[3 * used + 1] = (experts + 11) as u32;
+            sel[7 * used + 2] = (experts + 17) as u32;
         }
         let scores: Vec<f32> =
-            (0..4 * used).map(|_| rng.gen_range(0.05..0.4)).collect();
-        let (sh_out_all, tsh_out_all) = bf16_input(&ctx, &mut rng, 4 * h);
-        let sh_gate_f32: Vec<f32> = (0..4).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            (0..max_m * used).map(|_| rng.gen_range(0.05..0.4)).collect();
+        let (sh_out_all, tsh_out_all) = bf16_input(&ctx, &mut rng, max_m * h);
+        let sh_gate_f32: Vec<f32> =
+            (0..max_m).map(|_| rng.gen_range(-1.5..1.5)).collect();
         let sh_gate_bf16: Vec<f32> =
             sh_gate_f32.iter().map(|&v| round_bf16(v)).collect();
         let tsel_all = Tensor::from_bytes(
             &ctx,
             bytemuck::cast_slice(&sel),
-            &[4 * used],
+            &[max_m * used],
             DType::U32,
         )
         .unwrap();
-        let tsc_all = Tensor::from_f32(&ctx, &scores, &[4 * used]).unwrap();
-        let tsh_gate_f32 = Tensor::from_f32(&ctx, &sh_gate_f32, &[4]).unwrap();
-        let tsh_gate_bf16 = Tensor::from_f32_as_bf16(&ctx, &sh_gate_f32, &[4]).unwrap();
+        let tsc_all = Tensor::from_f32(&ctx, &scores, &[max_m * used]).unwrap();
+        let tsh_gate_f32 = Tensor::from_f32(&ctx, &sh_gate_f32, &[max_m]).unwrap();
+        let tsh_gate_bf16 =
+            Tensor::from_f32_as_bf16(&ctx, &sh_gate_f32, &[max_m]).unwrap();
 
         for shared_mode in [0u8, 1u8, 2u8] {
             let mut single = Vec::new();
-            for row in 0..4usize {
+            for row in 0..max_m {
                 let ta = tact_all.view(row * used * ff, &[used * ff]).unwrap();
                 let ts = tsel_all.view(row * used, &[used]).unwrap();
                 let tsc = tsc_all.view(row * used, &[used]).unwrap();
@@ -3530,7 +3558,7 @@ fn moe_down_q8_0_matches_cpu_and_is_row_count_invariant() {
                 assert_close(&out.to_f32().unwrap(), &expect, 2e-2, 2e-2);
                 single.extend_from_slice(out.raw_bytes());
             }
-            for m in 2..=4usize {
+            for m in [2usize, 3, 4, 6, 8] {
                 let ta = tact_all.view(0, &[m * used * ff]).unwrap();
                 let ts = tsel_all.view(0, &[m * used]).unwrap();
                 let tsc = tsc_all.view(0, &[m * used]).unwrap();
@@ -3552,6 +3580,36 @@ fn moe_down_q8_0_matches_cpu_and_is_row_count_invariant() {
                     "moe_down Q8_0 h={h} used={used} shared_mode={shared_mode} m={m} differs from m=1"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn wide_gemv_m5_to_m8_matches_m1_bit_for_bit() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(8192);
+    let (k, n, max_m) = (512usize, 128usize, 8usize);
+    let (_, tx_all) = bf16_input(&ctx, &mut rng, max_m * k);
+    for ty in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Bf16] {
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let mut single = Vec::new();
+        for row in 0..max_m {
+            let tx = tx_all.view(row * k, &[k]).unwrap();
+            let y = Tensor::zeros(&ctx, &[n], DType::F32).unwrap();
+            run(&ctx, |p| gemv_sets(&ctx, p, &tx, &[(&w, &y)], 1, k, None).unwrap());
+            single.extend_from_slice(y.raw_bytes());
+        }
+        for m in [5usize, 6, 7, 8] {
+            assert!(gemv_supports_wide(ty, k, n, m));
+            let tx = tx_all.view(0, &[m * k]).unwrap();
+            let y = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+            run(&ctx, |p| gemv_sets(&ctx, p, &tx, &[(&w, &y)], m, k, None).unwrap());
+            assert_eq!(
+                y.raw_bytes(),
+                &single[..m * n * 4],
+                "wide GEMV {ty:?} m={m} differs from m=1"
+            );
         }
     }
 }

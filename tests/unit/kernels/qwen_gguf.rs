@@ -4696,3 +4696,237 @@ fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
         );
     }
 }
+
+#[test]
+fn moe_kquant_and_iq4_xs_stream_match_cpu_across_row_counts() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9902_5120);
+
+    // 1. Streaming gate_up2 (Q4_K, Q5_K, IQ4_XS): odd F, m = 1 and m = 4,
+    //    k = 512 (single sb iteration) and k = 1024 (multi-iteration sb += 2).
+    for k in [512usize, 1024usize] {
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Iq4Xs] {
+            let (ff, experts, used) = (37usize, 5usize, 3usize);
+            let raw_g = random_blocks(&mut rng, ty, experts * ff * k);
+            let raw_u = random_blocks(&mut rng, ty, experts * ff * k);
+            let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, experts * ff).unwrap();
+            let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, experts * ff).unwrap();
+            let cg = decode(ty, &raw_g);
+            let cu = decode(ty, &raw_u);
+            let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 4 * k);
+            let sel: Vec<u32> = (0..4 * used).map(|i| ((i * 3 + 1) % experts) as u32).collect();
+            let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32).unwrap();
+
+            for m in [1usize, 4usize] {
+                let tx = tx_all.view(0, &[m * k]).unwrap();
+                let ts = tsel.view(0, &[m * used]).unwrap();
+                let out = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+                run(&ctx, |p| moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &ts, &out, m, used).unwrap());
+                let got = out.to_f32().unwrap();
+                let mut want = vec![0.0f32; m * used * ff];
+                for slot in 0..m * used {
+                    let row = slot / used;
+                    let e = sel[slot] as usize;
+                    let xr = &x_all[row * k..(row + 1) * k];
+                    for r in 0..ff {
+                        let off = (e * ff + r) * k;
+                        let g = round_bf16(dot(&cg[off..off + k], xr));
+                        let u = round_bf16(dot(&cu[off..off + k], xr));
+                        want[slot * ff + r] = round_bf16((g / (1.0 + (-g).exp())) * u);
+                    }
+                }
+                assert_close(&got, &want, 2e-2, 4e-2);
+            }
+        }
+    }
+
+    // 2. Streaming down2 (Q4_K, Q5_K): F = 512, odd H and odd/even used,
+    // with and without shared expert (F32 and BF16 gates), m = 1 and m = 4.
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+        for (h, used) in [(130usize, 7usize), (64usize, 8usize)] {
+            let (ff, experts) = (512usize, 6usize);
+            let raw_d = random_blocks(&mut rng, ty, experts * h * ff);
+            let wd = QWeight::from_bytes(&ctx, &raw_d, ty, ff, experts * h).unwrap();
+            let cd = decode(ty, &raw_d);
+            let (act_all, tact_all) = bf16_input(&ctx, &mut rng, 4 * used * ff);
+            let sel: Vec<u32> = (0..4 * used).map(|i| ((i * 5 + 2) % experts) as u32).collect();
+            let scores: Vec<f32> = (0..4 * used).map(|_| rng.gen_range(0.05..0.3)).collect();
+            let (sh_all, tsh_all) = bf16_input(&ctx, &mut rng, 4 * h);
+            let sg_f32: Vec<f32> = (0..4).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32).unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[4 * used]).unwrap();
+            let tsg_f32 = Tensor::from_f32(&ctx, &sg_f32, &[4]).unwrap();
+            let tsg_bf16 = Tensor::from_f32_as_bf16(&ctx, &sg_f32, &[4]).unwrap();
+
+            for (m, shared_mode) in [(1usize, 0u8), (4, 1), (4, 2)] {
+                let ta = tact_all.view(0, &[m * used * ff]).unwrap();
+                let ts = tsel.view(0, &[m * used]).unwrap();
+                let sc = tsc.view(0, &[m * used]).unwrap();
+                let sh_o = tsh_all.view(0, &[m * h]).unwrap();
+                let sh_g = match shared_mode {
+                    1 => Some(tsg_f32.view(0, &[m]).unwrap()),
+                    2 => Some(tsg_bf16.view(0, &[m]).unwrap()),
+                    _ => None,
+                };
+                let shared = sh_g.as_ref().map(|g| SharedAdd { out: &sh_o, gate: g });
+                let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+                run(&ctx, |p| moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &sc, shared, &out, m, used).unwrap());
+                let got = out.to_f32().unwrap();
+                let mut want = vec![0.0f32; m * h];
+                for row in 0..m {
+                    for r in 0..h {
+                        let mut acc = 0.0f32;
+                        for s in 0..used {
+                            let slot = row * used + s;
+                            let e = sel[slot] as usize;
+                            let off = (e * h + r) * ff;
+                            let a_off = slot * ff;
+                            acc += scores[slot] * round_bf16(dot(&cd[off..off + ff], &act_all[a_off..a_off + ff]));
+                        }
+                        if shared_mode > 0 {
+                            let gl = if shared_mode == 2 { round_bf16(sg_f32[row]) } else { sg_f32[row] };
+                            acc += (1.0 / (1.0 + (-gl).exp())) * sh_all[row * h + r];
+                        }
+                        want[row * h + r] = round_bf16(acc);
+                    }
+                }
+                assert_close(&got, &want, 2e-2, 4e-2);
+            }
+        }
+    }
+
+    // 3. Per-weight scale-before-product exact zero-weight cancellation for
+    //    Q4_K and Q5_K at k = 512 (`qg_moe_gate_up2_{q4_k,q5_k}`):
+    //    gate block has d = dm = 65504, sc0 = 1, m0 = 3, q = 3 -> w = 0 exactly.
+    //    With X[0] = 128, X[4] = 2^-17 and up = 1/128 at those columns, the
+    //    stored activation must be exact 0.0 (not nonzero from separated sums).
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+        let (k, ff) = (512usize, 1usize);
+        let blk_bytes = if ty == GgmlType::Q4K { 144usize } else { 176usize };
+        let q_off = if ty == GgmlType::Q4K { 16usize } else { 48usize };
+        let mut raw_g = vec![0u8; 2 * blk_bytes];
+        let mut raw_u = vec![0u8; 2 * blk_bytes];
+        let max_f16 = half::f16::from_f32(65504.0).to_le_bytes();
+        let inv128_f16 = half::f16::from_f32(1.0 / 128.0).to_le_bytes();
+        raw_g[0..2].copy_from_slice(&max_f16);
+        raw_g[2..4].copy_from_slice(&max_f16);
+        raw_g[4] = 1u8; // sc0 = 1
+        raw_g[8] = 3u8; // m0 = 3
+        raw_g[q_off..q_off + 32].fill(0x03u8); // low nibbles = 3 -> 65504*1*3 - 65504*3 = 0
+        raw_u[0..2].copy_from_slice(&inv128_f16);
+        raw_u[4] = 1u8;
+        raw_u[q_off..q_off + 32].fill(0x01u8); // w_up = 1/128
+        let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, ff).unwrap();
+        let mut x = vec![0.0f32; k];
+        x[0] = 128.0;
+        x[4] = 2.0f32.powi(-17);
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).unwrap();
+        let sel = [0u32];
+        let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[1], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[ff], DType::BF16).unwrap();
+        run(&ctx, |p| moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &out, 1, 1).unwrap());
+        let got = out.to_f32().unwrap()[0];
+        assert_eq!(got, 0.0, "{ty:?} zero-weight gate_up2 must return exact 0.0, got {got}");
+    }
+
+    // 4. Scale-before-product non-overflow and 0 * Inf -> NaN prevention at
+    //    k = 512 (`qg_moe_gate_up2_{iq4_xs,q4_k,q5_k}`):
+    //    - IQ4_XS: X[0] = 2^126, d = 2^-14, ls = 33 (dl = 2^-14), q[0] = 15 (113)
+    //      must stay finite (no pre-scale overflow); ls = 32 (dl = 0), q[0] = 0 (-127)
+    //      must return exact 0.0 (no 0 * -Inf = NaN).
+    //    - Q4_K / Q5_K: X[0..8] = 2^126, d = 2^-14, sc0 = 1, dm = 0, q[0] = 15/31
+    //      must stay finite; sc0 = 0, dm = 0 must return exact 0.0 (no NaN).
+    {
+        let (k, ff) = (512usize, 2usize);
+        let mut raw_g = vec![0u8; ff * 2 * 136];
+        let mut raw_u = vec![0u8; ff * 2 * 136];
+        let d_small = half::f16::from_f32(2.0f32.powi(-14)).to_le_bytes();
+        let d_one = half::f16::from_f32(1.0).to_le_bytes();
+        // Gate rows 0 & 1: all 8 sub-blocks default to ls = 32 (dl = 0.0 via
+        // scales_h = 0xaaaa), except sub-block 1 (ls = 33 -> dl = 1.0) picking
+        // X[32] = 1.0 with code 8 (+1.0). Sub-block 0 exercises 0 * Inf = 0 on X[0]=2^126.
+        for r in 0..ff {
+            let gb = r * 2 * 136;
+            raw_g[gb..gb + 2].copy_from_slice(&d_one);
+            raw_g[gb + 2..gb + 4].copy_from_slice(&0xaaaau16.to_le_bytes());
+            raw_g[gb + 4] = 0x10u8; // ib0 low4 = 0 (ls=32), ib1 low4 = 1 (ls=33)
+            raw_g[gb + 8] = 0x00u8; // ib0 q[0] = 0 (-127) with dl = 0.0
+            raw_g[gb + 8 + 16] = 0x08u8; // ib1 q[0] (k=32) = 8 (+1.0) -> gate = 1.0
+        }
+        // Up row 0: ib0 d = 2^-14, ls = 33 (dl = 2^-14), q[0] = 15 (+113) -> up = 113 * 2^112 (finite!).
+        // All other sub-blocks have ls = 32 (dl = 0.0).
+        let ub0 = 0;
+        raw_u[ub0..ub0 + 2].copy_from_slice(&d_small);
+        raw_u[ub0 + 2..ub0 + 4].copy_from_slice(&0xaaaau16.to_le_bytes());
+        raw_u[ub0 + 4] = 0x01u8; // ib0 ls = 33
+        raw_u[ub0 + 8] = 0x0fu8; // q[0] = 15 (+113)
+        // Up row 1: all sub-blocks ls = 32 (dl = 0.0), q[0] = 0 (-127) -> exact 0.0 (no NaN!).
+        let ub1 = 2 * 136;
+        raw_u[ub1..ub1 + 2].copy_from_slice(&d_small);
+        raw_u[ub1 + 2..ub1 + 4].copy_from_slice(&0xaaaau16.to_le_bytes());
+        raw_u[ub1 + 4] = 0x00u8;
+        raw_u[ub1 + 8] = 0x00u8;
+        let wg = QWeight::from_bytes(&ctx, &raw_g, GgmlType::Iq4Xs, k, ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, GgmlType::Iq4Xs, k, ff).unwrap();
+        let mut x = vec![0.0f32; k];
+        x[0] = 2.0f32.powi(126);
+        x[32] = 1.0;
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).unwrap();
+        let sel = [0u32];
+        let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[1], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[ff], DType::BF16).unwrap();
+        run(&ctx, |p| moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &out, 1, 1).unwrap());
+        let got = out.to_f32().unwrap();
+        let expect0 = round_bf16((1.0 / (1.0 + (-1.0f32).exp())) * (113.0 * 2.0f32.powi(112)));
+        assert!(got[0].is_finite() && (got[0] - expect0).abs() <= expect0 * 0.02,
+            "IQ4_XS k=512 scale-before-product overflow: got[0]={:e}, expect={expect0:e}", got[0]);
+        assert_eq!(got[1], 0.0, "IQ4_XS k=512 dl=0 must return 0.0 (not NaN), got {}", got[1]);
+    }
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+        let (k, ff) = (512usize, 2usize);
+        let blk_bytes = if ty == GgmlType::Q4K { 144usize } else { 176usize };
+        let q_off = if ty == GgmlType::Q4K { 16usize } else { 48usize };
+        let mut raw_g = vec![0u8; ff * 2 * blk_bytes];
+        let mut raw_u = vec![0u8; ff * 2 * blk_bytes];
+        let d_one = half::f16::from_f32(1.0).to_le_bytes();
+        let d_small = half::f16::from_f32(2.0f32.powi(-14)).to_le_bytes();
+        // Gate rows 0 & 1: sub-block 0 has sc0 = 0, m0 = 0 (zero weights on X[0..8] = 2^126!),
+        // sub-block 1 (k=32..63) has sc1 = 1, q[32] = 1 -> gate = 1.0 on X[32] = 1.0.
+        for r in 0..ff {
+            let gb = r * 2 * blk_bytes;
+            raw_g[gb..gb + 2].copy_from_slice(&d_one);
+            raw_g[gb + 5] = 1u8; // sc1 = 1 (sub-block 1 = high nibbles of qs[0..32])
+            raw_g[gb + q_off] = 0x10u8; // high nibble at index 0 (k=32) = 1 -> gate = 1.0
+        }
+        // Up row 0: d = 2^-14, sc0 = 1, dm = 0, q[0] = 15 (Q4K) or 31 (Q5K) -> finite 15/31 * 2^112.
+        raw_u[0..2].copy_from_slice(&d_small);
+        raw_u[4] = 1u8; // sc0 = 1
+        raw_u[q_off] = 0x0fu8; // low nibble = 15
+        if ty == GgmlType::Q5K {
+            raw_u[16] = 0x01u8; // high bit 0 for k=0 -> q[0] = 31
+        }
+        // Up row 1: d = 2^-14, sc0 = 0, dm = 0 with 8 lanes of X = 2^126 -> exact 0.0 (no NaN!).
+        let ub1 = 2 * blk_bytes;
+        raw_u[ub1..ub1 + 2].copy_from_slice(&d_small);
+        raw_u[ub1 + q_off..ub1 + q_off + 8].fill(0x0fu8);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, ff).unwrap();
+        let mut x = vec![0.0f32; k];
+        for i in 0..8 {
+            x[i] = 2.0f32.powi(126);
+        }
+        x[32] = 1.0;
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).unwrap();
+        let sel = [0u32];
+        let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[1], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[ff], DType::BF16).unwrap();
+        run(&ctx, |p| moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &out, 1, 1).unwrap());
+        let got = out.to_f32().unwrap();
+        let q0 = if ty == GgmlType::Q4K { 15.0f32 } else { 31.0f32 };
+        let expect0 = round_bf16((1.0 / (1.0 + (-1.0f32).exp())) * (q0 * 2.0f32.powi(112)));
+        assert!(got[0].is_finite() && (got[0] - expect0).abs() <= expect0 * 0.02,
+            "{ty:?} k=512 scale-before-product overflow: got[0]={:e}, expect={expect0:e}", got[0]);
+        assert_eq!(got[1], 0.0, "{ty:?} k=512 sc=0 must return 0.0 (not NaN), got {}", got[1]);
+    }
+}

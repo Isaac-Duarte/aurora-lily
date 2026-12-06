@@ -1368,6 +1368,186 @@ pub fn attention_mu(
     )
 }
 
+/// Prompt-run FlashAttention on GPUs with subgroup 8x8x8 FP16 cooperative matrices
+/// (`inkling2_attn_m8` / `inkling2_attn_m8_rel_f32`, `head_dim = 128`).
+/// Requires `!ctx.matrix_units() && ctx.matrix8_f16() && ctx.max_workgroup_invocations() >= 128`
+/// and `(!is_swa || slots >= 64)`.
+#[allow(clippy::too_many_arguments)]
+fn attention_m8_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    rel_table: &Tensor,
+    sinks: &Tensor,
+    out: &Tensor,
+    gate: Option<&Tensor>,
+    q_clip: Option<&Tensor>,
+    rel_fused: Option<(&Tensor, &QWeight, Option<&Tensor>, f32)>,
+    rows: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    pos0: usize,
+    slots: usize,
+    is_swa: bool,
+    window: usize,
+    extent: usize,
+    qk_clip: f32,
+    log_floor: usize,
+    log_alpha: f32,
+) -> Result<()> {
+    ensure!(
+        !ctx.matrix_units() && ctx.matrix8_f16() && ctx.max_workgroup_invocations() >= 128,
+        "inkling2_attn_m8 requires 8x8x8 FP16 cooperative matrices and >= 128 workgroup invocations"
+    );
+    ensure!(!is_swa || slots >= 64, "inkling2_attn_m8 requires slots >= 64 for SWA");
+    ensure!(n_head.is_multiple_of(n_head_kv), "inkling2_attn_m8 H={n_head} kvh={n_head_kv}");
+    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused {
+        Some((rp, rb, rc, thr)) => {
+            ensure!(
+                rb.ty == GgmlType::F32,
+                "attention_m8 fused rel_bias requires F32, got {:?}",
+                rb.ty
+            );
+            (
+                "inkling2_attn_m8_rel_f32",
+                rp,
+                &rb.t,
+                rc.unwrap_or(rp),
+                0u32,
+                if rc.is_some() { thr } else { 0.0 },
+            )
+        }
+        None => ("inkling2_attn_m8", rel_table, rel_table, rel_table, 3u32, 0.0f32),
+    };
+    let g = n_head / n_head_kv;
+    let p = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            q.binding(),
+            k_cache.binding(),
+            v_cache.binding(),
+            rel_table.binding(),
+            sinks.binding(),
+            out.binding(),
+            gate.unwrap_or(out).binding(),
+            q_clip.unwrap_or(q).binding(),
+            r_proj.binding(),
+            rel_bias_t.binding(),
+            rel_clip_t.binding(),
+        ],
+        &[
+            &u32_bytes(n_head),
+            &u32_bytes(n_head_kv),
+            &u32_bytes(pos0),
+            &u32_bytes(slots),
+            &u32_bytes(usize::from(is_swa)),
+            &u32_bytes(window),
+            &u32_bytes(extent),
+            &u32_bytes(rows),
+            &u32_bytes(usize::from(gate.is_some())),
+            &u32_bytes(usize::from(q_clip.is_some())),
+            &f32_bytes(qk_clip),
+            &u32_bytes(log_floor),
+            &f32_bytes(log_alpha),
+            &u32_bytes(rel_ty as usize),
+            &f32_bytes(rel_clip_thr),
+            &u32_bytes(usize::from(out.dtype() == DType::BF16)),
+        ],
+        Grid::Threadgroups {
+            groups: ((rows * g).div_ceil(16), n_head_kv, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    rel_table: &Tensor,
+    sinks: &Tensor,
+    out: &Tensor,
+    gate: Option<&Tensor>,
+    q_clip: Option<&Tensor>,
+    rows: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    pos0: usize,
+    slots: usize,
+    is_swa: bool,
+    window: usize,
+    extent: usize,
+    qk_clip: f32,
+    log_floor: usize,
+    log_alpha: f32,
+) -> Result<()> {
+    attention_m8_inner(
+        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None, rows, n_head,
+        n_head_kv, pos0, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+    )
+}
+
+/// [`attention_m8`] with fused `D == 16` F32 relative-position bias (`r_proj`, `rel_bias`,
+/// optional `rel_clip`). Skips materialising `rel_table` in device memory.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_m8_rel(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    r_proj: &Tensor,
+    rel_bias: &QWeight,
+    rel_clip: Option<&Tensor>,
+    sinks: &Tensor,
+    out: &Tensor,
+    gate: Option<&Tensor>,
+    q_clip: Option<&Tensor>,
+    rows: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    pos0: usize,
+    slots: usize,
+    is_swa: bool,
+    window: usize,
+    extent: usize,
+    qk_clip: f32,
+    rel_clip_thr: f32,
+    log_floor: usize,
+    log_alpha: f32,
+) -> Result<()> {
+    attention_m8_inner(
+        ctx,
+        pass,
+        q,
+        k_cache,
+        v_cache,
+        r_proj,
+        sinks,
+        out,
+        gate,
+        q_clip,
+        Some((r_proj, rel_bias, rel_clip, rel_clip_thr)),
+        rows,
+        n_head,
+        n_head_kv,
+        pos0,
+        slots,
+        is_swa,
+        window,
+        extent,
+        qk_clip,
+        log_floor,
+        log_alpha,
+    )
+}
+
 fn moe_gemm_gu_name(ty: GgmlType, r128: bool) -> Result<&'static str> {
     Ok(match (ty, r128) {
         (GgmlType::Q8_0, false) => "inkling2_gemm_moe_gu_situ_q8_0",

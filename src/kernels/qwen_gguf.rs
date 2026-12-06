@@ -1177,33 +1177,6 @@ fn sgemm_moe_down_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
-fn sgemm_moe_gate_up_m8b_name(ty: GgmlType) -> Option<&'static str> {
-    Some(match ty {
-        GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl_m8b",
-        GgmlType::Iq4Xs => "qg_sgemm_moe_gate_up_iq4_xs_m8b",
-        GgmlType::Q4K => "qg_sgemm_moe_gate_up_q4_k_m8b",
-        GgmlType::Q5K => "qg_sgemm_moe_gate_up_q5_k_m8b",
-        GgmlType::Q6K => "qg_sgemm_moe_gate_up_q6_k_m8b",
-        GgmlType::Q8_0 => "qg_sgemm_moe_gate_up_q8_0_m8b",
-        GgmlType::Bf16 => "qg_sgemm_moe_gate_up_bf16_m8b",
-        _ => return None,
-    })
-}
-
-fn sgemm_moe_down_m8b_name(ty: GgmlType) -> Option<&'static str> {
-    Some(match ty {
-        GgmlType::Iq4Nl => "qg_sgemm_moe_down_iq4_nl_m8b",
-        GgmlType::Iq4Xs => "qg_sgemm_moe_down_iq4_xs_m8b",
-        GgmlType::Q4K => "qg_sgemm_moe_down_q4_k_m8b",
-        GgmlType::Q5K => "qg_sgemm_moe_down_q5_k_m8b",
-        GgmlType::Q6K => "qg_sgemm_moe_down_q6_k_m8b",
-        GgmlType::Q8_0 => "qg_sgemm_moe_down_q8_0_m8b",
-        GgmlType::Mxfp4 => "qg_sgemm_moe_down_mxfp4_m8b",
-        GgmlType::Bf16 => "qg_sgemm_moe_down_bf16_m8b",
-        _ => return None,
-    })
-}
-
 fn sgemm_moe_gate_up_m8_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
         GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl_m8",
@@ -1312,18 +1285,10 @@ pub fn moe_grouped_sgemm_routed(
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
-    let can_m8_base = !ctx.matrix_units() && ctx.max_workgroup_invocations() >= 256;
-    let can_m8b_gu = can_m8_base
-        && ctx.matrix8_bf16()
-        && ctx.matrix8_f16()
-        && x.binding().1.is_multiple_of(4)
-        && gate.t.binding().1.is_multiple_of(4)
-        && up.t.binding().1.is_multiple_of(4);
-    let can_m8_f16 = can_m8_base && ctx.matrix8_f16();
-    let gu_name = can_m8b_gu
-        .then(|| sgemm_moe_gate_up_m8b_name(gate.ty))
+    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
+    let gu_name = can_m8
+        .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
         .flatten()
-        .or_else(|| can_m8_f16.then(|| sgemm_moe_gate_up_m8_name(gate.ty)).flatten())
         .or_else(|| sgemm_moe_gate_up_name(gate.ty))
         .ok_or_else(|| {
             anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
@@ -1385,15 +1350,9 @@ pub fn moe_grouped_sgemm_routed(
         },
     )?;
     pass.memory_barrier()?;
-    let can_m8b_down = can_m8_base
-        && ctx.matrix8_bf16()
-        && ctx.matrix8_f16()
-        && sc.act.binding().1.is_multiple_of(4)
-        && down.t.binding().1.is_multiple_of(4);
-    let down_name = can_m8b_down
-        .then(|| sgemm_moe_down_m8b_name(down.ty))
+    let down_name = can_m8
+        .then(|| sgemm_moe_down_m8_name(down.ty))
         .flatten()
-        .or_else(|| can_m8_f16.then(|| sgemm_moe_down_m8_name(down.ty)).flatten())
         .or_else(|| sgemm_moe_down_name(down.ty))
         .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
     let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;

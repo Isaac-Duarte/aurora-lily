@@ -2022,6 +2022,232 @@ fn sgemm_part_small_odd_k_tail_matches_cpu() {
 }
 
 #[test]
+fn sgemm_part_bf16_m8_range_fallback_preserves_bf16_range() {
+    let ctx = ctx();
+    // Covers both wide (ceil(512/128)*ceil(256/64) = 16 >= 16) and small
+    // (ceil(32/128)*ceil(16/64) = 1 < 16, K >= 256) BF16 m8 paths.
+    for (m, n, k) in [(256usize, 512usize, 64usize), (16usize, 32usize, 256usize)] {
+        // Overflow beyond FP16 max (65504): W = 131072.0, X = 0.25 -> dot = 131072 * 0.25 * k.
+        let w_hi: Vec<u8> = (0..n * k)
+            .flat_map(|_| half::bf16::from_f32(131072.0).to_le_bytes())
+            .collect();
+        let w = QWeight::from_bytes(&ctx, &w_hi, GgmlType::Bf16, k, n).unwrap();
+        let x = vec![0.25f32; m * k];
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, k]).unwrap();
+        let y = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w, &y, m, k, n, 0).unwrap());
+        let got = y.to_f32().unwrap();
+        let expect = 131072.0f32 * 0.25f32 * k as f32;
+        assert!(
+            got.iter().all(|&v| v == expect),
+            "BF16 overflow fallback mismatch ({m}x{n}x{k}): got[0]={}, expect={expect}",
+            got[0]
+        );
+
+        // Uniformly subnormal-in-FP16 weights: W = 1e-20, X = 1.0 -> must not flush to 0.
+        let w_val = half::bf16::from_f32(1e-20f32).to_f32();
+        let w_lo: Vec<u8> = (0..n * k)
+            .flat_map(|_| half::bf16::from_f32(w_val).to_le_bytes())
+            .collect();
+        let w_sub = QWeight::from_bytes(&ctx, &w_lo, GgmlType::Bf16, k, n).unwrap();
+        let x1 = vec![1.0f32; m * k];
+        let tx1 = Tensor::from_f32_as_bf16(&ctx, &x1, &[m, k]).unwrap();
+        let y_sub = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx1, &w_sub, &y_sub, m, k, n, 0).unwrap());
+        let got_sub = y_sub.to_f32().unwrap();
+        let expect_sub = w_val * k as f32;
+        assert!(
+            got_sub.iter().all(|&v| (v - expect_sub).abs() <= expect_sub * 1e-2),
+            "BF16 subnormal fallback mismatch ({m}x{n}x{k}): got[0]={:e}, expect={expect_sub:e}",
+            got_sub[0]
+        );
+
+        // Mixed-range BF16 columns (row 0 = 2^-32, row 1 = 1.0): native BF16
+        // must preserve row 0 without flushing to zero.
+        let w_tiny = 2.0f32.powi(-32);
+        let mut w_mix = Vec::with_capacity(n * k * 2);
+        for row in 0..n {
+            let v = if row == 0 { w_tiny } else { 1.0f32 };
+            let bytes = half::bf16::from_f32(v).to_le_bytes();
+            for _ in 0..k {
+                w_mix.extend_from_slice(&bytes);
+            }
+        }
+        let w_m = QWeight::from_bytes(&ctx, &w_mix, GgmlType::Bf16, k, n).unwrap();
+        let y_m = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx1, &w_m, &y_m, m, k, n, 0).unwrap());
+        let got_m = y_m.to_f32().unwrap();
+        let expect_row0 = w_tiny * k as f32;
+        for r in 0..m {
+            assert_eq!(got_m[r * n], expect_row0, "mixed-range col 0 flushed at r={r}");
+            assert_eq!(got_m[r * n + 1], k as f32, "mixed-range col 1 mismatch at r={r}");
+        }
+
+        // Quantized Q8_0 with mixed-range BF16 activations (row 0 = 2^-25,
+        // row 1 = 1.0) must trigger exact F32 replay and preserve row 0.
+        let mut q8_bytes = Vec::with_capacity(n * (k / 32) * 34);
+        let one_f16 = half::f16::from_f32(1.0).to_le_bytes();
+        for _ in 0..n * (k / 32) {
+            q8_bytes.extend_from_slice(&one_f16);
+            q8_bytes.extend_from_slice(&[1u8; 32]);
+        }
+        let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
+        let x_tiny = 2.0f32.powi(-25);
+        let mut x_mix = vec![1.0f32; m * k];
+        for j in 0..k {
+            x_mix[j] = x_tiny;
+        }
+        let tx_mix = Tensor::from_f32_as_bf16(&ctx, &x_mix, &[m, k]).unwrap();
+        let y_q8 = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx_mix, &w_q8, &y_q8, m, k, n, 0).unwrap());
+        let got_q8 = y_q8.to_f32().unwrap();
+        let expect_q8_r0 = x_tiny * k as f32;
+        assert!(
+            (got_q8[0] - expect_q8_r0).abs() <= expect_q8_r0 * 1e-2,
+            "Q8_0 sub-FP16 X fallback mismatch ({m}x{n}x{k}): got={:e}, expect={expect_q8_r0:e}",
+            got_q8[0]
+        );
+        assert_eq!(got_q8[n], k as f32, "Q8_0 row 1 mismatch ({m}x{n}x{k})");
+    }
+
+    // Isolated within-row mixed-range BF16 activations (ZERO uniformly-small rows
+    // in the tile, isolating the selective per-output FP32 readback path) against
+    // unit-scale Q8_0 weights across both wide (256x512x256) and small (16x32x256)
+    // dispatch shapes, testing BOTH native BF16 `_m8` and FP16 `_f16_m8`:
+    //   - r % 4 == 0: [1.0, 2^-32, 0, ...]            -> exact 2^-32 (FTZ underflow)
+    //   - r % 4 == 1: [1.0, 1.5 * 2^-24, 0, ...]      -> exact 1.5 * 2^-24 (subnormal loss)
+    //   - r % 4 == 2: [1.0, 1.25 * 2^-23, 0, ...]     -> exact 1.25 * 2^-23 (0x1.4p-23)
+    //   - r % 4 == 3: [1.0, 1.25 * 2^-16, 0, ...]     -> exact 1.25 * 2^-16 ([2^-17, 2^-14))
+    //   - Normal-range weight row [1, 0, 0, ...] in col 1 stays exact (1.0).
+    for (m, n, k) in [(256usize, 512usize, 256usize), (16usize, 32usize, 256usize)] {
+        let blocks = k / 32;
+        let one_f16 = half::f16::from_f32(1.0).to_le_bytes();
+        let mut q8_bytes = vec![0u8; n * blocks * 34];
+        for row in 0..n {
+            let base = row * blocks * 34;
+            q8_bytes[base..base + 2].copy_from_slice(&one_f16);
+            if row == 1 {
+                q8_bytes[base + 2] = 1u8;
+            } else {
+                q8_bytes[base + 3] = 1u8;
+            }
+        }
+        let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
+        let tinies: [f32; 4] = [
+            2.0f32.powi(-32),
+            1.5f32 * 2.0f32.powi(-24),
+            1.25f32 * 2.0f32.powi(-23),
+            1.25f32 * 2.0f32.powi(-16),
+        ];
+        let mut x_vals = vec![0.0f32; m * k];
+        for r in 0..m {
+            x_vals[r * k] = 1.0;
+            x_vals[r * k + 1] = tinies[r % tinies.len()];
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m, k]).unwrap();
+        for use_f16 in [false, true] {
+            if use_f16 && (!ctx.matrix8_f16() || ctx.max_workgroup_invocations() < 256) {
+                continue;
+            }
+            let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                if use_f16 {
+                    sgemm_part_m8_f16(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap();
+                } else {
+                    sgemm_part(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap();
+                }
+            });
+            let got = ty.to_f32().unwrap();
+            for r in 0..m {
+                let want_c0 = tinies[r % tinies.len()];
+                assert_eq!(
+                    got[r * n], want_c0,
+                    "Q8_0 isolated mixed-range (f16={use_f16}) col 0 ({m}x{n}x{k}) r={r}: got={:e}, want={want_c0:e}",
+                    got[r * n]
+                );
+                assert_eq!(
+                    got[r * n + 1], 1.0,
+                    "Q8_0 isolated mixed-range (f16={use_f16}) col 1 ({m}x{n}x{k}) r={r}"
+                );
+            }
+        }
+    }
+    // Standalone uniformly-small tile filled exclusively with 1.25 * 2^-23
+    // (0x1.4p-23) against a single unit-scale Q8_0 weight of 1 across both wide
+    // and small shapes, for both native BF16 `_m8` and FP16 `_f16_m8`.
+    for (m, n, k) in [(256usize, 512usize, 256usize), (16usize, 32usize, 256usize)] {
+        let blocks = k / 32;
+        let one_f16 = half::f16::from_f32(1.0).to_le_bytes();
+        let mut q8_bytes = vec![0u8; n * blocks * 34];
+        for row in 0..n {
+            let base = row * blocks * 34;
+            q8_bytes[base..base + 2].copy_from_slice(&one_f16);
+            q8_bytes[base + 2] = 1u8;
+        }
+        let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
+        let tiny = 1.25f32 * 2.0f32.powi(-23);
+        let x_vals = vec![tiny; m * k];
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m, k]).unwrap();
+        for use_f16 in [false, true] {
+            if use_f16 && (!ctx.matrix8_f16() || ctx.max_workgroup_invocations() < 256) {
+                continue;
+            }
+            let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                if use_f16 {
+                    sgemm_part_m8_f16(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap();
+                } else {
+                    sgemm_part(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap();
+                }
+            });
+            let got = ty.to_f32().unwrap();
+            for (i, &v) in got.iter().enumerate() {
+                assert_eq!(
+                    v, tiny,
+                    "Q8_0 uniformly-small 0x1.4p-23 (f16={use_f16}) ({m}x{n}x{k}) at {i}: got={v:e}, want={tiny:e}"
+                );
+            }
+        }
+    }
+    // Exercise all 5 quantized `_f16_m8` types (wide + small) against CPU reference.
+    if ctx.matrix8_f16() && ctx.max_workgroup_invocations() >= 256 {
+        let mut rng = StdRng::seed_from_u64(0x97_f16);
+        for ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl] {
+            for (m, n, k) in [(256usize, 512usize, 256usize), (16usize, 32usize, 256usize)] {
+                let raw = random_blocks(&mut rng, ty, n * k);
+                let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+                let cw = decode(ty, &raw);
+                let (x_vals, tx) = bf16_input(&ctx, &mut rng, m * k);
+                let out = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+                run(&ctx, |p| sgemm_part_m8_f16(&ctx, p, &tx, &w, &out, m, k, n, 0).unwrap());
+                let got = out.to_f32().unwrap();
+                let mut want = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        want[r * n + c] = dot(&cw[c * k..(c + 1) * k], &x_vals[r * k..(r + 1) * k]);
+                    }
+                }
+                let rms = (got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / got.len() as f64)
+                    .sqrt();
+                let out_rms = (want.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                    / want.len() as f64)
+                    .sqrt();
+                assert!(
+                    rms <= 2e-3 * out_rms.max(1e-6),
+                    "sgemm_f16_m8 {ty:?} {m}x{n}x{k}: rms {rms} of {out_rms}"
+                );
+                assert_close(&got, &want, 0.03 * out_rms as f32 + 1e-3, 1.5e-2);
+            }
+        }
+    }
+}
+
+#[test]
 fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(7132);

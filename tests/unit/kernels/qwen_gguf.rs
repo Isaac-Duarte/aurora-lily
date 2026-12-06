@@ -4585,3 +4585,99 @@ fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
         );
     }
 }
+
+#[test]
+fn moe_kquant_and_iq4_xs_stream_match_cpu_across_row_counts() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9902_5120);
+
+    // 1. Streaming gate_up2 (Q4_K, Q5_K, IQ4_XS): odd F, m = 1 and m = 4.
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Iq4Xs] {
+        let (k, ff, experts, used) = (512usize, 37usize, 5usize, 3usize);
+        let raw_g = random_blocks(&mut rng, ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, ty, experts * ff * k);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, experts * ff).unwrap();
+        let cg = decode(ty, &raw_g);
+        let cu = decode(ty, &raw_u);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 4 * k);
+        let sel: Vec<u32> = (0..4 * used).map(|i| ((i * 3 + 1) % experts) as u32).collect();
+        let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32).unwrap();
+
+        for m in [1usize, 4usize] {
+            let tx = tx_all.view(0, &[m * k]).unwrap();
+            let ts = tsel.view(0, &[m * used]).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+            run(&ctx, |p| moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &ts, &out, m, used).unwrap());
+            let got = out.to_f32().unwrap();
+            let mut want = vec![0.0f32; m * used * ff];
+            for slot in 0..m * used {
+                let row = slot / used;
+                let e = sel[slot] as usize;
+                let xr = &x_all[row * k..(row + 1) * k];
+                for r in 0..ff {
+                    let off = (e * ff + r) * k;
+                    let g = round_bf16(dot(&cg[off..off + k], xr));
+                    let u = round_bf16(dot(&cu[off..off + k], xr));
+                    want[slot * ff + r] = round_bf16((g / (1.0 + (-g).exp())) * u);
+                }
+            }
+            assert_close(&got, &want, 2e-2, 4e-2);
+        }
+    }
+
+    // 2. Streaming down2 (Q4_K, Q5_K): F = 512, odd H and odd/even used,
+    // with and without shared expert (F32 and BF16 gates), m = 1 and m = 4.
+    for ty in [GgmlType::Q4K, GgmlType::Q5K] {
+        for (h, used) in [(130usize, 7usize), (64usize, 8usize)] {
+            let (ff, experts) = (512usize, 6usize);
+            let raw_d = random_blocks(&mut rng, ty, experts * h * ff);
+            let wd = QWeight::from_bytes(&ctx, &raw_d, ty, ff, experts * h).unwrap();
+            let cd = decode(ty, &raw_d);
+            let (act_all, tact_all) = bf16_input(&ctx, &mut rng, 4 * used * ff);
+            let sel: Vec<u32> = (0..4 * used).map(|i| ((i * 5 + 2) % experts) as u32).collect();
+            let scores: Vec<f32> = (0..4 * used).map(|_| rng.gen_range(0.05..0.3)).collect();
+            let (sh_all, tsh_all) = bf16_input(&ctx, &mut rng, 4 * h);
+            let sg_f32: Vec<f32> = (0..4).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32).unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[4 * used]).unwrap();
+            let tsg_f32 = Tensor::from_f32(&ctx, &sg_f32, &[4]).unwrap();
+            let tsg_bf16 = Tensor::from_f32_as_bf16(&ctx, &sg_f32, &[4]).unwrap();
+
+            for (m, shared_mode) in [(1usize, 0u8), (4, 1), (4, 2)] {
+                let ta = tact_all.view(0, &[m * used * ff]).unwrap();
+                let ts = tsel.view(0, &[m * used]).unwrap();
+                let sc = tsc.view(0, &[m * used]).unwrap();
+                let sh_o = tsh_all.view(0, &[m * h]).unwrap();
+                let sh_g = match shared_mode {
+                    1 => Some(tsg_f32.view(0, &[m]).unwrap()),
+                    2 => Some(tsg_bf16.view(0, &[m]).unwrap()),
+                    _ => None,
+                };
+                let shared = sh_g.as_ref().map(|g| SharedAdd { out: &sh_o, gate: g });
+                let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+                run(&ctx, |p| moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &sc, shared, &out, m, used).unwrap());
+                let got = out.to_f32().unwrap();
+                let mut want = vec![0.0f32; m * h];
+                for row in 0..m {
+                    for r in 0..h {
+                        let mut acc = 0.0f32;
+                        for s in 0..used {
+                            let slot = row * used + s;
+                            let e = sel[slot] as usize;
+                            let off = (e * h + r) * ff;
+                            let a_off = slot * ff;
+                            acc += scores[slot] * round_bf16(dot(&cd[off..off + ff], &act_all[a_off..a_off + ff]));
+                        }
+                        if shared_mode > 0 {
+                            let gl = if shared_mode == 2 { round_bf16(sg_f32[row]) } else { sg_f32[row] };
+                            acc += (1.0 / (1.0 + (-gl).exp())) * sh_all[row * h + r];
+                        }
+                        want[row * h + r] = round_bf16(acc);
+                    }
+                }
+                assert_close(&got, &want, 2e-2, 4e-2);
+            }
+        }
+    }
+}

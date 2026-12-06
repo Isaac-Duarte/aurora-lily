@@ -97,11 +97,13 @@ float qg_dot_iq4_xs(uint64_t row, uint t, in vec4 xv[8]) {
         const vec2 a1 = unpackHalf2x16(qg_iq4_lut[(word >> 8u) & 255u]);
         const vec2 a2 = unpackHalf2x16(qg_iq4_lut[(word >> 16u) & 255u]);
         const vec2 a3 = unpackHalf2x16(qg_iq4_lut[word >> 24u]);
-        s0 = fma(vec4(a0.x, a1.x, a2.x, a3.x), xv[g], s0);
-        s1 = fma(vec4(a0.y, a1.y, a2.y, a3.y), xv[g + 4u], s1);
+        precise vec4 w0 = vec4(a0.x, a1.x, a2.x, a3.x) * dl;
+        precise vec4 w1 = vec4(a0.y, a1.y, a2.y, a3.y) * dl;
+        s0 = fma(w0, xv[g], s0);
+        s1 = fma(w1, xv[g + 4u], s1);
     }
     const vec4 st = s0 + s1;
-    return dl * ((st.x + st.y) + (st.z + st.w));
+    return (st.x + st.y) + (st.z + st.w);
 #else
     float acc = 0.0;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
@@ -138,8 +140,8 @@ float qg_dot_iq4_nl(uint64_t row, uint t, in vec4 xv[8]) {
 
 // Streaming U32x4 Q4_K / Q5_K superblock dot helpers for MoE decode (8 lanes
 // per 256-element superblock: pg = 0..3, h = 0..1 -> 16 low + 16 high elems).
-// Factors d_sc and dm_mn out of the 16-element loop (zero float w[32] array,
-// zero StorageBuffer8BitAccess, zero Float16 capability).
+// Applies per-weight scale and min before multiplying by X (zero float w[32]
+// array, zero StorageBuffer8BitAccess, zero Float16 capability).
 #if defined(KERNEL_qg_moe_down2_q4_k) || defined(KERNEL_qg_moe_down2_q5_k) || \
     defined(KERNEL_qg_moe_gate_up2_q4_k) || defined(KERNEL_qg_moe_gate_up2_q5_k)
 vec4 qg_bf16_v4(uvec2 p) {
@@ -152,7 +154,7 @@ vec4 qg_bf16_v4(uvec2 p) {
 }
 float qg_sum4(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
 
-float qg_dot_q4k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4], float sum_xl, float sum_xh) {
+float qg_dot_q4k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4]) {
     const uvec4 hd = U32x4(b).v[0];
     const uvec4 qs = U32x4(b + 16u + 32u * pg + 16u * h).v[0];
     const uint ssh = 16u * (pg & 1u);
@@ -161,20 +163,22 @@ float qg_dot_q4k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4],
     const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
     const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
     const float d = glm53_h2f(hd.x & 0xffffu), dm = glm53_h2f(hd.x >> 16u);
-    const float d_sc0 = d * float(scales & 63u), dm_mn0 = dm * float(mins & 63u);
-    const float d_sc1 = d * float(scales >> 8u), dm_mn1 = dm * float(mins >> 8u);
-    vec4 ql_x = vec4(0.0), qh_x = vec4(0.0);
+    const vec4 d_sc0 = vec4(d * float(scales & 63u)), dm_mn0 = vec4(-(dm * float(mins & 63u)));
+    const vec4 d_sc1 = vec4(d * float(scales >> 8u)), dm_mn1 = vec4(-(dm * float(mins >> 8u)));
+    vec4 acc_v = vec4(0.0);
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
         const uint w = qs[k];
         const vec4 ql = vec4(float(w & 15u), float((w >> 8u) & 15u), float((w >> 16u) & 15u), float((w >> 24u) & 15u));
         const vec4 qh = vec4(float((w >> 4u) & 15u), float((w >> 12u) & 15u), float((w >> 20u) & 15u), float(w >> 28u));
-        ql_x = fma(ql, xl[k], ql_x);
-        qh_x = fma(qh, xh[k], qh_x);
+        precise vec4 wl = fma(d_sc0, ql, dm_mn0);
+        precise vec4 wh = fma(d_sc1, qh, dm_mn1);
+        acc_v = fma(wl, xl[k], acc_v);
+        acc_v = fma(wh, xh[k], acc_v);
     }
-    return fma(d_sc0, qg_sum4(ql_x), fma(-dm_mn0, sum_xl, fma(d_sc1, qg_sum4(qh_x), -dm_mn1 * sum_xh)));
+    return qg_sum4(acc_v);
 }
 
-float qg_dot_q5k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4], float sum_xl, float sum_xh) {
+float qg_dot_q5k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4]) {
     const uvec4 hd = U32x4(b).v[0];
     const uvec4 hb = U32x4(b + 16u + 16u * h).v[0] >> (2u * pg);
     const uvec4 qs = U32x4(b + 48u + 32u * pg + 16u * h).v[0];
@@ -186,17 +190,19 @@ float qg_dot_q5k_half(uint64_t b, uint pg, uint h, in vec4 xl[4], in vec4 xh[4],
     const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
     const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
     const float d = glm53_h2f(hd.x & 0xffffu), dm = glm53_h2f(hd.x >> 16u);
-    const float d_sc0 = d * float(scales & 63u), dm_mn0 = dm * float(mins & 63u);
-    const float d_sc1 = d * float(scales >> 8u), dm_mn1 = dm * float(mins >> 8u);
-    vec4 ql_x = vec4(0.0), qh_x = vec4(0.0);
+    const vec4 d_sc0 = vec4(d * float(scales & 63u)), dm_mn0 = vec4(-(dm * float(mins & 63u)));
+    const vec4 d_sc1 = vec4(d * float(scales >> 8u)), dm_mn1 = vec4(-(dm * float(mins >> 8u)));
+    vec4 acc_v = vec4(0.0);
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
         const uint lw = lo[k], hw = hi[k];
         const vec4 ql = vec4(float(lw & 31u), float((lw >> 8u) & 31u), float((lw >> 16u) & 31u), float((lw >> 24u) & 31u));
         const vec4 qh = vec4(float(hw & 31u), float((hw >> 8u) & 31u), float((hw >> 16u) & 31u), float((hw >> 24u) & 31u));
-        ql_x = fma(ql, xl[k], ql_x);
-        qh_x = fma(qh, xh[k], qh_x);
+        precise vec4 wl = fma(d_sc0, ql, dm_mn0);
+        precise vec4 wh = fma(d_sc1, qh, dm_mn1);
+        acc_v = fma(wl, xl[k], acc_v);
+        acc_v = fma(wh, xh[k], acc_v);
     }
-    return fma(d_sc0, qg_sum4(ql_x), fma(-dm_mn0, sum_xl, fma(d_sc1, qg_sum4(qh_x), -dm_mn1 * sum_xh)));
+    return qg_sum4(acc_v);
 }
 
 float qg_dot_q4k_stream(uint64_t b, uint pg, uint h, uint64_t xi) {
@@ -215,8 +221,10 @@ float qg_dot_q4k_stream(uint64_t b, uint pg, uint h, uint64_t xi) {
         const uint w = qs[k];
         const vec4 ql = vec4(float(w & 15u), float((w >> 8u) & 15u), float((w >> 16u) & 15u), float((w >> 24u) & 15u));
         const vec4 qh = vec4(float((w >> 4u) & 15u), float((w >> 12u) & 15u), float((w >> 20u) & 15u), float(w >> 28u));
-        acc_v = fma(fma(d_sc0, ql, dm_mn0), qg_bf16_v4(U32x2(xi).v[k]), acc_v);
-        acc_v = fma(fma(d_sc1, qh, dm_mn1), qg_bf16_v4(U32x2(xi).v[8u + k]), acc_v);
+        precise vec4 wl = fma(d_sc0, ql, dm_mn0);
+        precise vec4 wh = fma(d_sc1, qh, dm_mn1);
+        acc_v = fma(wl, qg_bf16_v4(U32x2(xi).v[k]), acc_v);
+        acc_v = fma(wh, qg_bf16_v4(U32x2(xi).v[8u + k]), acc_v);
     }
     return qg_sum4(acc_v);
 }
@@ -240,8 +248,10 @@ float qg_dot_q5k_stream(uint64_t b, uint pg, uint h, uint64_t xi) {
         const uint lw = lo[k], hw = hi[k];
         const vec4 ql = vec4(float(lw & 31u), float((lw >> 8u) & 31u), float((lw >> 16u) & 31u), float((lw >> 24u) & 31u));
         const vec4 qh = vec4(float(hw & 31u), float((hw >> 8u) & 31u), float((hw >> 16u) & 31u), float((hw >> 24u) & 31u));
-        acc_v = fma(fma(d_sc0, ql, dm_mn0), qg_bf16_v4(U32x2(xi).v[k]), acc_v);
-        acc_v = fma(fma(d_sc1, qh, dm_mn1), qg_bf16_v4(U32x2(xi).v[8u + k]), acc_v);
+        precise vec4 wl = fma(d_sc0, ql, dm_mn0);
+        precise vec4 wh = fma(d_sc1, qh, dm_mn1);
+        acc_v = fma(wl, qg_bf16_v4(U32x2(xi).v[k]), acc_v);
+        acc_v = fma(wh, qg_bf16_v4(U32x2(xi).v[8u + k]), acc_v);
     }
     return qg_sum4(acc_v);
 }
@@ -897,21 +907,16 @@ void main() {
     for (uint sb = sb0; sb < nb; sb += 2u) {
         const uint64_t xi = X + uint64_t(sb) * 512u + x_off;
         vec4 xl[4], xh[4];
-        vec4 sxl = vec4(0.0), sxh = vec4(0.0);
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
             xl[k] = qg_bf16_v4(U32x2(xi).v[k]);
             xh[k] = qg_bf16_v4(U32x2(xi).v[8u + k]);
-            sxl += xl[k];
-            sxh += xh[k];
         }
-        const float sum_xl = qg_sum4(sxl);
-        const float sum_xh = qg_sum4(sxh);
 #ifdef KERNEL_qg_moe_gate_up2_q4_k
-        ag += qg_dot_q4k_half(gate + uint64_t(sb) * sb_bytes, pg, h, xl, xh, sum_xl, sum_xh);
-        au += qg_dot_q4k_half(up + uint64_t(sb) * sb_bytes, pg, h, xl, xh, sum_xl, sum_xh);
+        ag += qg_dot_q4k_half(gate + uint64_t(sb) * sb_bytes, pg, h, xl, xh);
+        au += qg_dot_q4k_half(up + uint64_t(sb) * sb_bytes, pg, h, xl, xh);
 #else
-        ag += qg_dot_q5k_half(gate + uint64_t(sb) * sb_bytes, pg, h, xl, xh, sum_xl, sum_xh);
-        au += qg_dot_q5k_half(up + uint64_t(sb) * sb_bytes, pg, h, xl, xh, sum_xl, sum_xh);
+        ag += qg_dot_q5k_half(gate + uint64_t(sb) * sb_bytes, pg, h, xl, xh);
+        au += qg_dot_q5k_half(up + uint64_t(sb) * sb_bytes, pg, h, xl, xh);
 #endif
     }
 #else

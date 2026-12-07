@@ -6050,6 +6050,61 @@ fn gemm_q8_0_i8_sets_matches_cpu_across_shapes_and_multi_part() {
     }
 }
 
+/// Tiny representable normal BF16 groups (below 1e-30, all the way down to
+/// BF16/F32 min normal 2^-126) and large normal groups must be preserved
+/// accurately by `quant_bf16_to_i8_g32_b` + `qg_gemm_q8_0_nt_nax_i8_direct`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_0_i8_preserves_tiny_representable_bf16_groups() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let (m, n, k) = (16usize, 16usize, 64usize);
+    // Q8_0 matrix with scale = 1.0 (fp16 0x3c00) and all bytes = +1.
+    let blocks_per_row = k / 32;
+    let mut raw = Vec::with_capacity(n * blocks_per_row * 34);
+    for _ in 0..(n * blocks_per_row) {
+        raw.extend_from_slice(&0x3c00u16.to_le_bytes());
+        raw.extend_from_slice(&[1u8; 32]);
+    }
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+    let parts = [w];
+    let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+
+    // K=64 * (val * 1.0 * 1) = 64 * val = 2^6 * val.
+    let cases: &[(u16, u16, &str)] = &[
+        (0x0000, 0x0000, "zero"),
+        (0x0e00, 0x1100, "2^-99 -> 2^-93"),
+        (0x0d80, 0x1080, "2^-100 -> 2^-94"),
+        (0x8d80, 0x9080, "-2^-100 -> -2^-94"),
+        (0x0080, 0x0380, "2^-126 (min normal bf16) -> 2^-120"),
+        (0x8080, 0x8380, "-2^-126 (min normal bf16) -> -2^-120"),
+        (0x7680, 0x7980, "2^110 -> 2^116"),
+    ];
+    for &(in_bits, expect_bits, label) in cases {
+        let mut x_bytes = Vec::with_capacity(m * k * 2);
+        for _ in 0..(m * k) {
+            x_bytes.extend_from_slice(&in_bits.to_le_bytes());
+        }
+        let tx = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+        tx.write_bytes(&x_bytes).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+        let got_f32 = out.to_f32().unwrap();
+        for (idx, &v) in got_f32.iter().enumerate() {
+            let got = (v.to_bits() >> 16) as u16;
+            assert_eq!(
+                got, expect_bits,
+                "gemm_q8_0_i8 {label} elem {idx}: got 0x{got:04x}, expected 0x{expect_bits:04x}"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {

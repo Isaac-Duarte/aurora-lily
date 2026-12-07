@@ -82,12 +82,20 @@ void main() {
         amax = max(amax, subgroupShuffleXor(amax, 2u));
         amax = max(amax, subgroupShuffleXor(amax, 4u));
         float sx = 0.0;
-        float inv = 0.0;
-        if (amax > 1e-30 && !isinf(amax)) {
-            sx = amax * (1.0 / 127.0);
-            inv = 127.0 / amax;
+        ivec4 q = ivec4(0);
+        if (amax > 0.0 && !isinf(amax)) {
+            sx = amax;
+            if (amax >= 1.0e-35) {
+                const float inv = 127.0 / amax;
+                q = ivec4(roundEven(clamp(vf * inv, -127.0, 127.0)));
+            } else {
+                // Tiny / subnormal BF16 groups (2^-133 .. ~1e-35): prescale by 2^64
+                // so 127.0 / (amax * 2^64) stays in normal F32 range without overflow.
+                const float PRESCALE = 18446744073709551616.0; // 2^64
+                const float inv = 127.0 / (amax * PRESCALE);
+                q = ivec4(roundEven(clamp((vf * PRESCALE) * inv, -127.0, 127.0)));
+            }
         }
-        const ivec4 q = ivec4(roundEven(clamp(vf * inv, -127.0, 127.0)));
         q8b_smem[row_local][sub * 4u]      = int8_t(q.x);
         q8b_smem[row_local][sub * 4u + 1u] = int8_t(q.y);
         q8b_smem[row_local][sub * 4u + 2u] = int8_t(q.z);
@@ -145,6 +153,11 @@ void q8d_store_block(uint64_t c_base, uint ldc, uint c_col_off, uint M, uint N,
             }
         }
     }
+}
+
+vec4 q8d_pmul4(float s, vec4 v) {
+    precise vec4 r = s * v;
+    return r;
 }
 
 void main() {
@@ -205,8 +218,8 @@ void main() {
         MatC_i32 ia = MatC_i32(0);                                                            \
         ia = coopMatMulAdd(ma0, mb_lo, ia);                                                   \
         ia = coopMatMulAdd(ma1, mb_hi, ia);                                                   \
-        acc0[idx] = fma(d0 * sx, vec4(ia[0], ia[1], ia[2], ia[3]), acc0[idx]);                \
-        acc1[idx] = fma(d1 * sx, vec4(ia[4], ia[5], ia[6], ia[7]), acc1[idx]);                \
+        acc0[idx] = fma(sx, q8d_pmul4(d0, vec4(ia[0], ia[1], ia[2], ia[3])), acc0[idx]);      \
+        acc1[idx] = fma(sx, q8d_pmul4(d1, vec4(ia[4], ia[5], ia[6], ia[7])), acc1[idx]);      \
     }
 
     for (uint g32 = 0u; g32 < K32; ++g32) {
@@ -220,8 +233,8 @@ void main() {
         const u16vec4 q10 = QgiU16x4(b1 + q_off0).v[0];
         const u16vec4 q11 = QgiU16x4(b1 + q_off0 + 16u).v[0];
 
-        const float d0 = glm53_h2f(uint(d0_h));
-        const float d1 = glm53_h2f(uint(d1_h));
+        const float d0 = glm53_h2f(uint(d0_h)) * (1.0 / 127.0);
+        const float d1 = glm53_h2f(uint(d1_h)) * (1.0 / 127.0);
         const i8vec4 v00 = i8vec4(q00 >> shift_ao);
         const i8vec4 v01 = i8vec4(q01 >> shift_ao);
         const i8vec4 v10 = i8vec4(q10 >> shift_ao);

@@ -41,6 +41,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
             GgmlType::F32 => {
                 blk.copy_from_slice(&rng.gen_range(-0.1f32..0.1).to_le_bytes())
             }
+            GgmlType::Q5_0 => put_f16(blk, 0, rng.gen_range(0.001..0.02)),
             GgmlType::Q5_1 => {
                 put_f16(blk, 0, rng.gen_range(0.001..0.02));
                 put_f16(blk, 2, rng.gen_range(-0.02..0.02));

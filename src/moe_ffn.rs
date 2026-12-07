@@ -314,6 +314,12 @@ pub(crate) fn stack_fused_view(
     Ok(Some(stack_c.view(0, &[m, n_total])?))
 }
 
+/// Minimum total output columns for routing Q8_0 GGUF prefill projections to
+/// the direct INT8 NAX GEMM (below 512, e.g. `hc_*_down` at `N = 256, K = 8192`,
+/// activation quantization bandwidth outweighs the GEMM speedup).
+#[cfg(target_os = "linux")]
+const I8_DENSE_MIN_N: usize = 512;
+
 /// Projects an already-stacked weight group as one skinny GEMM when eligible
 /// and splits the result into the slice outputs; otherwise dispatches the
 /// corresponding per-slice projections. Keeping both arms here prevents the
@@ -336,6 +342,35 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
     let m = a.shape()[0];
     if gguf_project_sets(ctx, pass, a, &projections)? {
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if m > qwen_gguf::GEMV_MAX_ROWS_WIDE
+        && qwen_gguf::i8_dense_enabled(ctx)
+        && a.dtype() == DType::BF16
+        && a.shape().len() == 2
+        && a.shape()[1].is_multiple_of(64)
+        && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, a.shape()[1])
+            .is_some_and(|need| scratch.byte_len() >= need)
+        && projections.iter().all(|(w, out)| {
+            out.dtype() == DType::BF16
+                && w.gguf().is_some_and(|g| {
+                    !g.parts.is_empty()
+                        && g.parts.iter().all(|p| {
+                            p.ty == crate::gguf::GgmlType::Q8_0
+                                && p.cols == a.shape()[1]
+                        })
+                })
+        })
+        && projections.iter().map(|(w, _)| w.out_features()).sum::<usize>()
+            >= I8_DENSE_MIN_N
+    {
+        let mut sets = Vec::with_capacity(N);
+        for (w, out) in projections {
+            if let Some(g) = w.gguf() {
+                sets.push((g.parts.as_slice(), out));
+            }
+        }
+        return qwen_gguf::gemm_q8_0_i8_sets(ctx, pass, a, &sets, scratch);
     }
     let widths: [usize; N] = std::array::from_fn(|i| projections[i].1.numel() / m);
     if skinny::stack_as_slices(m)
@@ -424,6 +459,26 @@ fn gguf_project_mat(
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
     }
     let (n, k) = (g.out_features(), g.in_features());
+    #[cfg(target_os = "linux")]
+    if qwen_gguf::i8_dense_enabled(ctx)
+        && n >= I8_DENSE_MIN_N
+        && c.dtype() == DType::BF16
+        && a.dtype() == DType::BF16
+        && a.shape().len() == 2
+        && k.is_multiple_of(64)
+        && !g.parts.is_empty()
+        && g.parts.iter().all(|p| p.ty == crate::gguf::GgmlType::Q8_0)
+        && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, k)
+            .is_some_and(|need| scratch.byte_len() >= need)
+    {
+        return qwen_gguf::gemm_q8_0_i8_sets(
+            ctx,
+            pass,
+            a,
+            &[(g.parts.as_slice(), c)],
+            scratch,
+        );
+    }
     let direct_bf16 = |p: &qwen_gguf::QWeight| {
         p.ty == crate::gguf::GgmlType::Bf16 && p.row_bytes == p.cols * 2
     };
@@ -1527,11 +1582,7 @@ fn gguf_prefill_moe(
     project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
     resolve_experts_wait(pass, pending_experts)?;
     if let Some(sc) = &ms.gguf
-        && qwen_gguf::use_verify_grouped_moe(ctx)
-        && qwen_gguf::moe_verify_grouped_supports_ctx(ctx, gate.ty, down.ty)
-        && (qwen_gguf::moe_verify_grouped_min_rows(gate.ty, down.ty)
-            ..=qwen_gguf::GEMV_MAX_ROWS_WIDE)
-            .contains(&m)
+        && qwen_gguf::use_verify_grouped_moe_for(ctx, gate.ty, down.ty, m)
         && gate.cols.is_multiple_of(256)
         && inter.is_multiple_of(256)
         && down.cols == inter

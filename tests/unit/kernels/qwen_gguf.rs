@@ -5940,6 +5940,116 @@ fn quantize_affine_q4_g64_roundtrips_all_supported_types() {
     }
 }
 
+/// Direct zero-shared-memory `W * A^T` Q8_0 INT8 prefill GEMM (`gemm_q8_0_i8_sets`)
+/// matches the f32 CPU reference across ragged/aligned M, N, K, multi-part column
+/// splits, multi-set projections, and NaN/Inf activation sanitization.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_0_i8_sets_matches_cpu_across_shapes_and_multi_part() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9401);
+
+    // 1. Single-set & multi-part ragged/aligned shapes (M = 17, 64, 130; K = 64, 256).
+    for (m, k, part_ns) in [
+        (17usize, 64usize, vec![70usize]),
+        (64, 256, vec![64, 130]),
+        (130, 128, vec![256, 256]),
+    ] {
+        let total_n: usize = part_ns.iter().sum();
+        let (x_cpu, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx.view(0, &[m, k]).unwrap();
+        let mut parts = Vec::new();
+        let mut w_cpu = Vec::with_capacity(total_n * k);
+        for &pn in &part_ns {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, pn * k);
+            w_cpu.extend_from_slice(&decode(GgmlType::Q8_0, &raw));
+            parts.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, pn).unwrap());
+        }
+        let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, total_n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+
+        let mut expect = vec![0f32; m * total_n];
+        for r in 0..m {
+            for c in 0..total_n {
+                expect[r * total_n + c] =
+                    dot(&x_cpu[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+            }
+        }
+        let got = out.to_f32().unwrap();
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.2e-2 * out_rms.max(1e-6),
+            "gemm_q8_0_i8 ({m}x{total_n}x{k}): rms {rms} of {out_rms}"
+        );
+    }
+
+    // 2. Multi-set sharing one activation quantization (e.g. gate + up) + NaN/Inf sanitization.
+    let (m, k, n0, n1) = (35usize, 128usize, 64usize, 96usize);
+    let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * k);
+    x_cpu[0] = f32::NAN;
+    x_cpu[1] = f32::INFINITY;
+    x_cpu[2] = f32::NEG_INFINITY;
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x_cpu, &[m, k]).unwrap();
+    let x_clean: Vec<f32> =
+        x_cpu.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect();
+    let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, n0 * k);
+    let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, n1 * k);
+    let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q8_0, k, n0).unwrap();
+    let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q8_0, k, n1).unwrap();
+    let c0 = decode(GgmlType::Q8_0, &raw0);
+    let c1 = decode(GgmlType::Q8_0, &raw1);
+    let out0 = Tensor::zeros(&ctx, &[m, n0], DType::BF16).unwrap();
+    let out1 = Tensor::zeros(&ctx, &[m, n1], DType::BF16).unwrap();
+    let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let s0 = [w0];
+    let s1 = [w1];
+    run(&ctx, |p| {
+        gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&s0, &out0), (&s1, &out1)], &scratch).unwrap();
+    });
+    for (label, got_t, w_cpu, n) in [("set0", &out0, &c0, n0), ("set1", &out1, &c1, n1)] {
+        let got = got_t.to_f32().unwrap();
+        assert!(got.iter().all(|v| v.is_finite()), "{label} produced non-finite output");
+        let mut expect = vec![0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                expect[r * n + c] =
+                    dot(&x_clean[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.2e-2 * out_rms.max(1e-6),
+            "gemm_q8_0_i8 {label}: rms {rms} of {out_rms}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {
@@ -6447,5 +6557,283 @@ fn g16_moe_bf16_matches_cpu_across_row_counts() {
             assert_close(&act.to_f32().unwrap(), &eact, 2e-3, 1.6e-2);
             assert_close(&out.to_f32().unwrap(), &eout, 2e-2, 2e-2);
         }
+    }
+}
+
+/// Biased-FP16 streaming Q6_K MoE decode (`qg_g16_moe_gate_up2_q6_k` /
+/// `qg_g16_moe_down2_q6_k`) and deduplicated grouped verify MoE
+/// (`qg_g16_moe_gate_up_grouped_q6_k` / `qg_g16_moe_down_grouped_q6_k`)
+/// match the f32 CPU reference and are bit-identical across `m = 1` and
+/// `m = 2, 4, 6, 8`, including `slot_of` indirection and skipped experts.
+#[test]
+fn q6_k_g16_decode_and_grouped_verify_moe_match_cpu_and_m1() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(9402);
+    let (h, ff, experts, used) = (256usize, 512usize, 6usize, 4usize);
+    let max_m = GEMV_MAX_ROWS_WIDE;
+
+    let raw_g = random_blocks(&mut rng, GgmlType::Q6K, experts * ff * h);
+    let raw_u = random_blocks(&mut rng, GgmlType::Q6K, experts * ff * h);
+    let raw_d = random_blocks(&mut rng, GgmlType::Q6K, experts * h * ff);
+    let wg = QWeight::from_bytes(&ctx, &raw_g, GgmlType::Q6K, h, experts * ff).unwrap();
+    let wu = QWeight::from_bytes(&ctx, &raw_u, GgmlType::Q6K, h, experts * ff).unwrap();
+    let wd = QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q6K, ff, experts * h).unwrap();
+    let cg = decode(GgmlType::Q6K, &raw_g);
+    let cu = decode(GgmlType::Q6K, &raw_u);
+    let cd = decode(GgmlType::Q6K, &raw_d);
+
+    let (x_all, tx_all) = bf16_input(&ctx, &mut rng, max_m * h);
+    let (sh_all, tsh_all) = bf16_input(&ctx, &mut rng, max_m * h);
+    let gate_all: Vec<f32> = (0..max_m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let tgate_all = Tensor::from_f32(&ctx, &gate_all, &[max_m]).unwrap();
+    let sel_all: Vec<u32> = (0..max_m)
+        .flat_map(|r| (0..used).map(move |s| ((s + (r & 1)) % experts) as u32))
+        .collect();
+    let sc_all: Vec<f32> = (0..max_m * used).map(|_| rng.gen_range(0.1..0.4)).collect();
+    let tsel_all = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&sel_all),
+        &[max_m * used],
+        DType::U32,
+    )
+    .unwrap();
+    let tsc_all = Tensor::from_f32(&ctx, &sc_all, &[max_m * used]).unwrap();
+
+    // 1. m = 1 streaming decode matches CPU reference.
+    let mut single_bytes = Vec::new();
+    for row in 0..max_m {
+        let tx = tx_all.view(row * h, &[h]).unwrap();
+        let ts = tsel_all.view(row * used, &[used]).unwrap();
+        let tc = tsc_all.view(row * used, &[used]).unwrap();
+        let tsh = tsh_all.view(row * h, &[h]).unwrap();
+        let tg = tgate_all.view(row, &[1]).unwrap();
+        let act = Tensor::zeros(&ctx, &[used * ff], DType::BF16).unwrap();
+        let out = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &ts, &act, 1, used).unwrap();
+            p.memory_barrier().unwrap();
+            moe_down(
+                &ctx,
+                p,
+                &wd,
+                ff,
+                h,
+                &act,
+                &ts,
+                &tc,
+                Some(SharedAdd { out: &tsh, gate: &tg }),
+                &out,
+                1,
+                used,
+            )
+            .unwrap();
+        });
+        let xv = &x_all[row * h..(row + 1) * h];
+        let sig_sh = 1.0 / (1.0 + (-gate_all[row]).exp());
+        let mut expect = vec![0f32; h];
+        for s in 0..used {
+            let e = sel_all[row * used + s] as usize;
+            let mut a_cpu = vec![0f32; ff];
+            for j in 0..ff {
+                let g = round_bf16(dot(&cg[(e * ff + j) * h..(e * ff + j + 1) * h], xv));
+                let u = round_bf16(dot(&cu[(e * ff + j) * h..(e * ff + j + 1) * h], xv));
+                a_cpu[j] = round_bf16((g / (1.0 + (-g).exp())) * u);
+            }
+            let w = sc_all[row * used + s];
+            for o in 0..h {
+                let d =
+                    round_bf16(dot(&cd[(e * h + o) * ff..(e * h + o + 1) * ff], &a_cpu));
+                expect[o] += w * d;
+            }
+        }
+        for o in 0..h {
+            expect[o] = round_bf16(expect[o] + sig_sh * sh_all[row * h + o]);
+        }
+        assert_close(&out.to_f32().unwrap(), &expect, 5e-2, 2e-2);
+        single_bytes.extend_from_slice(out.raw_bytes());
+    }
+
+    // 2. Grouped verify Q6_K matches m = 1 across m = 2, 4, 6, 8 (bit-exact when enabled).
+    if use_verify_grouped_moe_for(&ctx, GgmlType::Q6K, GgmlType::Q6K, 2) {
+        let scratch = MoeGroupScratch::new(&ctx, max_m * used, experts, ff, h).unwrap();
+        for m in [2usize, 4, 6, 8] {
+            let tx = tx_all.view(0, &[m * h]).unwrap();
+            let ts = tsel_all.view(0, &[m * used]).unwrap();
+            let tc = tsc_all.view(0, &[m * used]).unwrap();
+            let tsh = tsh_all.view(0, &[m * h]).unwrap();
+            let tg = tgate_all.view(0, &[m]).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_verify_grouped(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &ts,
+                    &tc,
+                    SharedAdd { out: &tsh, gate: &tg },
+                    &out,
+                    &scratch,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                out.raw_bytes(),
+                &single_bytes[..m * h * 2],
+                "grouped Q6_K verify m={m} differs from m=1"
+            );
+        }
+
+        // 3. Skipped expert (`slot_of[e] == u32::MAX`) contributes zero (only shared remains).
+        let slot_of = vec![u32::MAX; experts];
+        let tslot = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&slot_of),
+            &[experts],
+            DType::U32,
+        )
+        .unwrap();
+        let m = 4usize;
+        let tx = tx_all.view(0, &[m * h]).unwrap();
+        let ts = tsel_all.view(0, &[m * used]).unwrap();
+        let tc = tsc_all.view(0, &[m * used]).unwrap();
+        let tsh = tsh_all.view(0, &[m * h]).unwrap();
+        let tg = tgate_all.view(0, &[m]).unwrap();
+        let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_verify_grouped(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &ts,
+                &tc,
+                SharedAdd { out: &tsh, gate: &tg },
+                &out,
+                &scratch,
+                Some(&tslot),
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let mut expect = vec![0f32; m * h];
+        for row in 0..m {
+            let sig = 1.0 / (1.0 + (-gate_all[row]).exp());
+            for o in 0..h {
+                expect[row * h + o] = round_bf16(sig * sh_all[row * h + o]);
+            }
+        }
+        assert_close(&got, &expect, 1e-4, 1e-4);
+    }
+}
+
+/// Fused wide hyper-connection read with Q8_0 down/inject/up (`m = 5..=8`)
+/// matches `m = 1` bit-for-bit.
+#[test]
+fn hc_read_q8_0_wide_m5_to_m8_matches_m1_bit_for_bit() {
+    let ctx = ctx();
+    if !(ctx.matrix_units() && ctx.shader_int8()) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9403);
+    let (h, g, r, ni) = (128usize, 4usize, 256usize, 5usize);
+    let wide = g * h;
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+    let max_m = GEMV_MAX_ROWS_WIDE;
+
+    let (_, t_norm) = bf16_input(&ctx, &mut rng, wide);
+    let raw_down = random_blocks(&mut rng, GgmlType::Q8_0, r * wide);
+    let raw_inj = random_blocks(&mut rng, GgmlType::Q8_0, ni * wide);
+    let raw_up = random_blocks(&mut rng, GgmlType::Q8_0, wide * r);
+    let w_down = QWeight::from_bytes(&ctx, &raw_down, GgmlType::Q8_0, wide, r).unwrap();
+    let w_inj = QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
+    let w_up = QWeight::from_bytes(&ctx, &raw_up, GgmlType::Q8_0, r, wide).unwrap();
+    let (_, t_hyper_all) = bf16_input(&ctx, &mut rng, max_m * wide);
+
+    let mut single_mixed = Vec::new();
+    let mut single_inj = Vec::new();
+    for row in 0..max_m {
+        let th = t_hyper_all.view(row * wide, &[wide]).unwrap();
+        let td = Tensor::zeros(&ctx, &[r], DType::BF16).unwrap();
+        let ti = Tensor::zeros(&ctx, &[ni], DType::BF16).unwrap();
+        let tr = Tensor::zeros(&ctx, &[g], DType::F32).unwrap();
+        let tm = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_read_gguf(
+                &ctx,
+                p,
+                &th,
+                &t_norm,
+                &w_down,
+                Some(&w_inj),
+                &w_up,
+                &td,
+                &ti,
+                &tr,
+                &tm,
+                h,
+                g,
+                eps,
+                w_bias,
+                1,
+            )
+            .unwrap();
+        });
+        single_mixed.extend_from_slice(tm.raw_bytes());
+        single_inj.extend_from_slice(ti.raw_bytes());
+    }
+    for m in 5..=max_m {
+        let th = t_hyper_all.view(0, &[m * wide]).unwrap();
+        let td = Tensor::zeros(&ctx, &[m * r], DType::BF16).unwrap();
+        let ti = Tensor::zeros(&ctx, &[m * ni], DType::BF16).unwrap();
+        let tr = Tensor::zeros(&ctx, &[m * g], DType::F32).unwrap();
+        let tm = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_read_gguf(
+                &ctx,
+                p,
+                &th,
+                &t_norm,
+                &w_down,
+                Some(&w_inj),
+                &w_up,
+                &td,
+                &ti,
+                &tr,
+                &tm,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            tm.raw_bytes(),
+            &single_mixed[..m * h * 2],
+            "hc_read_q8_0 mixed m={m} differs from m=1"
+        );
+        assert_eq!(
+            ti.raw_bytes(),
+            &single_inj[..m * ni * 2],
+            "hc_read_q8_0 inj m={m} differs from m=1"
+        );
     }
 }

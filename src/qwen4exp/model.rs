@@ -4640,16 +4640,32 @@ impl Qwen4ExpModel {
             && ctx.matrix_units()
             && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
             && let Some((_, up, _)) = hc.gguf_parts()
-            && up.ty == crate::gguf::GgmlType::Bf16
-            && up.row_bytes == up.cols * 2
             && g <= 4
             && h.is_multiple_of(64)
             && up.cols.is_multiple_of(16)
         {
-            crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
-                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
-            )?;
-            return pass.level_barrier(&[&out.mixed]);
+            if up.ty == crate::gguf::GgmlType::Bf16 && up.row_bytes == up.cols * 2 {
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
+            let elems = up.rows.saturating_mul(up.cols);
+            if dequant.dtype() == DType::BF16 && dequant.numel() >= elems {
+                let staged = dequant.view(0, &[up.rows, up.cols])?;
+                crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, up, &staged)?;
+                pass.level_barrier(&[&staged])?;
+                let staged_w = crate::kernels::qwen_gguf::QWeight::new(
+                    staged,
+                    crate::gguf::GgmlType::Bf16,
+                    up.cols,
+                    up.rows,
+                )?;
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, &staged_w, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
         }
         project_mat(ctx, pass, &out.act, &hc.up, &out.up, dequant)?;
         pass.level_barrier(&[&out.up])?;

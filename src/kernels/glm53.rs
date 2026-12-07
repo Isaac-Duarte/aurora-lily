@@ -208,7 +208,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Bf16 => 4,
         GgmlType::F32 => 5,
         GgmlType::F16 => 6,
-        GgmlType::I32 | GgmlType::Q5_1 | GgmlType::Iq1M => {
+        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
             anyhow::bail!("no GEMV over {ty:?}")
         }
         GgmlType::Q4_0 => 7,

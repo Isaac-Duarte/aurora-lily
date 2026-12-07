@@ -1679,3 +1679,82 @@ void main() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// 14. Matrix-unit K % 16 == 0 GEMM for F16 / BF16 / F32 weights (e.g. MedGemma 2
+//     26B-A4B vision ffn_down with K = 4304 in F16/BF16/F32).
+//     Tile: 32 x 64 (2 subgroups = 64 threads, 16x64 = 4 accumulators/subgroup).
+// Grid: (ceil(N / 64), ceil(M / 32), 1), 64 threads.
+// Buffers: 0 X (BF16 [M, K]), 1 W (F16/BF16/F32 [N, K]), 2 Y (F32 [M, N]).
+// Params:  3 K, 4 N, 5 M.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_gemm_k16_f16) || defined(KERNEL_eg2_gemm_k16_bf16) || defined(KERNEL_eg2_gemm_k16_f32)
+void main() {
+    const uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    const uint col0 = gl_WorkGroupID.x * 64u;
+    const uint row0 = gl_WorkGroupID.y * 32u + 16u * gl_SubgroupID;
+    if (col0 >= N || row0 >= M) return;
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    const uint K2 = K >> 1u;
+
+    U32x4 aw = U32x4(arg(0));
+    const uint a0 = min(row0 + lane_row, M - 1u) * K8 + mat_a_half();
+    const uint a1 = min(row0 + lane_row + 1u, M - 1u) * K8 + mat_a_half();
+
+    uint br[4][4];
+    [[unroll]] for (uint bb = 0u; bb < 4u; bb++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            br[bb][j] = min(col0 + 16u * bb + lane_col + j, N - 1u) * K2;
+        }
+    }
+
+#if defined(KERNEL_eg2_gemm_k16_f32)
+    U32x2 bw = U32x2(arg(1));
+#else
+    U32 bw = U32(arg(1));
+#endif
+
+    MatC acc[4];
+    [[unroll]] for (uint bb = 0u; bb < 4u; bb++) acc[bb] = MatC(0.0);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        const uint k8 = k0 >> 3u;
+        const uint kp = (k0 + lane_row) >> 1u;
+        MatA ma;
+        MAT_A_OF_ROWS(ma, aw.v[a0 + k8], aw.v[a1 + k8], odd16)
+        [[unroll]] for (uint bb = 0u; bb < 4u; bb++) {
+            MatB mb;
+#if defined(KERNEL_eg2_gemm_k16_bf16)
+            MAT_B_OF_PAIRS(
+                mb,
+                bw.v[br[bb][0] + kp],
+                bw.v[br[bb][1] + kp],
+                bw.v[br[bb][2] + kp],
+                bw.v[br[bb][3] + kp]
+            )
+#elif defined(KERNEL_eg2_gemm_k16_f16)
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const vec2 h = unpackHalf2x16(bw.v[br[bb][j] + kp]);
+                mb[j] = eg2_bf16_w(h.x);
+                mb[4u + j] = eg2_bf16_w(h.y);
+            }
+#else
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uvec2 p = bw.v[br[bb][j] + kp];
+                mb[j] = eg2_bf16_w(uintBitsToFloat(p.x));
+                mb[4u + j] = eg2_bf16_w(uintBitsToFloat(p.y));
+            }
+#endif
+            acc[bb] = coopMatMulAdd(ma, mb, acc[bb]);
+        }
+    }
+
+    const uint64_t Y_addr = arg(2);
+    [[unroll]] for (uint bb = 0u; bb < 4u; bb++) {
+        EG2_STORE_F32(acc[bb], Y_addr, row0, col0 + 16u * bb, M, N)
+    }
+}
+#endif
+

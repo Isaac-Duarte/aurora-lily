@@ -1632,6 +1632,37 @@ void main() {
 }
 #endif
 
+// Vectorized SITU writing FP16 directly for FP16 cooperative-matrix down
+// projection when |beta * lb| guarantees the output fits in FP16 range.
+#ifdef KERNEL_inkling2_situ_f16
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SituROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer SituWOU32x2 { uvec2 v[]; };
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint rk = gl_WorkGroupID.y;
+    const uint ff = arg_u32(4);
+    const uint i = 4u * i4;
+    if (i >= ff) return;
+    const float beta = arg_f32(5);
+    const float lb = arg_f32(6);
+    const uint has_scale = arg_u32(7);
+
+    float sc = 1.0;
+    if (has_scale != 0u) {
+        const uint e = RO_U32(arg(1)).v[rk];
+        sc = F32(arg(2)).v[e];
+    }
+    const uint64_t row = arg(0) + uint64_t(rk) * uint64_t(2u * ff) * 4u;
+    const vec4 gate = SituROF32x4(row + 4u * uint64_t(i)).v[0] * sc;
+    const vec4 up = SituROF32x4(row + 4u * uint64_t(ff + i)).v[0] * sc;
+    const vec4 act = beta * tanh(gate / beta) / (vec4(1.0) + exp(-gate));
+    const vec4 lin = lb > 0.0 ? lb * tanh(up / lb) : up;
+    const f16vec4 h = f16vec4(act * lin);
+    SituWOU32x2(arg(3) + 2u * (uint64_t(rk) * uint64_t(ff) + uint64_t(i))).v[0] =
+        uvec2(pack32(float16BitsToUint16(h.xy)), pack32(float16BitsToUint16(h.zw)));
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 12. MoE weighted sum over K experts, with optional per-expert down_scale.
 // in: [rows, K, H], ids: [rows, K] u32, weights: [rows, K] f32, scale: [E] (0 if unused).
@@ -1679,6 +1710,51 @@ void main() {
         acc += w * F32(in_base).v[rk * H];
     }
     F32(arg(4)).v[r * H + i] = acc;
+}
+#endif
+
+#ifdef KERNEL_inkling2_moe_sum_vec4
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer MsROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer MsWOF32x4 { vec4 v[]; };
+shared float ms4_ew[16];
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint H = arg_u32(5);
+    const uint K = arg_u32(6);
+    const uint has_scale = arg_u32(7);
+    if (K <= 16u) {
+        if (gl_LocalInvocationIndex < K) {
+            const uint rk = r * K + gl_LocalInvocationIndex;
+            float w = F32(arg(2)).v[rk];
+            if (has_scale != 0u) {
+                const uint e = RO_U32(arg(1)).v[rk];
+                w *= F32(arg(3)).v[e];
+            }
+            ms4_ew[gl_LocalInvocationIndex] = w;
+        }
+        barrier();
+    }
+    const uint h4 = H >> 2u;
+    if (i4 >= h4) return;
+    vec4 acc = vec4(0.0);
+    const uint64_t in_base = arg(0) + uint64_t(i4) * 16u;
+    for (uint k = 0u; k < K; k++) {
+        const uint rk = r * K + k;
+        float w;
+        if (K <= 16u) {
+            w = ms4_ew[k];
+        } else {
+            w = F32(arg(2)).v[rk];
+            if (has_scale != 0u) {
+                const uint e = RO_U32(arg(1)).v[rk];
+                w *= F32(arg(3)).v[e];
+            }
+        }
+        acc = fma(vec4(w), MsROF32x4(in_base + 16ul * uint64_t(rk) * uint64_t(h4)).v[0], acc);
+    }
+    MsWOF32x4(arg(4) + 16ul * (uint64_t(r) * uint64_t(h4) + uint64_t(i4))).v[0] = acc;
 }
 #endif
 

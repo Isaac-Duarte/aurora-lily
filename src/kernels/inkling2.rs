@@ -2068,12 +2068,21 @@ fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+fn sgemm_moe_m8_x16_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Nvfp4 => "sgemm_moe_nvfp4_m8_x16",
+        GgmlType::Q8_0 => "sgemm_moe_q8_0_m8_x16",
+        _ => return None,
+    })
+}
+
 /// Grouped MoE for prompt prefill on GPUs without 16x16 matrix units (Apple M4 / G16):
 /// groups routed pairs by expert with `glm53_moe_group` (32-row tiles when
 /// using 8x8x8 cooperative-matrix `_m8` kernels and `tiles` has capacity, else
 /// 64-row tiles), runs `sgemm_moe_<ty>[_m8]` for `gate_up` into `down_out`
-/// (reused when `2 * ff <= h`), applies `inkling2_situ` into `situ_out`, runs
-/// `sgemm_moe_<ty>[_m8]` for `down` into `down_out`, and reduces with `moe_sum`.
+/// (reused when `2 * ff <= h`), applies `inkling2_situ` (or `inkling2_situ_f16`
+/// when `beta * linear_beta` bounds the output to FP16) into `situ_out`, runs
+/// `sgemm_moe_<ty>[_m8[_x16]]` for `down` into `down_out`, and reduces with `moe_sum`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_sgemm(
     ctx: &MetalContext,
@@ -2108,7 +2117,18 @@ pub fn moe_grouped_sgemm(
     );
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
     let gu_m8 = can_m8.then(|| sgemm_moe_m8_name(gate_up.ty)).flatten();
-    let dn_m8 = can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten();
+    let use_situ_f16 = can_m8
+        && ctx.max_workgroup_invocations() >= 256
+        && beta > 0.0
+        && linear_beta > 0.0
+        && beta * linear_beta <= 32768.0
+        && ff.is_multiple_of(4)
+        && sgemm_moe_m8_x16_name(down.ty).is_some();
+    let dn_m8 = if use_situ_f16 {
+        sgemm_moe_m8_x16_name(down.ty)
+    } else {
+        can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten()
+    };
     let gu_name = match gu_m8 {
         Some(name) => name,
         None => sgemm_moe_name(gate_up.ty).ok_or_else(|| {
@@ -2163,18 +2183,33 @@ pub fn moe_grouped_sgemm(
     )?;
     pass.memory_barrier()?;
 
-    situ(
-        ctx,
-        pass,
-        down_out,
-        exp_ids,
-        gate_up_scale,
-        situ_out,
-        total_pairs,
-        ff,
-        beta,
-        linear_beta,
-    )?;
+    if use_situ_f16 {
+        situ_f16(
+            ctx,
+            pass,
+            down_out,
+            exp_ids,
+            gate_up_scale,
+            situ_out,
+            total_pairs,
+            ff,
+            beta,
+            linear_beta,
+        )?;
+    } else {
+        situ(
+            ctx,
+            pass,
+            down_out,
+            exp_ids,
+            gate_up_scale,
+            situ_out,
+            total_pairs,
+            ff,
+            beta,
+            linear_beta,
+        )?;
+    }
     pass.memory_barrier()?;
 
     let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
@@ -3915,6 +3950,41 @@ pub fn situ(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn situ_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_up: &Tensor,
+    exp_ids: &Tensor,
+    exp_scale: Option<&Tensor>,
+    out: &Tensor,
+    rows_k: usize,
+    ff: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<()> {
+    let p = ctx.pipeline("inkling2_situ_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            gate_up.binding(),
+            exp_ids.binding(),
+            exp_scale.unwrap_or(gate_up).binding(),
+            out.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &f32_bytes(beta),
+            &f32_bytes(linear_beta),
+            &u32_bytes(usize::from(exp_scale.is_some())),
+        ],
+        Grid::Threadgroups {
+            groups: ((ff / 4).div_ceil(256), rows_k, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// Weighted MoE expert sum `[rows, k, h]` -> `[rows, h]`, with optional per-expert down_scale.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_sum(
@@ -3929,7 +3999,15 @@ pub fn moe_sum(
     k: usize,
     h: usize,
 ) -> Result<()> {
-    let p = ctx.pipeline("inkling2_moe_sum", SOURCE, MslVersion::V3_1)?;
+    let (name, groups_x, tg_x) = if h.is_multiple_of(4)
+        && rows >= 8
+        && ctx.max_workgroup_invocations() >= 256
+    {
+        ("inkling2_moe_sum_vec4", (h / 4).div_ceil(256), 256)
+    } else {
+        ("inkling2_moe_sum", h.div_ceil(64), 64)
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -3941,8 +4019,8 @@ pub fn moe_sum(
         ],
         &[&u32_bytes(h), &u32_bytes(k), &u32_bytes(usize::from(down_scale.is_some()))],
         Grid::Threadgroups {
-            groups: (h.div_ceil(64), rows, 1),
-            threadgroup: (64, 1, 1),
+            groups: (groups_x, rows, 1),
+            threadgroup: (tg_x, 1, 1),
         },
     )
 }

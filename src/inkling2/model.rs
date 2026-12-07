@@ -356,7 +356,11 @@ fn linear(
     if rows <= k::gemv_max_rows(w.ty) {
         k::gemv(ctx, pass, w, x, y, rows)
     } else if rows > 12 && w.cols.is_multiple_of(64) {
-        k::gemm(ctx, pass, w, x, y, rows)
+        if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
+            k::gemm_bf16_m8(ctx, pass, w, x, y, rows)
+        } else {
+            k::gemm(ctx, pass, w, x, y, rows)
+        }
     } else {
         // For small batches (e.g. speculative verify rows=5..8) or narrow widths,
         // chunked GEMV avoids 64x64 sgemm padding overhead.

@@ -133,11 +133,8 @@ uint mat_a_col(uint e) { return mat_a_odd() | (mat_a_half() << 3) | ((e & 3) << 
 // To store: four floats rounded to bfloats `at` .. of the tensor at
 // `address`, in one 8-byte store (or four of two bytes).
 uvec2 mat_bf16_words(vec4 f) {
-    // common.glsl's bf16(vec4) with each bfloat left in its word's high half.
-    uvec4 u = floatBitsToUint(f);
-    uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
-    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
-    return uvec2((r.x >> 16) | (r.y & 0xFFFF0000u), (r.z >> 16) | (r.w & 0xFFFF0000u));
+    bf16vec4 h = bf16vec4(f);
+    return uvec2(pack32(bfloat16BitsToUintEXT(h.xy)), pack32(bfloat16BitsToUintEXT(h.zw)));
 }
 #define MAT_STORE_HALF(address, at, f) U32x2(address).v[(at) / 4] = mat_bf16_words(f)
 #define MAT_STORE_HALF_UNALIGNED(address, at, f) BF16x4(address).v[(at) / 4] = bf16(f)

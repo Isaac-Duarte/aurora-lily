@@ -34,7 +34,7 @@ shared float partial[TG / 32];
 shared float inv_rms;
 shared uint16_t normed[TG];
 
-uint16_t qsa_bf16_u16(float f) { return uint16_t(qsa_bf16_bits(f) >> 16u); }
+uint16_t qsa_bf16_u16(float f) { return bf16_bits(f); }
 
 float qsa_rope_position(uint seq_index, int rope_delta) {
     return float(int(seq_index) + rope_delta);

@@ -111,8 +111,7 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
                 run(&ctx, |p| gemm(&ctx, p, &w, &tx, &y, m).unwrap());
                 let expected: Vec<f32> = if ctx.matrix_units() {
                     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
-                    let bfw =
-                        |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
+                    let bfw = bf;
                     let xbf: Vec<f32> = x.iter().map(|&v| bf(v)).collect();
                     let wbf: Vec<f32> = cpu.w.iter().map(|&v| bfw(v)).collect();
                     let wbf_ref = wbf.as_slice();
@@ -218,10 +217,9 @@ fn gemv_and_gemm_match_cpu_for_gemma4_types() {
                 let tx = tensor(&ctx, &x);
                 let y = zeros(&ctx, m * rows);
                 run(&ctx, |p| gemm(&ctx, p, &w, &tx, &y, m).unwrap());
-                // Weights to nearest with ties away from zero (gm_round_w),
-                // activations to nearest even.
+                // Weights and activations rounded to nearest even (native f2bf).
                 let bf = |v: f32| half::bf16::from_f32(v).to_f32();
-                let bfw = |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
+                let bfw = bf;
                 let wb =
                     r::Mat { rows, cols, w: cpu.w.iter().map(|&v| bfw(v)).collect() };
                 let xb: Vec<f32> = x.iter().map(|&v| bf(v)).collect();

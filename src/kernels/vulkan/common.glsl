@@ -67,26 +67,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 
-// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. The
-// driver's own conversion truncates (Vulkan leaves the rounding of a float
-// conversion to the implementation), so `bfloat16_t(f)` is this function
-// everywhere: the macro takes the constructor's place, the type's other
-// uses stay. A vector is `bf16(v)`; `bf16vec4(v)` of a vec4 would truncate.
-bfloat16_t bf16(float f) {
-    uint u = floatBitsToUint(f);
-    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
-    // A NaN keeps its high bits: rounding up could carry it into infinity.
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) r = u;
-    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
-}
-bf16vec4 bf16(vec4 f) {
-    uvec4 u = floatBitsToUint(f);
-    uvec4 r = u + 0x7FFFu + ((u >> 16) & 1u);
-    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
-    return uintBitsToBFloat16EXT(u16vec4(r >> 16));
-}
+// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. Borealis
+// rounds native f2bf to nearest even (in hardware on AGX3B/AGX3C, and via
+// software RTNE otherwise), so native bfloat16_t(f) / bf16vec4(v) can be used
+// directly without manual bit-twiddling. Keep bf16() overloads for callers
+// that use them; bf16_bits() stays integer-only so _bits variants never emit
+// OpCapability BFloat16TypeKHR.
+bfloat16_t bf16(float f) { return bfloat16_t(f); }
+bf16vec4 bf16(vec4 f) { return bf16vec4(f); }
 bfloat16_t bf16(bfloat16_t f) { return f; }
-#define bfloat16_t(f) bf16(f)
 
 // bfloat as its 16 bits, for the `_bits` variants of bfloat kernels, which
 // run where the bfloat type is not enabled (a GPU without matrix units: an

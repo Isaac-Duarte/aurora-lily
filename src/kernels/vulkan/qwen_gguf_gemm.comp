@@ -41,7 +41,8 @@
 
 uint qgg_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 float qgg_silu_mul(float g, float u) {
@@ -189,7 +190,10 @@ float qgg_silu_mul(float g, float u) {
 #define GM_STEP 64u
 
 uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
-uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+uint gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
 
 #ifdef GM_FAST_DECODE8
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QggU16x4 { u16vec4 v[]; };
@@ -198,10 +202,10 @@ shared uvec4 gm_tile[2u * GM_STEP * 8u];
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
-            gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2u][2u * i]), gm_round_w(w[3u][2u * i])),                    \
-            gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2u][2u * i + 1u]), gm_round_w(w[3u][2u * i + 1u])));         \
+            gm_pair_f(w[0][2u * i], w[1][2u * i]),                                            \
+            gm_pair_f(w[2u][2u * i], w[3u][2u * i]),                                          \
+            gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
+            gm_pair_f(w[2u][2u * i + 1u], w[3u][2u * i + 1u]));                               \
     }
 
 uvec4 gm_load_tile(uint idx) { return gm_tile[idx]; }
@@ -511,7 +515,7 @@ void main() {
             const uint base_kp = 16u * t_local;
             const uint comp = 2u * odd + half_q;
             [[unroll]] for (uint p = 0u; p < 16u; p++) {
-                const uint pair_k = gm_pair(gm_round_w(w[2u * p]), gm_round_w(w[2u * p + 1u]));
+                const uint pair_k = gm_pair_f(w[2u * p], w[2u * p + 1u]);
                 const uint peer_k = subgroupShuffleXor(pair_k, 1u);
                 const uint word = odd == 0u
                     ? ((pair_k & 0xffffu) | (peer_k << 16u))

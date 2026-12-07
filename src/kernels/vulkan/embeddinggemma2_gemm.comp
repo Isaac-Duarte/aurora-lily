@@ -8,21 +8,13 @@
 #include "matmul.glsl"
 #include "glm53_quant.glsl"
 
-bfloat16_t eg2_bf16(float f) {
-    uint u = floatBitsToUint(f);
-    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
-    r = (u & 0x7FFFFFFFu) > 0x7F800000u ? u : r;
-    return uintBitsToBFloat16EXT(uint16_t(r >> 16));
-}
+bfloat16_t eg2_bf16(float f) { return bf16(f); }
+bfloat16_t eg2_bf16_w(float f) { return bf16_native(f); }
 
-// Fast weight conversion: finite Q8_0/Q4_K weight, ties away from zero
-// (matches glm53_gemm.comp `gm_round_w`).
-bfloat16_t eg2_bf16_w(float f) {
-    return uintBitsToBFloat16EXT(uint16_t((floatBitsToUint(f) + 0x8000u) >> 16u));
+uint eg2_gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
-
-uint eg2_gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
-uint eg2_gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
 
 float eg2_gelu_tanh(float x) {
     float x3 = x * x * x;
@@ -1582,10 +1574,10 @@ void main() {
             [[unroll]] for (uint r = 0u; r < ST_WR; r++) eg2_decode8(wr[r], k0 + 8u * k8, w[r]);
             [[unroll]] for (uint i = 0u; i < 4u; i++) {
                 eg2_tile[tile_at + 64u * k8 + q + 16u * i] = uvec4(
-                    eg2_gm_pair(eg2_gm_round_w(w[0][2u * i]), eg2_gm_round_w(w[1][2u * i])),
-                    eg2_gm_pair(eg2_gm_round_w(w[2][2u * i]), eg2_gm_round_w(w[3][2u * i])),
-                    eg2_gm_pair(eg2_gm_round_w(w[0][2u * i + 1u]), eg2_gm_round_w(w[1][2u * i + 1u])),
-                    eg2_gm_pair(eg2_gm_round_w(w[2][2u * i + 1u]), eg2_gm_round_w(w[3][2u * i + 1u]))
+                    eg2_gm_pair_f(w[0][2u * i], w[1][2u * i]),
+                    eg2_gm_pair_f(w[2][2u * i], w[3][2u * i]),
+                    eg2_gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),
+                    eg2_gm_pair_f(w[2][2u * i + 1u], w[3][2u * i + 1u])
                 );
             }
         }

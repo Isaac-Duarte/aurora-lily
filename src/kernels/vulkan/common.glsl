@@ -67,11 +67,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 
-// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. The
-// driver's own conversion truncates (Vulkan leaves the rounding of a float
-// conversion to the implementation), so `bfloat16_t(f)` is this function
-// everywhere: the macro takes the constructor's place, the type's other
-// uses stay. A vector is `bf16(v)`; `bf16vec4(v)` of a vec4 would truncate.
+// Native hardware f32 -> bf16 conversion (OpFConvert, no rounding decoration).
+// Borealis lowers it to RNE (a single instruction on AGX3C, fusing with
+// add/mul/fma), flushing FP32 subnormals to zero. Use only in Borealis-layout
+// cooperative-matrix hot loops where inputs are finite normals; portable
+// shaders keep software RNE via bf16() below (RADV lowers untagged OpFConvert
+// to truncation).
+bfloat16_t bf16_native(float f) { return bfloat16_t(f); }
+bf16vec4 bf16_native(vec4 f) { return bf16vec4(f); }
+
+// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. Vulkan
+// leaves untagged OpFConvert rounding implementation-defined (RADV truncates,
+// and hardware f2bf flushes FP32 subnormals), so portable shaders route
+// `bfloat16_t(f)` through this integer RNE helper. A vector is `bf16(v)`.
 bfloat16_t bf16(float f) {
     uint u = floatBitsToUint(f);
     uint r = u + 0x7FFFu + ((u >> 16) & 1u);

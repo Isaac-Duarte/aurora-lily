@@ -576,17 +576,21 @@ fn matrix16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
 }
 
 /// Whether a device's cooperative matrix shapes include the unsaturated
-/// subgroup 16 x 16 x 16 SINT8 x UINT8 -> SINT32 product.
+/// subgroup 16 x 16 x 16 SINT8 x UINT8 -> SINT32 and SINT8 x SINT8 -> SINT32
+/// products.
 fn matrix16_int8(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
     use vk::ComponentTypeKHR as T;
-    props.iter().any(|p| {
-        (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
-            && p.a_type == T::SINT8
-            && p.b_type == T::UINT8
-            && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
-            && p.scope == vk::ScopeKHR::SUBGROUP
-            && p.saturating_accumulation == vk::FALSE
-    })
+    let has = |b_type| {
+        props.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && p.a_type == T::SINT8
+                && p.b_type == b_type
+                && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
+                && p.scope == vk::ScopeKHR::SUBGROUP
+                && p.saturating_accumulation == vk::FALSE
+        })
+    };
+    has(T::UINT8) && has(T::SINT8)
 }
 
 /// Whether a device's cooperative matrix shapes include the subgroup

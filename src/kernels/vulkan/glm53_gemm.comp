@@ -40,7 +40,8 @@
 // are finite).
 uint glm53_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 // glm53_gemm_q8_0_bx and glm53_gemm_q4_k_bx: the dense GEMM with X given

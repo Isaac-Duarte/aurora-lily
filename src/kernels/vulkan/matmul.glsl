@@ -133,7 +133,7 @@ uint mat_a_col(uint e) { return mat_a_odd() | (mat_a_half() << 3) | ((e & 3) << 
 // To store: four floats rounded to bfloats `at` .. of the tensor at
 // `address`, in one 8-byte store (or four of two bytes).
 uvec2 mat_bf16_words(vec4 f) {
-    bf16vec4 h = bf16_native(f);
+    bf16vec4 h = bf16(f);
     return uvec2(pack32(bfloat16BitsToUintEXT(h.xy)), pack32(bfloat16BitsToUintEXT(h.zw)));
 }
 #define MAT_STORE_HALF(address, at, f) U32x2(address).v[(at) / 4] = mat_bf16_words(f)

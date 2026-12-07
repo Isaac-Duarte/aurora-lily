@@ -8,7 +8,7 @@
 #include "matmul.glsl"
 #include "glm53_quant.glsl"
 
-bfloat16_t eg2_bf16(float f) { return bf16_native(f); }
+bfloat16_t eg2_bf16(float f) { return bf16(f); }
 bfloat16_t eg2_bf16_w(float f) { return bf16_native(f); }
 
 uint eg2_gm_pair_f(float lo, float hi) {

@@ -40,7 +40,9 @@
 #include "matmul.glsl"
 
 uint qgg_bf16_bits(float f) {
-    return uint(bfloat16BitsToUintEXT(bf16_native(f)));
+    const uint u = floatBitsToUint(f);
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 float qgg_silu_mul(float g, float u) {

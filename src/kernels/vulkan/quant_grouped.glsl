@@ -87,8 +87,8 @@ void qg_dequant(uint64_t codes, BF16 scales, BF16 biases, uint words, uint group
     uvec4 word = uvec4(code.v[c], code.v[c + words], code.v[c + 2 * words], code.v[c + 3 * words]);
     uint at = tile_at + (k - k0) * 8 + quad;
     [[unroll]] for (uint i = 0; i < 4; ++i) {
-        bf16vec4 w0 = bf16vec4(vec4((word >> (8 * i)) & 0xFu) * s + b);
-        bf16vec4 w1 = bf16vec4(vec4((word >> (8 * i + 4)) & 0xFu) * s + b);
+        bf16vec4 w0 = bf16_native(vec4((word >> (8 * i)) & 0xFu) * s + b);
+        bf16vec4 w1 = bf16_native(vec4((word >> (8 * i + 4)) & 0xFu) * s + b);
         qg_tile[at + 16 * i] =
             uvec4(qg_pair(w0.x, w0.y), qg_pair(w0.z, w0.w), qg_pair(w1.x, w1.y), qg_pair(w1.z, w1.w));
     }

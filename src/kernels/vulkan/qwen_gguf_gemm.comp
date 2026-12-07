@@ -40,7 +40,7 @@
 #include "matmul.glsl"
 
 uint qgg_bf16_bits(float f) {
-    return uint(bfloat16BitsToUintEXT(bfloat16_t(f)));
+    return uint(bfloat16BitsToUintEXT(bf16_native(f)));
 }
 
 float qgg_silu_mul(float g, float u) {
@@ -189,8 +189,8 @@ float qgg_silu_mul(float g, float u) {
 
 uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
 uint gm_pair_f(float lo, float hi) {
-    return pack32(u16vec2(bfloat16BitsToUintEXT(bfloat16_t(lo)),
-                          bfloat16BitsToUintEXT(bfloat16_t(hi))));
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
 
 #ifdef GM_FAST_DECODE8

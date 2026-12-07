@@ -46,7 +46,7 @@
 // Weights k .. k + 4 of four codes' floats q: bf16(q * s + b) directly via
 // native f32 -> bf16 conversion (fuses FMA + narrowing on AGX3).
 bf16vec4 qd_weights(vec4 q, float s, float b) {
-    return bf16vec4(q * s + b);
+    return bf16_native(q * s + b);
 }
 
 // The codes of multiply t of a group as four floats: from the lane's codes

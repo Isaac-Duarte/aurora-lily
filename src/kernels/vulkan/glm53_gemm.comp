@@ -39,7 +39,8 @@
 // float to bfloat bits, rounded to nearest even (no NaN case: the operands
 // are finite).
 uint glm53_bf16_bits(float f) {
-    return uint(bfloat16BitsToUintEXT(bfloat16_t(f)));
+    const uint u = floatBitsToUint(f);
+    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
 }
 
 // glm53_gemm_q8_0_bx and glm53_gemm_q4_k_bx: the dense GEMM with X given
@@ -161,8 +162,8 @@ uint glm53_bf16_bits(float f) {
 shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 uint gm_pair_f(float lo, float hi) {
-    return pack32(u16vec2(bfloat16BitsToUintEXT(bfloat16_t(lo)),
-                          bfloat16BitsToUintEXT(bfloat16_t(hi))));
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
 
 // A thread's share of a step's tile: weights k .. k + 8 of four rows
@@ -485,14 +486,14 @@ void main() {
                 MatA ma;
                 MatB mb;
                 // Element e of the lane's row is value 2 e + odd of the eight.
-                ma[0] = bfloat16_t(odd ? p0.y : p0.x);
-                ma[1] = bfloat16_t(odd ? p0.w : p0.z);
-                ma[2] = bfloat16_t(odd ? p1.y : p1.x);
-                ma[3] = bfloat16_t(odd ? p1.w : p1.z);
-                ma[4] = bfloat16_t(odd ? q0.y : q0.x);
-                ma[5] = bfloat16_t(odd ? q0.w : q0.z);
-                ma[6] = bfloat16_t(odd ? q1.y : q1.x);
-                ma[7] = bfloat16_t(odd ? q1.w : q1.z);
+                ma[0] = bf16_native(odd ? p0.y : p0.x);
+                ma[1] = bf16_native(odd ? p0.w : p0.z);
+                ma[2] = bf16_native(odd ? p1.y : p1.x);
+                ma[3] = bf16_native(odd ? p1.w : p1.z);
+                ma[4] = bf16_native(odd ? q0.y : q0.x);
+                ma[5] = bf16_native(odd ? q0.w : q0.z);
+                ma[6] = bf16_native(odd ? q1.y : q1.x);
+                ma[7] = bf16_native(odd ? q1.w : q1.z);
                 MAT_OF_WORDS(mb, b0)
                 acc0 = coopMatMulAdd(ma, mb, acc0);
                 MAT_OF_WORDS(mb, b1)

@@ -7,9 +7,13 @@ vec4 q4_hi(uint word) { return vec4((uvec4(word) >> uvec4(16, 20, 24, 28)) & 0xF
 // A Q8 code word's four codes, low byte first.
 vec4 q8_codes(uint word) { return vec4((uvec4(word) >> uvec4(0, 8, 16, 24)) & 0xFFu); }
 
-// Native f32 -> bf16 conversion of dequantized weights w = s * q + b.
+// bf16(w) of dequantized weights w = s * q + b, without bf16()'s test for a
+// NaN (5 to 10% of the grouped GEMM's time): a NaN of this arithmetic is the
+// default one or a bfloat operand's, its low half zero, and the rounding
+// leaves such a NaN one.
 bf16vec4 bf16_weight(vec4 w) {
-    return bf16vec4(w);
+    uvec4 u = floatBitsToUint(w);
+    return uintBitsToBFloat16EXT(u16vec4((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16));
 }
 
 // Four bf16 values held as the bits of two words (Metal's

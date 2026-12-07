@@ -14,7 +14,7 @@
 #include "matmul.glsl"
 
 uint g4_bf16_bits(float f) {
-    return uint(bfloat16BitsToUintEXT(bfloat16_t(f)));
+    return uint(bfloat16BitsToUintEXT(bf16_native(f)));
 }
 
 // ---------------------------------------------------------------------------
@@ -37,8 +37,8 @@ uint g4_bf16_bits(float f) {
 shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 uint gm_pair_f(float lo, float hi) {
-    return pack32(u16vec2(bfloat16BitsToUintEXT(bfloat16_t(lo)),
-                          bfloat16BitsToUintEXT(bfloat16_t(hi))));
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
 
 #define GM_STORE_TILE(at, w)                                                                  \

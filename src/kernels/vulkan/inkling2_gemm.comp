@@ -221,12 +221,12 @@
 shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 uint i2_bf16_bits(float f) {
-    return uint(bfloat16BitsToUintEXT(bfloat16_t(f)));
+    return uint(bfloat16BitsToUintEXT(bf16_native(f)));
 }
 float i2_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 uint gm_pair_f(float lo, float hi) {
-    return pack32(u16vec2(bfloat16BitsToUintEXT(bfloat16_t(lo)),
-                          bfloat16BitsToUintEXT(bfloat16_t(hi))));
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
 float i2_tanh(float x) {
     const float t = exp(-2.0 * abs(x));

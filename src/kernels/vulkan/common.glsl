@@ -65,6 +65,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RO
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer BF16RO { bfloat16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RO { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32x2RO { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32x4RO { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RO { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 
 // Native hardware f32 -> bf16 conversion (OpFConvert, no rounding decoration).
@@ -139,6 +144,11 @@ uint64_t arg(uint index) { return lily_dispatch.args[index]; }
 uint arg_u32(uint index) { return U32(lily_dispatch.args[index]).v[0]; }
 int arg_i32(uint index) { return int(arg_u32(index)); }
 float arg_f32(uint index) { return uintBitsToFloat(arg_u32(index)); }
+// Read-only variants for kernels whose Rust wrapper always supplies host
+// constants (never Arg::Gpu / Param::Gpu): SPIR-V NonWritable lets the
+// driver hoist the parameters and derived uniform math into the preamble.
+uint arg_u32_ro(uint index) { return U32RO(lily_dispatch.args[index]).v[0]; }
+float arg_f32_ro(uint index) { return uintBitsToFloat(arg_u32_ro(index)); }
 
 // Metal's dispatchThreads runs exactly the grid's threads; Vulkan runs whole
 // threadgroups. False for a thread past the grid of a Grid::Threads dispatch,

@@ -311,6 +311,28 @@ fn dispatch_read_down(
         Some(inject) => (inject, inj_out),
         None => (down, down_out),
     };
+    #[cfg(target_os = "linux")]
+    {
+        let mut outs = vec![down_out, inv_rms];
+        if inject.is_some() {
+            outs.push(inj_out);
+        }
+        if let Some(act) = act_out {
+            outs.push(act);
+        }
+        for out in outs {
+            crate::kernels::ensure_disjoint(hyper, out, "hc hyper/output")?;
+            crate::kernels::ensure_disjoint(w, out, "hc norm/output")?;
+            crate::kernels::ensure_disjoint_quant(down, out, "hc down weight/output")?;
+            if let Some(inj) = inject {
+                crate::kernels::ensure_disjoint_quant(
+                    inj,
+                    out,
+                    "hc inject weight/output",
+                )?;
+            }
+        }
+    }
     let mut buffers = vec![
         hyper.binding(),
         w.binding(),
@@ -602,6 +624,7 @@ fn dispatch_read_up_mix(
     // eight subgroups; the params are one struct.
     #[cfg(target_os = "linux")]
     {
+        crate::kernels::ensure_disjoint(down, mixed, "hc up activation/output")?;
         let gs = up.group_size;
         ensure!(gs.is_power_of_two(), "quant group {gs} is not a power of two");
         ensure!(

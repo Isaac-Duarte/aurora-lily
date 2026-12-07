@@ -1613,6 +1613,7 @@ impl Dev {
                 reserved: requirements.size as usize,
                 address,
                 file: None,
+                dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
@@ -1727,6 +1728,7 @@ impl Dev {
                 reserved: size as usize,
                 address,
                 file,
+                dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
@@ -1833,6 +1835,15 @@ impl Dev {
                 }
             };
             let fd = OwnedFd::from_raw_fd(fd_raw);
+            let dmabuf_id = match fd_identity(fd.as_raw_fd()) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.device.unmap_memory(memory);
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    return Err(e);
+                }
+            };
             if zero {
                 core::ptr::write_bytes(ptr.as_ptr().cast::<u8>(), 0, len);
             }
@@ -1850,6 +1861,7 @@ impl Dev {
                 reserved: requirements.size as usize,
                 address,
                 file: None,
+                dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
             });
             Ok((buf, fd))
@@ -1879,6 +1891,7 @@ impl Dev {
         );
         let fns = &ext.fns;
         ensure!(len > 0, "importing a zero-byte dma-buf");
+        let dmabuf_id = fd_identity(fd.as_raw_fd())?;
         // SAFETY: `lseek(..., 0, SEEK_END)` on a Linux dma-buf returns its exact byte size.
         let dmabuf_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
         let alloc_size = if dmabuf_size > 0 {
@@ -1996,10 +2009,28 @@ impl Dev {
                 reserved: alloc_size as usize,
                 address,
                 file: None,
+                dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
     }
+}
+
+/// Returns the kernel `(st_dev, st_ino)` identity of a Linux `dma-buf` fd so
+/// distinct `GpuBuffer` handles imported from the same underlying `dma-buf`
+/// can still be recognized as sharing backing storage.
+fn fd_identity(fd: std::os::fd::RawFd) -> Result<(u64, u64)> {
+    let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid for writes and `fd` is an open file descriptor.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    ensure!(
+        rc == 0,
+        "fstat(dma-buf fd {fd}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_dev, st.st_ino))
 }
 
 /// A read-only shared mapping of part of a file, which a buffer over it
@@ -2079,11 +2110,45 @@ pub struct GpuBuffer {
     address: u64,
     /// The file mapping the buffer is made over, unmapped after it.
     file: Option<FileMapping>,
+    /// Kernel `(st_dev, st_ino)` of an exported or imported `dma-buf` backing.
+    dmabuf_id: Option<(u64, u64)>,
     /// Whether [`Residency::keep`] last kept the memory resident.
     kept: Arc<AtomicBool>,
 }
 
 impl GpuBuffer {
+    /// Returns whether two byte ranges `[ao, ao + a_len)` in `self` and
+    /// `[bo, bo + b_len)` in `other` can alias the same underlying memory,
+    /// including distinct `GpuBuffer` handles backed by the same `dma-buf`
+    /// or overlapping host mappings. Empty ranges never overlap.
+    pub(crate) fn ranges_may_overlap(
+        &self,
+        ao: usize,
+        a_len: usize,
+        other: &Self,
+        bo: usize,
+        b_len: usize,
+    ) -> bool {
+        if a_len == 0 || b_len == 0 {
+            return false;
+        }
+        let same_backing = std::ptr::eq(self, other)
+            || (self.dmabuf_id.is_some() && self.dmabuf_id == other.dmabuf_id);
+        if same_backing
+            && ao < bo.saturating_add(b_len)
+            && bo < ao.saturating_add(a_len)
+        {
+            return true;
+        }
+        if let (Some(ap), Some(bp)) = (self.ptr, other.ptr) {
+            let a0 = (ap.as_ptr() as usize).saturating_add(ao);
+            let b0 = (bp.as_ptr() as usize).saturating_add(bo);
+            if a0 < b0.saturating_add(b_len) && b0 < a0.saturating_add(a_len) {
+                return true;
+            }
+        }
+        false
+    }
     /// The buffer's address on the GPU.
     pub fn address(&self) -> u64 {
         self.address
@@ -3550,7 +3615,12 @@ impl MetalContext {
     ///
     /// # Safety
     ///
-    /// As on Metal.
+    /// As on Metal. In addition, the imported range must not alias the same
+    /// underlying physical memory as another live buffer through a separate
+    /// virtual mapping (e.g. a second `MAP_SHARED` mapping, including one
+    /// created via `new_buffer_mapped`) when one is passed as a `readonly`
+    /// input and the other as a writable output in the same dispatch,
+    /// regardless of which buffer is the output.
     pub unsafe fn new_buffer_no_copy(
         &self,
         ptr: NonNull<c_void>,

@@ -6837,3 +6837,360 @@ fn hc_read_q8_0_wide_m5_to_m8_matches_m1_bit_for_bit() {
         );
     }
 }
+
+/// Fused router top-k + expert grouping (`qg_moe_router_topk_group_e8` and
+/// `_slots_e8`) matches unfused `moe_router_topk_rows` + `dispatch_moe_group`
+/// bit-for-bit across `m = 2..=4` and both `renorm` settings.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_router_topk_group_e8_matches_unfused() {
+    let ctx = MetalContext::new().unwrap();
+    let mut rng = StdRng::seed_from_u64(0x2026_1207);
+    let (e, k, cap) = (256usize, 8usize, 4usize);
+    let slot_map: Vec<u32> =
+        (0..e as u32).map(|i| if i % 7 == 0 { 999 } else { i % 64 }).collect();
+    let t_slot_of =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_map), &[e], DType::U32)
+            .unwrap();
+    for m in 2..=4usize {
+        let (_, t_logits_1d) = bf16_input(&ctx, &mut rng, m * e);
+        let t_logits = t_logits_1d.view(0, &[m, e]).unwrap();
+        for renorm in [false, true] {
+            for use_slots in [false, true] {
+                let ref_idx = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
+                let ref_sc = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
+                let ref_grp = MoeGroupScratch::new(&ctx, m * k, e, 512, 64).unwrap();
+                let fused_idx = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
+                let fused_sc = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
+                let fused_grp = MoeGroupScratch::new(&ctx, m * k, e, 512, 64).unwrap();
+                let slot_of = use_slots.then_some(&t_slot_of);
+                let n_slots = if use_slots { 64 } else { e };
+                run(&ctx, |p| {
+                    crate::kernels::moe::moe_router_topk_rows(
+                        &ctx, p, &t_logits, &ref_idx, &ref_sc, renorm,
+                    )
+                    .unwrap();
+                    p.memory_barrier().unwrap();
+                    dispatch_moe_group(
+                        &ctx,
+                        p,
+                        &ref_idx,
+                        &ref_grp,
+                        slot_of,
+                        m * k,
+                        e,
+                        n_slots,
+                        cap,
+                        256,
+                        false,
+                    )
+                    .unwrap();
+                    moe_router_topk_group_e8(
+                        &ctx,
+                        p,
+                        &t_logits,
+                        &fused_idx,
+                        &fused_sc,
+                        &fused_grp,
+                        slot_of.map(|t| (t, n_slots)),
+                        m,
+                        e,
+                        k,
+                        renorm,
+                        cap,
+                    )
+                    .unwrap();
+                });
+                assert_eq!(
+                    fused_idx.to_u32().unwrap(),
+                    ref_idx.to_u32().unwrap(),
+                    "idx m={m} renorm={renorm} slots={use_slots}"
+                );
+                if renorm {
+                    assert_eq!(
+                        fused_sc.raw_bytes(),
+                        ref_sc.raw_bytes(),
+                        "scores m={m} renorm=true slots={use_slots}"
+                    );
+                } else {
+                    assert_close(
+                        &fused_sc.to_f32().unwrap(),
+                        &ref_sc.to_f32().unwrap(),
+                        1e-6,
+                        1e-6,
+                    );
+                }
+                let ref_tc = ref_grp.tile_count.to_u32().unwrap()[0] as usize;
+                let fused_tc = fused_grp.tile_count.to_u32().unwrap()[0] as usize;
+                assert_eq!(
+                    fused_tc, ref_tc,
+                    "tile_count m={m} renorm={renorm} slots={use_slots}"
+                );
+                assert_eq!(
+                    &fused_grp.tiles.to_u32().unwrap()[..fused_tc * 3],
+                    &ref_grp.tiles.to_u32().unwrap()[..ref_tc * 3],
+                    "tiles m={m} renorm={renorm} slots={use_slots}"
+                );
+                assert_eq!(
+                    &fused_grp.pairs.to_u32().unwrap()[..m * k],
+                    &ref_grp.pairs.to_u32().unwrap()[..m * k],
+                    "pairs m={m} renorm={renorm} slots={use_slots}"
+                );
+            }
+        }
+    }
+}
+
+/// Fused SwiGLU + Q8_0 GEMV (`gemv_q8_0_from_swiglu`) matches unfused
+/// `silu_mul_bf16` + `gemv_sets` bit-for-bit across `m = 1..=8`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_0_from_swiglu_matches_unfused() {
+    let ctx = MetalContext::new().unwrap();
+    let mut rng = StdRng::seed_from_u64(0x2026_1208);
+    let (n, k) = (64usize, 512usize);
+    let raw_w = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+    let w = QWeight::from_bytes(&ctx, &raw_w, GgmlType::Q8_0, k, n).unwrap();
+    for m in 1..=GEMV_MAX_ROWS_WIDE {
+        let (_, t_gate) = bf16_input(&ctx, &mut rng, m * k);
+        let (_, t_up) = bf16_input(&ctx, &mut rng, m * k);
+        let t_act = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+        let y_ref = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        let y_fused = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            crate::kernels::elementwise::silu_mul_bf16(&ctx, p, &t_gate, &t_up, &t_act)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            gemv_sets(&ctx, p, &t_act, &[(&w, &y_ref)], m, k, None).unwrap();
+            gemv_q8_0_from_swiglu(&ctx, p, &t_gate, &t_up, &w, &y_fused, m).unwrap();
+        });
+        assert_eq!(
+            y_fused.raw_bytes(),
+            y_ref.raw_bytes(),
+            "gemv_q8_0_from_swiglu m={m}"
+        );
+    }
+}
+
+/// Fused Q8_0 GEMV + HC inject (`gemv_q8_0_hc_inject`) matches unfused
+/// `gemv_sets` + `hc_inject_bf16` bit-for-bit across `m = 1..=8`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_0_hc_inject_matches_unfused() {
+    let ctx = MetalContext::new().unwrap();
+    let mut rng = StdRng::seed_from_u64(0x2026_1209);
+    let (h, k, g) = (64usize, 256usize, 4usize);
+    let raw_w = random_blocks(&mut rng, GgmlType::Q8_0, h * k);
+    let w = QWeight::from_bytes(&ctx, &raw_w, GgmlType::Q8_0, k, h).unwrap();
+    for m in 1..=GEMV_MAX_ROWS_WIDE {
+        let (_, t_x) = bf16_input(&ctx, &mut rng, m * k);
+        let (_, t_inj) = bf16_input(&ctx, &mut rng, m * g);
+        let (h_vals, t_hyper_ref) = bf16_input(&ctx, &mut rng, m * g * h);
+        let t_hyper_fused =
+            Tensor::from_f32_as_bf16(&ctx, &h_vals, &[m, g * h]).unwrap();
+        let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemv_sets(&ctx, p, &t_x, &[(&w, &t_branch)], m, k, None).unwrap();
+            p.memory_barrier().unwrap();
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx,
+                p,
+                &t_hyper_ref,
+                &t_branch,
+                &t_inj,
+                h,
+                g,
+            )
+            .unwrap();
+            gemv_q8_0_hc_inject(
+                &ctx,
+                p,
+                &t_x,
+                &w,
+                HcInjectTarget { hyper: &t_hyper_fused, inj: &t_inj, g },
+                m,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            t_hyper_fused.raw_bytes(),
+            t_hyper_ref.raw_bytes(),
+            "gemv_q8_0_hc_inject m={m}"
+        );
+    }
+}
+
+/// Fused MoE down/combine + HC inject (`moe_down_hc_inject` and
+/// `moe_verify_grouped_hc_inject`) match unfused `moe_down`/`moe_verify_grouped`
+/// + `hc_inject_bf16` bit-for-bit.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_hc_inject_epilogues_match_unfused() {
+    let ctx = MetalContext::new().unwrap();
+    let mut rng = StdRng::seed_from_u64(0x2026_1210);
+    let (experts, ff, h, used, g) = (8usize, 512usize, 64usize, 4usize, 4usize);
+    let raw_g = random_blocks(&mut rng, GgmlType::Q6K, experts * ff * 256);
+    let raw_u = random_blocks(&mut rng, GgmlType::Q6K, experts * ff * 256);
+    let raw_d = random_blocks(&mut rng, GgmlType::Q6K, experts * h * ff);
+    let wg =
+        QWeight::from_bytes(&ctx, &raw_g, GgmlType::Q6K, 256, experts * ff).unwrap();
+    let wu =
+        QWeight::from_bytes(&ctx, &raw_u, GgmlType::Q6K, 256, experts * ff).unwrap();
+    let wd = QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q6K, ff, experts * h).unwrap();
+
+    // 1. moe_down_hc_inject (m = 1, 2)
+    for m in [1usize, 2] {
+        let (_, tact) = bf16_input(&ctx, &mut rng, m * used * ff);
+        let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+        let (_, tsg) = bf16_input(&ctx, &mut rng, m);
+        let (_, tinj) = bf16_input(&ctx, &mut rng, m * g);
+        let (hv, t_hyper_ref) = bf16_input(&ctx, &mut rng, m * g * h);
+        let t_hyper_fused = Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).unwrap();
+        let sel: Vec<u32> =
+            (0..m * used).map(|s| ((s * 3 + 1) % experts) as u32).collect();
+        let scores: Vec<f32> =
+            (0..m * used).map(|_| rng.gen_range(0.05..0.4)).collect();
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[m * used],
+            DType::U32,
+        )
+        .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &scores, &[m * used]).unwrap();
+        let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_down(
+                &ctx,
+                p,
+                &wd,
+                ff,
+                h,
+                &tact,
+                &tsel,
+                &tsc,
+                Some(SharedAdd { out: &tsh, gate: &tsg }),
+                &t_branch,
+                m,
+                used,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx,
+                p,
+                &t_hyper_ref,
+                &t_branch,
+                &tinj,
+                h,
+                g,
+            )
+            .unwrap();
+            moe_down_hc_inject(
+                &ctx,
+                p,
+                &wd,
+                ff,
+                h,
+                &tact,
+                &tsel,
+                &tsc,
+                Some(SharedAdd { out: &tsh, gate: &tsg }),
+                HcInjectTarget { hyper: &t_hyper_fused, inj: &tinj, g },
+                m,
+                used,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            t_hyper_fused.raw_bytes(),
+            t_hyper_ref.raw_bytes(),
+            "moe_down_hc_inject m={m}"
+        );
+    }
+
+    // 2. moe_verify_grouped_hc_inject (m = 2, 3, 4)
+    for m in 2..=4usize {
+        let (_, tx) = bf16_input(&ctx, &mut rng, m * 256);
+        let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+        let (_, tsg) = bf16_input(&ctx, &mut rng, m);
+        let (_, tinj) = bf16_input(&ctx, &mut rng, m * g);
+        let (hv, t_hyper_ref) = bf16_input(&ctx, &mut rng, m * g * h);
+        let t_hyper_fused = Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).unwrap();
+        let sel: Vec<u32> =
+            (0..m * used).map(|s| ((s * 5 + 1) % experts) as u32).collect();
+        let scores: Vec<f32> =
+            (0..m * used).map(|_| rng.gen_range(0.05..0.4)).collect();
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[m * used],
+            DType::U32,
+        )
+        .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &scores, &[m * used]).unwrap();
+        let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+        let sc_ref = MoeGroupScratch::new(&ctx, m * used, experts, ff, h).unwrap();
+        let sc_fused = MoeGroupScratch::new(&ctx, m * used, experts, ff, h).unwrap();
+        run(&ctx, |p| {
+            moe_verify_grouped(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &t_branch,
+                &sc_ref,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx,
+                p,
+                &t_hyper_ref,
+                &t_branch,
+                &tinj,
+                h,
+                g,
+            )
+            .unwrap();
+            moe_verify_grouped_hc_inject(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &t_branch,
+                &sc_fused,
+                None,
+                m,
+                used,
+                experts,
+                false,
+                HcInjectTarget { hyper: &t_hyper_fused, inj: &tinj, g },
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            t_hyper_fused.raw_bytes(),
+            t_hyper_ref.raw_bytes(),
+            "moe_verify_grouped_hc_inject m={m}"
+        );
+    }
+}

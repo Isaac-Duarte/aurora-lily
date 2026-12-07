@@ -861,6 +861,8 @@ pub(crate) struct PrefillMoeIo<'a> {
     pub mlp_act: &'a Tensor,
     /// Dequant staging for the batched fallback GEMM.
     pub dequant: &'a Tensor,
+    /// Optional fused in-place hyper-connection inject epilogue target.
+    pub hc_inject: Option<qwen_gguf::HcInjectTarget<'a>>,
 }
 
 /// The prefill MoE FFN, GPU-resident end to end: router GEMM → per-row
@@ -872,6 +874,7 @@ pub(crate) struct PrefillMoeIo<'a> {
 /// union of the routed experts; down + combine + shared add per row), the
 /// batched shape of the decode gathers. No host round-trip and no per-layer
 /// allocations, so the whole chunk stays in one command buffer.
+/// Returns `true` when `io.hc_inject` was fused directly into `hyper`.
 pub(crate) fn prefill_moe(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -879,7 +882,7 @@ pub(crate) fn prefill_moe(
     moe_w: &MoeWeights,
     io: &PrefillMoeIo<'_>,
     ms: &PrefillMoeScratch,
-) -> Result<()> {
+) -> Result<bool> {
     let m = io.x.shape()[0];
     let (e, top_k, inter) = (dims.num_experts, dims.top_k, dims.moe_intermediate);
     let h = dims.hidden;
@@ -1036,7 +1039,7 @@ pub(crate) fn prefill_moe(
                 top_k,
             )?;
             pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
-            return moe::moe_smallm_down_combine(
+            moe::moe_smallm_down_combine(
                 ctx,
                 pass,
                 moe_w.expert_down.affine()?,
@@ -1048,7 +1051,8 @@ pub(crate) fn prefill_moe(
                 &ms.shared_gate,
                 io.out,
                 top_k,
-            );
+            )?;
+            return Ok(false);
         }
     };
 
@@ -1241,7 +1245,8 @@ pub(crate) fn prefill_moe(
         &ms.shared_gate,
         io.out,
         top_k,
-    )
+    )?;
+    Ok(false)
 }
 
 /// With a served expert cache: starts resolving the routed ids in `indices`
@@ -1305,6 +1310,8 @@ pub(crate) struct DecodeMoeIo<'a> {
     pub mlp_gate: &'a Tensor,
     pub mlp_up: &'a Tensor,
     pub mlp_act: &'a Tensor,
+    /// Optional fused in-place hyper-connection inject epilogue target.
+    pub hc_inject: Option<qwen_gguf::HcInjectTarget<'a>>,
 }
 
 /// The decode MoE FFN, fully on-GPU: router GEMV + softmax/top-k kernel,
@@ -1313,6 +1320,7 @@ pub(crate) struct DecodeMoeIo<'a> {
 /// combine into `io.out`. Encoded for a concurrent pass: every inter-level
 /// data edge is marked with a barrier except the final write, which the
 /// caller orders.
+/// Returns `true` when `io.hc_inject` was fused directly into `hyper`.
 pub(crate) fn decode_moe(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -1320,7 +1328,7 @@ pub(crate) fn decode_moe(
     moe_w: &MoeWeights,
     io: &DecodeMoeIo<'_>,
     ms: &MoeScratch,
-) -> Result<()> {
+) -> Result<bool> {
     let inter = dims.moe_intermediate;
     // The shared expert reads only `x` and writes only its own scratch, so
     // its whole chain is independent of the router and of the expert gathers;
@@ -1328,7 +1336,7 @@ pub(crate) fn decode_moe(
     let shared = &moe_w.shared;
 
     if crate::ablate::on(crate::ablate::Group::Moe) {
-        return Ok(());
+        return Ok(false);
     }
     if moe_w.expert_gate.gguf().is_some() {
         return gguf_decode_moe(ctx, pass, dims, moe_w, io, ms);
@@ -1371,7 +1379,7 @@ pub(crate) fn decode_moe(
     };
 
     if crate::ablate::on(crate::ablate::Group::Gather) {
-        return Ok(());
+        return Ok(false);
     }
     moe::moe_gather_gemv_gate_up(
         ctx,
@@ -1389,7 +1397,7 @@ pub(crate) fn decode_moe(
     pass.level_barrier(&[&ms.act, &ms.shared_out])?;
 
     if crate::ablate::on(crate::ablate::Group::Down) {
-        return Ok(());
+        return Ok(false);
     }
     moe::moe_gather_gemv_down_combine(
         ctx,
@@ -1401,7 +1409,8 @@ pub(crate) fn decode_moe(
         &ms.scores,
         Some((&ms.shared_out, &ms.shared_gate)),
         io.out,
-    )
+    )?;
+    Ok(false)
 }
 
 /// The single GGUF part of an expert stack.
@@ -1422,9 +1431,24 @@ fn gguf_decode_moe(
     moe_w: &MoeWeights,
     io: &DecodeMoeIo<'_>,
     ms: &MoeScratch,
-) -> Result<()> {
+) -> Result<bool> {
     let (inter, k) = (dims.moe_intermediate, dims.top_k);
     let shared = &moe_w.shared;
+    #[cfg(target_os = "linux")]
+    let fused_sh_down = shared.down_proj.gguf().and_then(|d| {
+        (d.parts.len() == 1
+            && qwen_gguf::gemv_q8_0_from_swiglu_supported(
+                ctx,
+                &d.parts[0],
+                io.mlp_gate,
+                io.mlp_up,
+                1,
+            ))
+        .then_some(&d.parts[0])
+    });
+    #[cfg(not(target_os = "linux"))]
+    let fused_sh_down: Option<&qwen_gguf::QWeight> = None;
+
     linear_gemv_sets(
         ctx,
         pass,
@@ -1436,21 +1460,38 @@ fn gguf_decode_moe(
         ],
     )?;
     pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
-    if !moe::moe_router_topk_silu_fused(
-        ctx,
-        pass,
-        &ms.router_logits,
-        &ms.indices,
-        &ms.scores,
-        io.mlp_gate,
-        io.mlp_up,
-        io.mlp_act,
-        dims.norm_topk_prob,
-    )? {
+    if let Some(sh_down) = fused_sh_down {
         router_select_decode(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
-        silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+        if moe_w.slot_of.is_none() {
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                1,
+            )?;
+        }
+        pass.level_barrier(&[&ms.indices, &ms.scores])?;
+    } else {
+        if !moe::moe_router_topk_silu_fused(
+            ctx,
+            pass,
+            &ms.router_logits,
+            &ms.indices,
+            &ms.scores,
+            io.mlp_gate,
+            io.mlp_up,
+            io.mlp_act,
+            dims.norm_topk_prob,
+        )? {
+            router_select_decode(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+        }
+        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
     }
-    pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
     let (gate_w, up_w, down_w) = (
         expert_part(&moe_w.expert_gate)?,
         expert_part(&moe_w.expert_up)?,
@@ -1464,7 +1505,20 @@ fn gguf_decode_moe(
             // down projection on the GPU while the cache thread resolves hits
             // or streams missing experts from disk.
             let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k)?;
-            linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+            if let Some(sh_down) = fused_sh_down {
+                #[cfg(target_os = "linux")]
+                qwen_gguf::gemv_q8_0_from_swiglu(
+                    ctx,
+                    pass,
+                    io.mlp_gate,
+                    io.mlp_up,
+                    sh_down,
+                    &ms.shared_out,
+                    1,
+                )?;
+            } else {
+                linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+            }
             resolve_experts_wait(pass, pending)?;
             if inline_slot {
                 (&ms.indices, Some(table))
@@ -1489,10 +1543,22 @@ fn gguf_decode_moe(
         1,
         k,
     )?;
-    if moe_w.slot_of.is_none() {
+    if moe_w.slot_of.is_none() && fused_sh_down.is_none() {
         linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
     }
     pass.level_barrier(&[&ms.act, &ms.shared_out])?;
+    let shared_add = Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate });
+    #[cfg(target_os = "linux")]
+    if inline_table.is_none()
+        && let Some(hc) = io.hc_inject
+        && qwen_gguf::moe_down_hc_inject_supported(down_w, inter, &ms.act, 1, hc.g)
+    {
+        qwen_gguf::moe_down_hc_inject(
+            ctx, pass, down_w, inter, dims.hidden, &ms.act, slots, &ms.scores, shared_add,
+            hc, 1, k,
+        )?;
+        return Ok(true);
+    }
     qwen_gguf::moe_down_slotted(
         ctx,
         pass,
@@ -1503,11 +1569,12 @@ fn gguf_decode_moe(
         slots,
         inline_table,
         &ms.scores,
-        Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate }),
+        shared_add,
         io.out,
         1,
         k,
-    )
+    )?;
+    Ok(false)
 }
 
 /// Rows from which GGUF experts in prefill take the grouped GEMMs on the
@@ -1525,10 +1592,37 @@ fn gguf_prefill_moe(
     moe_w: &MoeWeights,
     io: &PrefillMoeIo<'_>,
     ms: &PrefillMoeScratch,
-) -> Result<()> {
+) -> Result<bool> {
     let m = io.x.shape()[0];
     let (inter, k) = (dims.moe_intermediate, dims.top_k);
     let shared = &moe_w.shared;
+    let (gate, up, down) = (
+        expert_part(&moe_w.expert_gate)?,
+        expert_part(&moe_w.expert_up)?,
+        expert_part(&moe_w.expert_down)?,
+    );
+    let verify_grouped_sc = ms.gguf.as_ref().filter(|sc| {
+        qwen_gguf::use_verify_grouped_moe_for(ctx, gate.ty, down.ty, m)
+            && gate.cols.is_multiple_of(256)
+            && inter.is_multiple_of(256)
+            && down.cols == inter
+            && down.cols == sc.down_cols()
+    });
+    #[cfg(target_os = "linux")]
+    let fused_sh_down = shared.down_proj.gguf().and_then(|d| {
+        (d.parts.len() == 1
+            && qwen_gguf::gemv_q8_0_from_swiglu_supported(
+                ctx,
+                &d.parts[0],
+                io.mlp_gate,
+                io.mlp_up,
+                m,
+            ))
+        .then_some(&d.parts[0])
+    });
+    #[cfg(not(target_os = "linux"))]
+    let fused_sh_down: Option<&qwen_gguf::QWeight> = None;
+
     let grouped = gguf_project_sets(
         ctx,
         pass,
@@ -1554,42 +1648,163 @@ fn gguf_prefill_moe(
         project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
     }
     pass.level_barrier(&[&ms.router_logits, io.mlp_gate, io.mlp_up, &ms.shared_gate])?;
-    if !moe::moe_router_topk_rows_silu_fused(
-        ctx,
-        pass,
-        &ms.router_logits,
-        &ms.indices,
-        &ms.scores,
-        io.mlp_gate,
-        io.mlp_up,
-        io.mlp_act,
-        dims.norm_topk_prob,
-    )? {
+    #[cfg(target_os = "linux")]
+    let fused_router_group = verify_grouped_sc.is_some()
+        && moe_w.slot_of.is_none()
+        && (2..=4).contains(&m)
+        && (1..=256).contains(&dims.num_experts)
+        && (1..=8).contains(&k)
+        && m * k <= 32
+        && ms.router_logits.dtype() == DType::BF16;
+    #[cfg(not(target_os = "linux"))]
+    let fused_router_group = false;
+
+    let mut shared_out_ready = false;
+    if fused_router_group {
+        #[cfg(target_os = "linux")]
+        if let Some(sc) = verify_grouped_sc {
+            qwen_gguf::moe_router_topk_group_e8(
+                ctx,
+                pass,
+                &ms.router_logits,
+                &ms.indices,
+                &ms.scores,
+                sc,
+                None,
+                m,
+                dims.num_experts,
+                k,
+                dims.norm_topk_prob,
+                4,
+            )?;
+        }
+        if let Some(sh_down) = fused_sh_down {
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
+            shared_out_ready = true;
+        } else {
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+            project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
+        }
+    } else if let Some(sh_down) = fused_sh_down {
         router_select_rows(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
-        silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-    }
-    pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
-    let (gate, up, down) = (
-        expert_part(&moe_w.expert_gate)?,
-        expert_part(&moe_w.expert_up)?,
-        expert_part(&moe_w.expert_down)?,
-    );
-    let pending_experts = if moe_w.slot_of.is_some() {
-        resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?
+        if moe_w.slot_of.is_none() {
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
+            shared_out_ready = true;
+        } else {
+            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            let pending_experts = resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?;
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            resolve_experts_wait(pass, pending_experts)?;
+        }
     } else {
-        None
-    };
-    project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
-    resolve_experts_wait(pass, pending_experts)?;
-    if let Some(sc) = &ms.gguf
-        && qwen_gguf::use_verify_grouped_moe_for(ctx, gate.ty, down.ty, m)
-        && gate.cols.is_multiple_of(256)
-        && inter.is_multiple_of(256)
-        && down.cols == inter
-        && down.cols == sc.down_cols()
-    {
-        pass.level_barrier(&[&ms.shared_out])?;
-        return qwen_gguf::moe_verify_grouped(
+        if !moe::moe_router_topk_rows_silu_fused(
+            ctx,
+            pass,
+            &ms.router_logits,
+            &ms.indices,
+            &ms.scores,
+            io.mlp_gate,
+            io.mlp_up,
+            io.mlp_act,
+            dims.norm_topk_prob,
+        )? {
+            router_select_rows(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+        }
+        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        let pending_experts = if moe_w.slot_of.is_some() {
+            resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?
+        } else {
+            None
+        };
+        project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
+        resolve_experts_wait(pass, pending_experts)?;
+    }
+    if let Some(sc) = verify_grouped_sc {
+        if !shared_out_ready {
+            pass.level_barrier(&[&ms.shared_out])?;
+        }
+        let shared_add = qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate };
+        #[cfg(target_os = "linux")]
+        if let Some(hc) = io.hc_inject
+            && qwen_gguf::moe_combine_hc_inject_enabled()
+        {
+            qwen_gguf::moe_verify_grouped_hc_inject(
+                ctx,
+                pass,
+                gate,
+                up,
+                down,
+                inter,
+                dims.hidden,
+                io.x,
+                &ms.indices,
+                &ms.scores,
+                shared_add,
+                io.out,
+                sc,
+                moe_w.slot_of.as_ref(),
+                m,
+                k,
+                dims.num_experts,
+                fused_router_group,
+                hc,
+            )?;
+            return Ok(true);
+        }
+        if fused_router_group {
+            qwen_gguf::moe_verify_grouped_pregrouped(
+                ctx,
+                pass,
+                gate,
+                up,
+                down,
+                inter,
+                dims.hidden,
+                io.x,
+                &ms.indices,
+                &ms.scores,
+                shared_add,
+                io.out,
+                sc,
+                moe_w.slot_of.as_ref(),
+                m,
+                k,
+                dims.num_experts,
+            )?;
+            return Ok(false);
+        }
+        qwen_gguf::moe_verify_grouped(
             ctx,
             pass,
             gate,
@@ -1600,14 +1815,15 @@ fn gguf_prefill_moe(
             io.x,
             &ms.indices,
             &ms.scores,
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+            shared_add,
             io.out,
             sc,
             moe_w.slot_of.as_ref(),
             m,
             k,
             dims.num_experts,
-        );
+        )?;
+        return Ok(false);
     }
     if let Some(sc) = &ms.gguf
         && qwen_gguf::use_g16_kernels(ctx)
@@ -1618,7 +1834,7 @@ fn gguf_prefill_moe(
         && down.cols == sc.down_cols()
     {
         pass.level_barrier(&[&ms.shared_out])?;
-        return qwen_gguf::moe_grouped_sgemm(
+        qwen_gguf::moe_grouped_sgemm(
             ctx,
             pass,
             gate,
@@ -1636,7 +1852,8 @@ fn gguf_prefill_moe(
             m,
             k,
             dims.num_experts,
-        );
+        )?;
+        return Ok(false);
     }
     if let Some(sc) = &ms.gguf
         && ctx.matrix_units()
@@ -1649,7 +1866,7 @@ fn gguf_prefill_moe(
         && dims.hidden.is_multiple_of(64)
     {
         pass.level_barrier(&[&ms.shared_out])?;
-        return qwen_gguf::moe_grouped(
+        qwen_gguf::moe_grouped(
             ctx,
             pass,
             gate,
@@ -1667,7 +1884,8 @@ fn gguf_prefill_moe(
             m,
             k,
             dims.num_experts,
-        );
+        )?;
+        return Ok(false);
     }
     let inline_slot = moe_w.slot_of.is_some()
         && qwen_gguf::moe_supports_inline_slot_of(gate, down, inter, m);
@@ -1694,6 +1912,18 @@ fn gguf_prefill_moe(
         k,
     )?;
     pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+    let shared_add = Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate });
+    #[cfg(target_os = "linux")]
+    if inline_table.is_none()
+        && let Some(hc) = io.hc_inject
+        && qwen_gguf::moe_down_hc_inject_supported(down, inter, &ms.ea, m, hc.g)
+    {
+        qwen_gguf::moe_down_hc_inject(
+            ctx, pass, down, inter, dims.hidden, &ms.ea, slots, &ms.scores, shared_add,
+            hc, m, k,
+        )?;
+        return Ok(true);
+    }
     qwen_gguf::moe_down_slotted(
         ctx,
         pass,
@@ -1704,11 +1934,12 @@ fn gguf_prefill_moe(
         slots,
         inline_table,
         &ms.scores,
-        Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate }),
+        shared_add,
         io.out,
         m,
         k,
-    )
+    )?;
+    Ok(false)
 }
 
 /// GGUF prefill MoE when the shared expert SwiGLU FFN is already running in

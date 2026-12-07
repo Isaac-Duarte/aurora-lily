@@ -977,6 +977,25 @@ pub struct SharedAdd<'a> {
     pub gate: &'a Tensor,
 }
 
+/// Optional in-place hyper-connection inject epilogue target: writes
+/// `hyper[r, g * H + i] = bf16(hyper[r, g * H + i] + bf16(branch[r, i]) * 2*sigmoid(inj[r, g] / G))`
+/// directly in the producer kernel instead of materializing `branch` and
+/// launching a separate `hc_inject_bf16` dispatch + barrier.
+#[derive(Clone, Copy)]
+pub struct HcInjectTarget<'a> {
+    pub hyper: &'a Tensor,
+    pub inj: &'a Tensor,
+    pub g: usize,
+}
+
+fn hc_epilogue_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var_os("LILY_HC_FUSE_EPILOGUE").is_none_or(|v| v != "0")
+    })
+}
+
 /// Routed experts' down projections combined: `out[i] = sum_s scores[i *
 /// used + s] * bf16(down_{sel[i][s]} act[i * used + s]) (+ sigmoid(gate[i])
 /// * shared[i])`, rounded to bfloat16. Each slot has `ff` activations; the
@@ -1201,6 +1220,113 @@ pub fn moe_down_slotted(
             grid,
         )
     }
+}
+
+/// Whether [`moe_down_hc_inject`] can fuse `hc_inject_bf16` directly into
+/// `qg_g16_moe_down2_q6_k_hc_inject`.
+#[cfg(target_os = "linux")]
+pub fn moe_down_hc_inject_supported(
+    down: &QWeight,
+    ff: usize,
+    act: &Tensor,
+    m: usize,
+    g: usize,
+) -> bool {
+    hc_epilogue_enabled()
+        && g16_kernels_enabled()
+        && i8_decode_enabled()
+        && down.ty == GgmlType::Q6K
+        && ff == 512
+        && (1..=GEMV_MAX_ROWS).contains(&m)
+        && (1..=32).contains(&g)
+        && act.binding().1.is_multiple_of(4)
+        && !old_moe()
+}
+
+/// [`moe_down`] with a fused in-place hyper-connection inject epilogue
+/// (`qg_g16_moe_down2_q6_k_hc_inject`): updates `hc.hyper` directly.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    act: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: Option<SharedAdd<'_>>,
+    hc: HcInjectTarget<'_>,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    ensure!(
+        moe_down_hc_inject_supported(down, ff, act, m, hc.g),
+        "moe_down_hc_inject unsupported shape"
+    );
+    ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
+    ensure!(ff <= down.cols, "down rows of {} for {ff} activations", down.cols);
+    ensure!(act.dtype() == DType::BF16 && act.numel() >= m * used * ff, "down input");
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= m * used, "selection");
+    ensure!(scores.dtype() == DType::F32 && scores.numel() >= m * used, "scores");
+    ensure!(
+        hc.hyper.dtype() == DType::BF16 && hc.hyper.numel() >= m * hc.g * hidden,
+        "hc inject hyper"
+    );
+    ensure!(
+        hc.inj.dtype() == DType::BF16 && hc.inj.numel() >= m * hc.g,
+        "hc inject logits"
+    );
+    let mut flags = 0usize;
+    let (sh_out, sh_gate) = match &shared {
+        Some(s) => {
+            ensure!(
+                s.out.dtype() == DType::BF16 && s.out.numel() >= m * hidden,
+                "shared expert output"
+            );
+            ensure!(s.gate.numel() >= m, "shared expert gate");
+            flags |= 1;
+            match s.gate.dtype() {
+                DType::BF16 => flags |= 2,
+                DType::F32 => {}
+                other => anyhow::bail!("shared expert gate of {other:?}"),
+            }
+            (s.out, s.gate)
+        }
+        None => (hc.hyper, scores),
+    };
+    let pipeline =
+        ctx.pipeline("qg_g16_moe_down2_q6_k_hc_inject", SOURCE, MslVersion::V3_1)?;
+    let inv_g = 1.0f32 / hc.g as f32;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            down.t.binding(),
+            act.binding(),
+            sel.binding(),
+            scores.binding(),
+            sh_out.binding(),
+            sh_gate.binding(),
+            hc.hyper.binding(),
+            hc.inj.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(hidden),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(flags),
+            &u32_bytes(down.rows / hidden),
+            &u32_bytes(m),
+            &u32_bytes(hc.g),
+            &inv_g.to_le_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden.div_ceil(8), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
 }
 
 /// Scratch of [`moe_grouped`] for runs of up to `pairs` (row, slot) pairs.
@@ -2157,6 +2283,84 @@ fn dispatch_moe_combine(
     )
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_moe_combine_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sc: &MoeGroupScratch,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    hc: HcInjectTarget<'_>,
+    m: usize,
+    used: usize,
+    hidden: usize,
+) -> Result<()> {
+    ensure!(
+        hc.hyper.dtype() == DType::BF16 && hc.hyper.numel() >= m * hc.g * hidden,
+        "moe combine hc inject hyper"
+    );
+    ensure!(
+        hc.inj.dtype() == DType::BF16 && hc.inj.numel() >= m * hc.g,
+        "moe combine hc inject logits"
+    );
+    let gate_bf16 = match shared.gate.dtype() {
+        DType::BF16 => 1,
+        DType::F32 => 0,
+        other => anyhow::bail!("shared expert gate of {other:?}"),
+    };
+    let inv_g = 1.0f32 / hc.g as f32;
+    if hidden.is_multiple_of(4)
+        && sc.down.binding().1.is_multiple_of(4)
+        && shared.out.binding().1.is_multiple_of(4)
+        && hc.hyper.binding().1.is_multiple_of(4)
+    {
+        let h4 = hidden / 4;
+        let combine =
+            ctx.pipeline("qg_moe_combine_hc_inject_vec4", SOURCE, MslVersion::V3_1)?;
+        let tg = if m <= 8 { 32.min(h4) } else { 256.min(h4) };
+        return pass.dispatch_at(
+            &combine,
+            &[
+                sc.down.binding(),
+                scores.binding(),
+                shared.out.binding(),
+                shared.gate.binding(),
+                hc.hyper.binding(),
+                hc.inj.binding(),
+            ],
+            &[
+                &u32_bytes(hidden),
+                &u32_bytes(used),
+                &u32_bytes(gate_bf16),
+                &u32_bytes(hc.g),
+                &inv_g.to_le_bytes(),
+            ],
+            Grid::Threads { grid: (h4, m, 1), threadgroup: (tg, 1, 1) },
+        );
+    }
+    let combine = ctx.pipeline("qg_moe_combine_hc_inject", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &combine,
+        &[
+            sc.down.binding(),
+            scores.binding(),
+            shared.out.binding(),
+            shared.gate.binding(),
+            hc.hyper.binding(),
+            hc.inj.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(used),
+            &u32_bytes(gate_bf16),
+            &u32_bytes(hc.g),
+            &inv_g.to_le_bytes(),
+        ],
+        Grid::Threads { grid: (hidden, m, 1), threadgroup: (64.min(hidden), 1, 1) },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_sgemm(
     ctx: &MetalContext,
@@ -2274,6 +2478,110 @@ pub fn moe_verify_grouped(
     used: usize,
     experts: usize,
 ) -> Result<()> {
+    moe_verify_grouped_inner(
+        ctx, pass, gate, up, down, ff, hidden, x, sel, scores, shared, out, sc,
+        slot_of, m, used, experts, false, None,
+    )
+}
+
+/// [`moe_verify_grouped`] when `sc.{pairs,tiles,tile_count}` were already
+/// populated by [`moe_router_topk_group_e8`].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_verify_grouped_pregrouped(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    moe_verify_grouped_inner(
+        ctx, pass, gate, up, down, ff, hidden, x, sel, scores, shared, out, sc,
+        slot_of, m, used, experts, true, None,
+    )
+}
+
+/// [`moe_verify_grouped_pregrouped`] with fused in-place hyper-connection
+/// inject epilogue (`hc_inject` updates `hc.hyper` directly).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_verify_grouped_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+    pre_grouped: bool,
+    hc: HcInjectTarget<'_>,
+) -> Result<()> {
+    moe_verify_grouped_inner(
+        ctx,
+        pass,
+        gate,
+        up,
+        down,
+        ff,
+        hidden,
+        x,
+        sel,
+        scores,
+        shared,
+        out,
+        sc,
+        slot_of,
+        m,
+        used,
+        experts,
+        pre_grouped,
+        Some(hc),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_verify_grouped_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+    pre_grouped: bool,
+    hc_inject: Option<HcInjectTarget<'_>>,
+) -> Result<()> {
     ensure!((2..=GEMV_MAX_ROWS_WIDE).contains(&m), "verify grouped MoE of {m} rows");
     ensure!(
         gate.ty == up.ty,
@@ -2330,10 +2638,12 @@ pub fn moe_verify_grouped(
         sc.tiles.numel(),
         3 * max_tiles
     );
-    dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, CAP, 256, false,
-    )?;
-    pass.memory_barrier()?;
+    if !pre_grouped {
+        dispatch_moe_group(
+            ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, CAP, 256, false,
+        )?;
+        pass.memory_barrier()?;
+    }
     let (gu_name, gu_rows) = verify_grouped_gate_up_spec(gate.ty).ok_or_else(|| {
         anyhow::anyhow!("no verify grouped gate/up over {:?}", gate.ty)
     })?;
@@ -2387,6 +2697,14 @@ pub fn moe_verify_grouped(
         },
     )?;
     pass.memory_barrier()?;
+    #[cfg(target_os = "linux")]
+    if let Some(hc) = hc_inject {
+        return dispatch_moe_combine_hc_inject(
+            ctx, pass, sc, scores, shared, hc, m, used, hidden,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = hc_inject;
     dispatch_moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
@@ -3715,6 +4033,261 @@ pub fn gemm_q8_0_i8_sets(
         outs.push(c);
     }
     pass.level_barrier(&outs)
+}
+
+/// Fused router top-k selection + small-batch expert grouping (`E <= 256`,
+/// `m in 2..=4`, `k <= 8`, `m * k <= 32`) in a single workgroup dispatch:
+/// writes `indices`, `scores`, and `sc.{pairs,tiles,tile_count}` bit-identically
+/// to `moe_router_topk_rows_e8` + `qg_moe_group[_slots]_small`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_group_e8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    router_logits: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<(&Tensor, usize)>,
+    m: usize,
+    experts: usize,
+    top_k: usize,
+    renorm: bool,
+    cap: usize,
+) -> Result<()> {
+    ensure!(
+        (2..=4).contains(&m)
+            && (1..=256).contains(&experts)
+            && (1..=8).contains(&top_k)
+            && m * top_k <= 32,
+        "fused router+group unsupported shape m={m} E={experts} K={top_k}"
+    );
+    ensure!(
+        router_logits.dtype() == DType::BF16 && router_logits.numel() >= m * experts,
+        "fused router+group logits"
+    );
+    ensure!(indices.dtype() == DType::U32 && indices.numel() >= m * top_k, "indices");
+    ensure!(scores.dtype() == DType::F32 && scores.numel() >= m * top_k, "scores");
+    ensure!(sc.capacity >= m * top_k, "group scratch capacity");
+    let grid = Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (32 * m, 1, 1) };
+    match slot_of {
+        Some((slots, n_slots)) => {
+            ensure!(slots.dtype() == DType::U32 && slots.numel() >= experts, "slot_of");
+            let pipe = ctx.pipeline(
+                "qg_moe_router_topk_group_slots_e8",
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &pipe,
+                &[
+                    router_logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    sc.pairs.binding(),
+                    sc.tiles.binding(),
+                    sc.tile_count.binding(),
+                    slots.binding(),
+                ],
+                &[
+                    &u32_bytes(experts),
+                    &u32_bytes(top_k),
+                    &u32_bytes(usize::from(renorm)),
+                    &u32_bytes(m),
+                    &u32_bytes(cap),
+                    &u32_bytes(n_slots),
+                ],
+                grid,
+            )
+        }
+        None => {
+            let pipe =
+                ctx.pipeline("qg_moe_router_topk_group_e8", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipe,
+                &[
+                    router_logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    sc.pairs.binding(),
+                    sc.tiles.binding(),
+                    sc.tile_count.binding(),
+                ],
+                &[
+                    &u32_bytes(experts),
+                    &u32_bytes(top_k),
+                    &u32_bytes(usize::from(renorm)),
+                    &u32_bytes(m),
+                    &u32_bytes(cap),
+                ],
+                grid,
+            )
+        }
+    }
+}
+
+/// Whether fused SwiGLU + Q8_0 GEMV (`qg_g16_gemv_q8_0_from_swiglu_m*`) can run
+/// for `w` reading `(gate, up)` at `m` rows (`K <= 1024, K % 32 == 0`).
+#[cfg(target_os = "linux")]
+pub(crate) fn gemv_q8_0_from_swiglu_supported(
+    ctx: &MetalContext,
+    w: &QWeight,
+    gate: &Tensor,
+    up: &Tensor,
+    m: usize,
+) -> bool {
+    ctx.shader_int8()
+        && g16_kernels_enabled()
+        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && w.ty == GgmlType::Q8_0
+        && w.cols <= 1024
+        && w.cols.is_multiple_of(32)
+        && gate.dtype() == DType::BF16
+        && up.dtype() == DType::BF16
+        && gate.binding().1.is_multiple_of(4)
+        && up.binding().1.is_multiple_of(4)
+}
+
+/// Fused SwiGLU + Q8_0 GEMV (`m = 1..=8`, `K <= 1024`): cooperatively computes
+/// `act = bf16(silu(gate) * up)` in shared memory and writes `bf16(act * w^T)`
+/// directly into `y`, eliminating `silu_mul_bf16` dispatches and barriers.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_0_from_swiglu(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+    w: &QWeight,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    ensure!(
+        gemv_q8_0_from_swiglu_supported(ctx, w, gate, up, m),
+        "gemv_q8_0_from_swiglu unsupported shape"
+    );
+    let (n, k) = (w.rows, w.cols);
+    ensure!(
+        gate.numel() >= m * k && up.numel() >= m * k,
+        "gemv_q8_0_from_swiglu input too small"
+    );
+    ensure!(
+        y.dtype() == DType::BF16 && y.numel() >= m * n,
+        "gemv_q8_0_from_swiglu output"
+    );
+    const NAMES: [&str; GEMV_MAX_ROWS_WIDE] = [
+        "qg_g16_gemv_q8_0_from_swiglu_m1",
+        "qg_g16_gemv_q8_0_from_swiglu_m2",
+        "qg_g16_gemv_q8_0_from_swiglu_m3",
+        "qg_g16_gemv_q8_0_from_swiglu_m4",
+        "qg_g16_gemv_q8_0_from_swiglu_m5",
+        "qg_g16_gemv_q8_0_from_swiglu_m6",
+        "qg_g16_gemv_q8_0_from_swiglu_m7",
+        "qg_g16_gemv_q8_0_from_swiglu_m8",
+    ];
+    let pipe = ctx.pipeline(NAMES[m - 1], SOURCE, MslVersion::V3_1)?;
+    let (tg_x, rows_per_tg) = if n <= 1024 {
+        (64, 4)
+    } else if m <= 4 {
+        (128, 8)
+    } else {
+        (256, 16)
+    };
+    pass.dispatch_at(
+        &pipe,
+        &[gate.binding(), up.binding(), w.t.binding(), y.binding()],
+        &[&u32_bytes(n), &u32_bytes(k), &u32_bytes(w.row_bytes)],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(rows_per_tg), 1, 1),
+            threadgroup: (tg_x, 1, 1),
+        },
+    )
+}
+
+/// Whether fused Q8_0 GEMV + in-place HC inject epilogue can run for `w` at `m` rows.
+#[cfg(target_os = "linux")]
+pub(crate) fn gemv_q8_0_hc_inject_supported(
+    ctx: &MetalContext,
+    w: &QWeight,
+    x: &Tensor,
+    m: usize,
+    g: usize,
+) -> bool {
+    ctx.shader_int8()
+        && hc_epilogue_enabled()
+        && g16_kernels_enabled()
+        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && (1..=16).contains(&g)
+        && w.ty == GgmlType::Q8_0
+        && w.cols.is_multiple_of(32)
+        && x.dtype() == DType::BF16
+        && x.binding().1.is_multiple_of(4)
+}
+
+/// Whether fused `qg_moe_combine_hc_inject` epilogue is enabled.
+#[cfg(target_os = "linux")]
+pub(crate) fn moe_combine_hc_inject_enabled() -> bool {
+    hc_epilogue_enabled()
+}
+
+/// Fused Q8_0 GEMV + in-place HC inject (`m = 1..=8`): computes `y = bf16(x * w^T)`
+/// and adds `y * 2*sigmoid(inj[i, g] / G)` directly into `hc.hyper` in place.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_0_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    hc: HcInjectTarget<'_>,
+    m: usize,
+) -> Result<()> {
+    ensure!(
+        gemv_q8_0_hc_inject_supported(ctx, w, x, m, hc.g),
+        "gemv_q8_0_hc_inject unsupported shape"
+    );
+    let (n, k) = (w.rows, w.cols);
+    ensure!(x.numel() >= m * k, "gemv_q8_0_hc_inject input too small");
+    ensure!(
+        hc.hyper.dtype() == DType::BF16 && hc.hyper.numel() >= m * hc.g * n,
+        "gemv_q8_0_hc_inject hyper"
+    );
+    ensure!(
+        hc.inj.dtype() == DType::BF16 && hc.inj.numel() >= m * hc.g,
+        "gemv_q8_0_hc_inject logits"
+    );
+    const NAMES: [&str; GEMV_MAX_ROWS_WIDE] = [
+        "qg_g16_gemv_q8_0_hc_inject_m1",
+        "qg_g16_gemv_q8_0_hc_inject_m2",
+        "qg_g16_gemv_q8_0_hc_inject_m3",
+        "qg_g16_gemv_q8_0_hc_inject_m4",
+        "qg_g16_gemv_q8_0_hc_inject_m5",
+        "qg_g16_gemv_q8_0_hc_inject_m6",
+        "qg_g16_gemv_q8_0_hc_inject_m7",
+        "qg_g16_gemv_q8_0_hc_inject_m8",
+    ];
+    let pipe = ctx.pipeline(NAMES[m - 1], SOURCE, MslVersion::V3_1)?;
+    let inv_g = 1.0f32 / hc.g as f32;
+    let (tg_x, rows_per_tg) = if n <= 1024 {
+        (64, 4)
+    } else if m <= 4 {
+        (128, 8)
+    } else {
+        (256, 16)
+    };
+    pass.dispatch_at(
+        &pipe,
+        &[x.binding(), w.t.binding(), hc.hyper.binding(), hc.inj.binding()],
+        &[
+            &u32_bytes(n),
+            &u32_bytes(k),
+            &u32_bytes(w.row_bytes),
+            &u32_bytes(hc.g),
+            &inv_g.to_le_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(rows_per_tg), 1, 1),
+            threadgroup: (tg_x, 1, 1),
+        },
+    )
 }
 
 #[cfg(test)]

@@ -323,6 +323,102 @@ pub fn vision_qkv_rope2d_bf16(
     )
 }
 
+/// Vision (`gemma4v`, `head_dim = 64`): fused matrix-unit Q8_0 Q/K/V projection
+/// (BF16 activations x dequantized Q8_0 weights) + per-head RMSNorm (Q/K
+/// weighted, V unweighted) + 2D axial NeoX RoPE -> F16 `[m, n_head * 64]`.
+/// Eliminates all intermediate F32 Q/K/V DRAM round-trips and the separate RoPE
+/// dispatch without quantizing Q/K activations to INT8 before unscaled vision
+/// attention.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_qkv_rope2d_q8_0(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    w_q: &glm53::QWeight,
+    w_k: &glm53::QWeight,
+    w_v: &glm53::QWeight,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    inv_freq: &Tensor,
+    pos_x: &Tensor,
+    pos_y: &Tensor,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    n_head: usize,
+    m: usize,
+    eps: f32,
+) -> Result<()> {
+    if m == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2_v fused qkv_rope2d_q8_0 requires matrix units");
+    check_bf16(&[x_bf16], "eg2_v fused q8 qkv x_bf16")?;
+    check_f32(&[q_norm, k_norm, inv_freq], "eg2_v fused q8 qkv f32")?;
+    check_dtype(&[pos_x, pos_y], DType::U32, "eg2_v fused q8 qkv pos")?;
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2_v fused q8 qkv f16")?;
+    let k = w_q.cols;
+    let n = n_head * 64;
+    ensure!(n_head > 0 && k > 0 && k.is_multiple_of(64), "eg2_v fused q8 qkv shape");
+    for w in [w_q, w_k, w_v] {
+        ensure!(
+            w.ty == GgmlType::Q8_0
+                && w.cols == k
+                && w.rows == n
+                && w.row_bytes == w_q.row_bytes,
+            "eg2_v fused q8 qkv expects Q8_0 [{n}, {k}], got {:?} [{}, {}]",
+            w.ty,
+            w.rows,
+            w.cols
+        );
+    }
+    ensure!(
+        x_bf16.numel() >= m * k
+            && q_norm.numel() >= 64
+            && k_norm.numel() >= 64
+            && inv_freq.numel() >= 16
+            && pos_x.numel() >= m
+            && pos_y.numel() >= m
+            && q_f16.numel() >= m * n
+            && k_f16.numel() >= m * n
+            && v_f16.numel() >= m * n
+    );
+    check_disjoint_ro(
+        &[x_bf16, &w_q.t, &w_k.t, &w_v.t, q_norm, k_norm, inv_freq, pos_x, pos_y],
+        &[q_f16, k_f16, v_f16],
+        "eg2_v fused q8 qkv",
+    )?;
+    let p = ctx.pipeline("eg2_v_qkv_rope2d_q8_0_m128", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            x_bf16.binding(),
+            w_q.t.binding(),
+            w_k.t.binding(),
+            w_v.t.binding(),
+            q_norm.binding(),
+            k_norm.binding(),
+            inv_freq.binding(),
+            pos_x.binding(),
+            pos_y.binding(),
+            q_f16.binding(),
+            k_f16.binding(),
+            v_f16.binding(),
+        ],
+        &[
+            &u32_bytes(k),
+            &u32_bytes(n_head),
+            &u32_bytes(m),
+            &u32_bytes(w_q.row_bytes),
+            &f32_bytes(eps),
+        ],
+        Grid::Threadgroups {
+            groups: (3 * n_head, m.div_ceil(128), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
 /// Elementwise F32 clamp to `[cmin, cmax]`, writing F32 and/or BF16 outputs
 /// (`Gemma4ClippableLinear`). `dst_f32` may alias `src_f32`.
 #[allow(clippy::too_many_arguments)]

@@ -103,6 +103,7 @@ pub struct VisionScratch {
     pool_bf16: Tensor,
     pool_f32: Option<Tensor>,
     out_emb: Tensor,
+    i8_scratch: Option<Tensor>,
 }
 
 impl VisionScratch {
@@ -146,6 +147,7 @@ impl VisionScratch {
             pool_bf16: Tensor::uninit(ctx, &[ms, h], DType::BF16)?,
             pool_f32: None,
             out_emb: Tensor::uninit(ctx, &[ms, cfg.proj_dim], DType::F32)?,
+            i8_scratch: None,
         })
     }
 
@@ -192,6 +194,42 @@ impl VisionScratch {
         }
         if self.pool_f32.is_none() {
             self.pool_f32 = Some(Tensor::uninit(ctx, &[ms, h], DType::F32)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_i8_scratch(
+        &mut self,
+        ctx: &MetalContext,
+        tower: &VisionTower,
+        m: usize,
+    ) -> Result<()> {
+        if !k::i8_enabled(ctx) || m <= 32 {
+            return Ok(());
+        }
+        let mut max_k = 0usize;
+        let mut consider = |w: &QWeight| {
+            if w.ty == GgmlType::Q8_0 && w.cols.is_multiple_of(32) {
+                max_k = max_k.max(w.cols);
+            }
+        };
+        consider(&tower.patch_proj);
+        consider(&tower.mm_proj);
+        for l in &tower.layers {
+            consider(&l.attn_out);
+            consider(&l.ffn_gate);
+            consider(&l.ffn_up);
+            consider(&l.ffn_down);
+        }
+        if max_k == 0 {
+            return Ok(());
+        }
+        let Some(need) = k::i8_scratch_bytes(self.max_patches, max_k, false) else {
+            return Ok(());
+        };
+        if self.i8_scratch.as_ref().is_none_or(|t| t.byte_len() < need) {
+            self.i8_scratch =
+                Some(Tensor::uninit(ctx, &[need.div_ceil(4)], DType::U32)?);
         }
         Ok(())
     }
@@ -462,8 +500,17 @@ impl VisionTower {
             let has_bf16 = self.layers.iter().any(|l| l.q.ty == GgmlType::Bf16)
                 || self.mm_proj.ty == GgmlType::Bf16
                 || self.patch_proj.ty == GgmlType::Bf16;
-            let has_q8 = self.layers.iter().any(|l| l.q.ty == GgmlType::Q8_0)
-                || self.mm_proj.ty == GgmlType::Q8_0;
+            let has_q8 = self.patch_proj.ty == GgmlType::Q8_0
+                || self.mm_proj.ty == GgmlType::Q8_0
+                || self.layers.iter().any(|l| {
+                    l.q.ty == GgmlType::Q8_0
+                        || l.k.ty == GgmlType::Q8_0
+                        || l.v.ty == GgmlType::Q8_0
+                        || l.attn_out.ty == GgmlType::Q8_0
+                        || l.ffn_gate.ty == GgmlType::Q8_0
+                        || l.ffn_up.ty == GgmlType::Q8_0
+                        || l.ffn_down.ty == GgmlType::Q8_0
+                });
             if has_bf16 {
                 if self.cfg.head_dim == 64 {
                     let _ = ctx.pipeline(
@@ -484,6 +531,13 @@ impl VisionTower {
                 }
             }
             if has_q8 {
+                if self.cfg.head_dim == 64 {
+                    let _ = ctx.pipeline(
+                        "eg2_v_qkv_rope2d_q8_0_m128",
+                        k_mm::SOURCE,
+                        MslVersion::V3_1,
+                    )?;
+                }
                 for name in [
                     "eg2_cmat_q8_0_n16_sk4",
                     "eg2_cmat_q8_0_n16_sk8",
@@ -495,6 +549,15 @@ impl VisionTower {
                     "eg2_gemm_geglu_q8_0_m128",
                 ] {
                     let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                }
+                if k::i8_enabled(ctx) {
+                    for name in [
+                        "eg2_quant_bf16_to_i8_g32_b_m32",
+                        "eg2_i8_q8_0_sets_m64",
+                        "eg2_i8_geglu_q8_0_m32",
+                    ] {
+                        let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                    }
                 }
             }
         }
@@ -558,6 +621,7 @@ impl VisionTower {
 
             let m = chunk_patches;
             sc.ensure_capacity(ctx, cfg, m, chunk_soft)?;
+            sc.ensure_i8_scratch(ctx, self, m)?;
 
             let need_f32_fallback = !mu
                 || k::needs_f32(&self.patch_proj, m, mu)
@@ -660,13 +724,15 @@ impl VisionTower {
             };
             let patches_bf16 = sc.patches_bf16.view(0, &[m * patch_dim])?;
             let x_view = sc.x.view(0, &[m * h])?;
-            k::proj_sets(
+            let i8_sc = sc.i8_scratch.as_ref().filter(|_| m > 32);
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &patches_f32,
                 &patches_bf16,
                 &[(&self.patch_proj, &x_view)],
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -722,21 +788,29 @@ impl VisionTower {
             };
 
             for (il, l) in self.layers.iter().enumerate() {
-                let can_fuse_qkv_bf16 = mu
+                let can_fuse_qkv_shape = mu
                     && cfg.head_dim == 64
                     && h.is_multiple_of(64)
+                    && cfg.n_head * 64 == h
                     && !l.q_clamp.is_active()
                     && !l.k_clamp.is_active()
                     && !l.v_clamp.is_active()
-                    && l.q.ty == GgmlType::Bf16
-                    && l.k.ty == GgmlType::Bf16
-                    && l.v.ty == GgmlType::Bf16
                     && l.q.cols == h
                     && l.k.cols == h
                     && l.v.cols == h
                     && l.q.rows == h
                     && l.k.rows == h
                     && l.v.rows == h;
+                let can_fuse_qkv_bf16 = can_fuse_qkv_shape
+                    && l.q.ty == GgmlType::Bf16
+                    && l.k.ty == GgmlType::Bf16
+                    && l.v.ty == GgmlType::Bf16;
+                let can_fuse_qkv_q8 = can_fuse_qkv_shape
+                    && l.q.ty == GgmlType::Q8_0
+                    && l.k.ty == GgmlType::Q8_0
+                    && l.v.ty == GgmlType::Q8_0
+                    && l.k.row_bytes == l.q.row_bytes
+                    && l.v.row_bytes == l.q.row_bytes;
                 if can_fuse_qkv_bf16 {
                     k_mm::vision_qkv_rope2d_bf16(
                         ctx,
@@ -758,7 +832,31 @@ impl VisionTower {
                         cfg.rms_eps,
                     )?;
                     pass.memory_barrier()?;
+                } else if can_fuse_qkv_q8 {
+                    k_mm::vision_qkv_rope2d_q8_0(
+                        ctx,
+                        &pass,
+                        &sc.h_bf16,
+                        &l.q,
+                        &l.k,
+                        &l.v,
+                        &l.q_norm,
+                        &l.k_norm,
+                        &self.inv_freq_2d,
+                        &sc.pos_x,
+                        &sc.pos_y,
+                        &q_f16,
+                        &k_f16,
+                        &v_f16,
+                        cfg.n_head,
+                        m,
+                        cfg.rms_eps,
+                    )?;
+                    pass.memory_barrier()?;
                 } else {
+                    // Keep Q/K/V activations in BF16 (no per-32 INT8 activation
+                    // quantization) before Vision's unscaled (scale=1.0)
+                    // per-head RMSNorm'd attention.
                     if !l.q_clamp.inp_active()
                         && !l.k_clamp.inp_active()
                         && !l.v_clamp.inp_active()
@@ -912,13 +1010,14 @@ impl VisionTower {
                     pass.memory_barrier()?;
                 }
 
-                k::proj_sets(
+                k::proj_sets_i8(
                     ctx,
                     &pass,
                     &heads_f32,
                     &heads_bf16,
                     &[(&l.attn_out, &attn_out_v)],
                     m,
+                    i8_sc,
                 )?;
                 pass.memory_barrier()?;
                 if l.attn_out_clamp.out_active() {
@@ -957,7 +1056,7 @@ impl VisionTower {
                 let down_f32 =
                     k::needs_f32(&l.ffn_down, m, mu) || l.ffn_down_clamp.inp_active();
                 if !l.ffn_gate_clamp.is_active() && !l.ffn_up_clamp.is_active() {
-                    k::geglu_proj(
+                    k::geglu_proj_i8(
                         ctx,
                         &pass,
                         &l.ffn_gate,
@@ -969,6 +1068,7 @@ impl VisionTower {
                         gate_f32_buf,
                         up_f32_buf,
                         m,
+                        i8_sc,
                     )?;
                 } else {
                     if l.ffn_gate_clamp.same_inp(&l.ffn_up_clamp) {
@@ -985,13 +1085,14 @@ impl VisionTower {
                             )?;
                             pass.memory_barrier()?;
                         }
-                        k::proj_sets(
+                        k::proj_sets_i8(
                             ctx,
                             &pass,
                             h_f32_buf,
                             &sc.h_bf16,
                             &[(&l.ffn_gate, &gate_v), (&l.ffn_up, &up_v)],
                             m,
+                            i8_sc,
                         )?;
                     } else {
                         for (w, c, dst) in [
@@ -1010,24 +1111,29 @@ impl VisionTower {
                                     c.inp_max,
                                 )?;
                                 pass.memory_barrier()?;
-                                k::proj_sets(
+                                k::proj_sets_i8(
                                     ctx,
                                     &pass,
                                     &sc.attn_out,
                                     &sc.heads_bf16,
                                     &[(w, dst)],
                                     m,
+                                    i8_sc,
                                 )?;
                                 pass.memory_barrier()?;
                             } else {
-                                k::proj_sets(
+                                k::proj_sets_i8(
                                     ctx,
                                     &pass,
                                     h_f32_buf,
                                     &sc.h_bf16,
                                     &[(w, dst)],
                                     m,
+                                    i8_sc,
                                 )?;
+                                if i8_sc.is_some() {
+                                    pass.memory_barrier()?;
+                                }
                             }
                         }
                     }
@@ -1085,13 +1191,14 @@ impl VisionTower {
                     pass.memory_barrier()?;
                 }
 
-                k::proj_sets(
+                k::proj_sets_i8(
                     ctx,
                     &pass,
                     mid_f32_buf,
                     &sc.mid_bf16,
                     &[(&l.ffn_down, &ffn_out_v)],
                     m,
+                    i8_sc,
                 )?;
                 pass.memory_barrier()?;
                 if l.ffn_down_clamp.out_active() {
@@ -1187,13 +1294,15 @@ impl VisionTower {
                 )?;
                 pass.memory_barrier()?;
             }
-            k::proj_sets(
+            let mm_i8_sc = sc.i8_scratch.as_ref().filter(|_| chunk_soft > 32);
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &pool_f32,
                 &pool_bf16,
                 &[(&self.mm_proj, &out_view)],
                 chunk_soft,
+                mm_i8_sc,
             )?;
             if self.mm_proj_clamp.out_active() {
                 pass.memory_barrier()?;

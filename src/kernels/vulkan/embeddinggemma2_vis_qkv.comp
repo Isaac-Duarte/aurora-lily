@@ -1,27 +1,35 @@
 #version 460
-// EmbeddingGemma 2 Vision (`gemma4v`) fused BF16 QKV projection + per-head RMSNorm
-// + 2D Axial NeoX RoPE -> F16 (`src/kernels/embeddinggemma2_mm.rs`).
+// EmbeddingGemma 2 Vision (`gemma4v`) fused QKV projection + per-head RMSNorm
+// + 2D Axial NeoX RoPE -> F16 (`src/kernels/embeddinggemma2_mm.rs`):
+// - `eg2_v_qkv_rope2d_bf16_m64`: BF16 weights, 64-thread (2-subgroup) NAX GEMM.
+// - `eg2_v_qkv_rope2d_q8_0_m128`: Q8_0 weights, 128-thread (4-subgroup)
+//   double-buffered BF16-activation NAX GEMM + zero-SMEM register epilogue.
 //
 // Exploits the exact alignment between a `64`-column NAX GEMM tile and Vision's
 // `head_dim = 64`:
-// - Each 64-thread workgroup (2 subgroups, 32x64 tile per subgroup = 8 MatC accs)
-//   owns one exact 64-dim head of Q, K, or V for 64 patches using `gemm.comp`'s
-//   zero-barrier software-pipelined MAT_K64 inner loop.
-// - In the epilogue, each lane holds 16 elements across all 4 column blocks
+// - Both variants assign each workgroup one exact 64-dim head of Q, K, or V
+//   (`32` patches/subgroup = 8 `MatC` accumulators per subgroup). In the
+//   epilogue, each lane holds 16 elements across all 4 column blocks
 //   (`lane_col + {0, 16, 32, 48}`), so 4 lanes (`xor 1`, `xor 8`) cover all 64
-//   dims of a head -> exact RMSNorm in 2 `subgroupShuffleXor`s (0 SMEM, 0 barriers).
-// - 2D Axial NeoX RoPE pairs `(0..15, 16..31)` (pos_x) and `(32..47, 48..63)` (pos_y)
-//   live in `(acc0, acc1)` and `(acc2, acc3)` within the SAME lane -> 0 shuffles!
-// - Eliminates 100% of `q_f32`/`k_f32`/`v_f32` DRAM round-trips (5.95 GB on 8x280),
-//   16 `eg2_v_qkv_rope2d_64` dispatches, and 16 memory barriers.
+//   dims -> exact RMSNorm in 2 shuffles (0 SMEM, 0 barriers) and 2D RoPE pairs
+//   live in the same lane (0 shuffles).
+// - Keeping activations in BF16 (rather than per-32 INT8) avoids quantizing Q/K
+//   inputs before Vision's unscaled (`scale = 1.0`) per-head RMSNorm'd
+//   attention, while still eliminating 100% of `q_f32`/`k_f32`/`v_f32` DRAM
+//   round-trips, 16 separate `eg2_v_qkv_rope2d_64` dispatches, and 16 barriers
+//   on all matrix-unit GPUs.
 //
-// Grid: (3 * n_head, ceil(M / 64), 1), 64 threads (2 subgroups).
-// Buffers:
+// BF16 Grid: (3 * n_head, ceil(M / 64), 1), 64 threads (2 subgroups).
+// BF16 Buffers:
 //   0 X_bf16 [M, K] (RO), 1 W_q [N, K] (RO), 2 W_k [N, K] (RO), 3 W_v [N, K] (RO),
 //   4 q_norm [64] (RO), 5 k_norm [64] (RO), 6 inv_freq [16] (RO),
 //   7 pos_x [M] (RO U32), 8 pos_y [M] (RO U32),
 //   9 q_f16 [M, N], 10 k_f16 [M, N], 11 v_f16 [M, N]  (where N = n_head * 64).
-// Params: 12 K (% 64 == 0), 13 n_head, 14 M, 15 eps (f32) (all RO).
+// BF16 Params: 12 K (% 64 == 0), 13 n_head, 14 M, 15 eps (f32) (all RO).
+//
+// Q8_0 Grid: (3 * n_head, ceil(M / 128), 1), 128 threads (4 subgroups).
+// Q8_0 Buffers: same 0..11 as BF16 (with W_q/W_k/W_v in Q8_0).
+// Q8_0 Params: 12 K (% 64 == 0), 13 n_head, 14 M, 15 row_bytes, 16 eps (f32) (all RO).
 #define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "gemma4_half.glsl"
@@ -35,24 +43,6 @@ uvec2 vqkv_pack_f16x4(vec4 v) {
         g4_half(v.z) | (g4_half(v.w) << 16u)
     );
 }
-
-#ifdef KERNEL_eg2_v_qkv_rope2d_bf16_m64
-#define VQ_A_LOAD(m, at0, at1)                                                               \
-    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1u], m##02 = aw.v[(at0) + 2u], m##03 = aw.v[(at0) + 3u]; \
-    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1u], m##12 = aw.v[(at1) + 2u], m##13 = aw.v[(at1) + 3u];
-#define VQ_A_BLOCK(m, v)                                                                     \
-    MatA m##0, m##1, m##2, m##3;                                                             \
-    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
-#define VQ_B_LOAD(bb)                                                                        \
-    uvec4 w##bb##0 = bw.v[b_at + g + (16u * bb + 0u) * K8],                                  \
-          w##bb##1 = bw.v[b_at + g + (16u * bb + 1u) * K8],                                  \
-          w##bb##2 = bw.v[b_at + g + (16u * bb + 2u) * K8],                                  \
-          w##bb##3 = bw.v[b_at + g + (16u * bb + 3u) * K8];
-#define VQ_B_STEP(bb, t)                                                                     \
-    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                 \
-    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                           \
-    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
-#define VQ_B_BLOCK(bb) VQ_B_STEP(bb, 0) VQ_B_STEP(bb, 1) VQ_B_STEP(bb, 2) VQ_B_STEP(bb, 3)
 
 #define VQ_EPILOGUE_ROW(a0, a1, a2, a3, row_off)                                             \
     [[unroll]] for (uint h = 0u; h < 2u; h++) {                                              \
@@ -95,6 +85,24 @@ uvec2 vqkv_pack_f16x4(vec4 v) {
             dst.v[12u + c4] = vqkv_pack_f16x4(v3);                                           \
         }                                                                                    \
     }
+
+#ifdef KERNEL_eg2_v_qkv_rope2d_bf16_m64
+#define VQ_A_LOAD(m, at0, at1)                                                               \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1u], m##02 = aw.v[(at0) + 2u], m##03 = aw.v[(at0) + 3u]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1u], m##12 = aw.v[(at1) + 2u], m##13 = aw.v[(at1) + 3u];
+#define VQ_A_BLOCK(m, v)                                                                     \
+    MatA m##0, m##1, m##2, m##3;                                                             \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define VQ_B_LOAD(bb)                                                                        \
+    uvec4 w##bb##0 = bw.v[b_at + g + (16u * bb + 0u) * K8],                                  \
+          w##bb##1 = bw.v[b_at + g + (16u * bb + 1u) * K8],                                  \
+          w##bb##2 = bw.v[b_at + g + (16u * bb + 2u) * K8],                                  \
+          w##bb##3 = bw.v[b_at + g + (16u * bb + 3u) * K8];
+#define VQ_B_STEP(bb, t)                                                                     \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                 \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                           \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define VQ_B_BLOCK(bb) VQ_B_STEP(bb, 0) VQ_B_STEP(bb, 1) VQ_B_STEP(bb, 2) VQ_B_STEP(bb, 3)
 
 void main() {
     uint tile_x = gl_WorkGroupID.x;
@@ -177,5 +185,168 @@ void main() {
 
     VQ_EPILOGUE_ROW(acc00, acc01, acc02, acc03, row0)
     VQ_EPILOGUE_ROW(acc10, acc11, acc12, acc13, row0 + 16u)
+}
+#endif
+
+#ifdef KERNEL_eg2_v_qkv_rope2d_q8_0_m128
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer VqkvU16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer VqkvU16x4RO { u16vec4 v[]; };
+
+// Double-buffered 64-K x 64-N dequantized BF16 weight staging tile (16 KB).
+shared uvec4 vqkv_tile[2u * 64u * 8u];
+
+uint vqkv_bf16_pair(float a, float b) {
+    return uint(bf16_bits(a)) | (uint(bf16_bits(b)) << 16u);
+}
+
+void vqkv_decode8_q8_0(uint64_t row, uint k, out float w[8]) {
+    const uint64_t b = row + uint64_t(k >> 5u) * 34u;
+    const float d = unpackHalf2x16(uint(VqkvU16RO(b).v[0])).x;
+    const u16vec4 pairs = VqkvU16x4RO(b + 2u + (k & 31u)).v[0];
+    const uint p0 = uint(pairs.x);
+    const uint p1 = uint(pairs.y);
+    const uint p2 = uint(pairs.z);
+    const uint p3 = uint(pairs.w);
+    w[0] = d * float(int(p0 << 24) >> 24);
+    w[1] = d * float(int(p0 << 16) >> 24);
+    w[2] = d * float(int(p1 << 24) >> 24);
+    w[3] = d * float(int(p1 << 16) >> 24);
+    w[4] = d * float(int(p2 << 24) >> 24);
+    w[5] = d * float(int(p2 << 16) >> 24);
+    w[6] = d * float(int(p3 << 24) >> 24);
+    w[7] = d * float(int(p3 << 16) >> 24);
+}
+
+void main() {
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    // 8-wide N-strip L2 tile swizzle when grid is wide enough to benefit.
+    {
+        const uint num_x = gl_NumWorkGroups.x;
+        const uint num_y = gl_NumWorkGroups.y;
+        if (num_x > 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+            const uint SW = 8u;
+            const uint linear = tile_y * num_x + tile_x;
+            const uint strip_size = SW * num_y;
+            const uint strip = linear / strip_size;
+            const uint rem = linear - strip * strip_size;
+            const uint strip_w = min(SW, num_x - strip * SW);
+            tile_y = rem / strip_w;
+            tile_x = strip * SW + (rem - tile_y * strip_w);
+        }
+    }
+
+    const uint K = arg_u32_ro(12);
+    const uint n_head = arg_u32_ro(13);
+    const uint M = arg_u32_ro(14);
+    const uint row_bytes = arg_u32_ro(15);
+    const float eps = arg_f32_ro(16);
+
+    // Workgroup-uniform early exit so all 4 subgroups stay convergent for the
+    // K-loop double-buffer barriers (head < n_head implies all 64 head dims are in bounds).
+    const uint m0 = tile_y * 128u;
+    if (tile_x >= 3u * n_head || m0 >= M) return;
+
+    const uint set = tile_x / n_head;
+    const uint head = tile_x - set * n_head;
+    const uint col0 = head * 64u;
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint q = tid & 15u;
+    const uint k8 = tid >> 4u;
+
+    uint64_t wr[4];
+    const uint64_t W_addr = arg(1u + set);
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        wr[r] = W_addr + uint64_t(col0 + 4u * q + r) * uint64_t(row_bytes);
+    }
+
+    const uint rows = min(128u, M - m0);
+    const uint row0 = 32u * sg;
+    const bool working = row0 < rows;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+
+    uint xi[4];
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        xi[h] = (m0 + min(row0 + 16u * (h >> 1u) + lane_row + (h & 1u), rows - 1u)) * K8 + a_half;
+    }
+    U32x4RO xa = U32x4RO(arg(0));
+    const uint lane_at = lane_row * 8u + (lane_col >> 2u);
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        const uint tile_at = ((k0 >> 6u) & 1u) * 512u;
+        {
+            float w[4][8];
+            [[unroll]] for (uint r = 0u; r < 4u; r++) vqkv_decode8_q8_0(wr[r], k0 + 8u * k8, w[r]);
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                vqkv_tile[tile_at + 64u * k8 + q + 16u * i] = uvec4(
+                    vqkv_bf16_pair(w[0][2u * i], w[1][2u * i]),
+                    vqkv_bf16_pair(w[2][2u * i], w[3][2u * i]),
+                    vqkv_bf16_pair(w[0][2u * i + 1u], w[1][2u * i + 1u]),
+                    vqkv_bf16_pair(w[2][2u * i + 1u], w[3][2u * i + 1u])
+                );
+            }
+        }
+        barrier();
+        if (working) {
+            [[unroll]] for (uint kk = 0u; kk < 64u; kk += 16u) {
+                const uint at = (k0 + kk) >> 3u;
+                const uvec4 v0 = xa.v[xi[0] + at];
+                const uvec4 v1 = xa.v[xi[1] + at];
+                const uvec4 v2 = xa.v[xi[2] + at];
+                const uvec4 v3 = xa.v[xi[3] + at];
+                const uint b_at = tile_at + lane_at + kk * 8u;
+                const uvec4 b0 = vqkv_tile[b_at];
+                const uvec4 b1 = vqkv_tile[b_at + 4u];
+                const uvec4 b2 = vqkv_tile[b_at + 8u];
+                const uvec4 b3 = vqkv_tile[b_at + 12u];
+                MatA ma0, ma1;
+                MatB mb;
+                MAT_A_OF_ROWS(ma0, v0, v1, odd16)
+                MAT_A_OF_ROWS(ma1, v2, v3, odd16)
+                MAT_OF_WORDS(mb, b0)
+                acc00 = coopMatMulAdd(ma0, mb, acc00);
+                acc10 = coopMatMulAdd(ma1, mb, acc10);
+                MAT_OF_WORDS(mb, b1)
+                acc01 = coopMatMulAdd(ma0, mb, acc01);
+                acc11 = coopMatMulAdd(ma1, mb, acc11);
+                MAT_OF_WORDS(mb, b2)
+                acc02 = coopMatMulAdd(ma0, mb, acc02);
+                acc12 = coopMatMulAdd(ma1, mb, acc12);
+                MAT_OF_WORDS(mb, b3)
+                acc03 = coopMatMulAdd(ma0, mb, acc03);
+                acc13 = coopMatMulAdd(ma1, mb, acc13);
+            }
+        }
+    }
+
+    // Subgroup-uniform exit after all barriers complete.
+    if (!working) return;
+
+    // Fused epilogue: per-head RMSNorm (2 shuffles, 0 SMEM) + 2D Axial NeoX RoPE -> F16.
+    const bool is_qk = set < 2u;
+    const uint c4 = lane_col >> 2u;
+    vec4 nw0 = vec4(1.0), nw1 = vec4(1.0), nw2 = vec4(1.0), nw3 = vec4(1.0);
+    vec4 inv_f = vec4(0.0);
+    if (is_qk) {
+        VqkvF32x4RO nw = VqkvF32x4RO(arg(4u + set));
+        nw0 = nw.v[0u + c4];
+        nw1 = nw.v[4u + c4];
+        nw2 = nw.v[8u + c4];
+        nw3 = nw.v[12u + c4];
+        inv_f = VqkvF32x4RO(arg(6)).v[c4];
+    }
+    U32RO pos_x_buf = U32RO(arg(7));
+    U32RO pos_y_buf = U32RO(arg(8));
+    const uint64_t dst_base = arg(9u + set);
+
+    VQ_EPILOGUE_ROW(acc00, acc01, acc02, acc03, m0 + row0)
+    VQ_EPILOGUE_ROW(acc10, acc11, acc12, acc13, m0 + row0 + 16u)
 }
 #endif

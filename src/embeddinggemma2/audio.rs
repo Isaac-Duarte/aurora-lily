@@ -111,6 +111,7 @@ pub struct AudioScratch {
     out_1536_bf16: Tensor,
     out_1536_norm_f32: Tensor,
     emb_out_f32: Tensor,
+    i8_scratch: Option<Tensor>,
 }
 
 impl AudioScratch {
@@ -169,6 +170,7 @@ impl AudioScratch {
                 DType::F32,
             )?,
             emb_out_f32: Tensor::uninit(ctx, &[mp, cfg.proj_dim], DType::F32)?,
+            i8_scratch: None,
         })
     }
 
@@ -203,6 +205,49 @@ impl AudioScratch {
                 total_t1.max(self.max_t1),
                 total_pos.max(self.max_pos),
             )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_i8_scratch(
+        &mut self,
+        ctx: &MetalContext,
+        tower: &AudioTower,
+        n_pos: usize,
+    ) -> Result<()> {
+        if !k::i8_enabled(ctx) || n_pos <= 32 {
+            return Ok(());
+        }
+        let mut max_k = 0usize;
+        let mut consider = |w: &QWeight| {
+            if w.ty == GgmlType::Q8_0 && w.cols.is_multiple_of(32) {
+                max_k = max_k.max(w.cols);
+            }
+        };
+        consider(&tower.inp_proj);
+        consider(&tower.out_proj);
+        consider(&tower.mm_proj);
+        for l in &tower.layers {
+            consider(&l.ffn_up);
+            consider(&l.ffn_down);
+            consider(&l.attn_q);
+            consider(&l.attn_k);
+            consider(&l.attn_v);
+            consider(&l.attn_out);
+            consider(&l.conv_pw1);
+            consider(&l.conv_pw2);
+            consider(&l.ffn_up_1);
+            consider(&l.ffn_down_1);
+        }
+        if max_k == 0 {
+            return Ok(());
+        }
+        let Some(need) = k::i8_scratch_bytes(self.max_pos, max_k, false) else {
+            return Ok(());
+        };
+        if self.i8_scratch.as_ref().is_none_or(|t| t.byte_len() < need) {
+            self.i8_scratch =
+                Some(Tensor::uninit(ctx, &[need.div_ceil(4)], DType::U32)?);
         }
         Ok(())
     }
@@ -510,9 +555,21 @@ impl AudioTower {
                 || self.inp_proj.ty == GgmlType::Bf16
                 || self.out_proj.ty == GgmlType::Bf16
                 || self.mm_proj.ty == GgmlType::Bf16;
-            let has_q8 = self.layers.iter().any(|l| l.ffn_up.ty == GgmlType::Q8_0)
+            let has_q8 = self.inp_proj.ty == GgmlType::Q8_0
                 || self.out_proj.ty == GgmlType::Q8_0
-                || self.mm_proj.ty == GgmlType::Q8_0;
+                || self.mm_proj.ty == GgmlType::Q8_0
+                || self.layers.iter().any(|l| {
+                    l.ffn_up.ty == GgmlType::Q8_0
+                        || l.ffn_down.ty == GgmlType::Q8_0
+                        || l.attn_q.ty == GgmlType::Q8_0
+                        || l.attn_k.ty == GgmlType::Q8_0
+                        || l.attn_v.ty == GgmlType::Q8_0
+                        || l.attn_out.ty == GgmlType::Q8_0
+                        || l.conv_pw1.ty == GgmlType::Q8_0
+                        || l.conv_pw2.ty == GgmlType::Q8_0
+                        || l.ffn_up_1.ty == GgmlType::Q8_0
+                        || l.ffn_down_1.ty == GgmlType::Q8_0
+                });
             if has_bf16 {
                 for name in [
                     "eg2_cmat_bf16_n16_sk4",
@@ -539,6 +596,11 @@ impl AudioTower {
                     "eg2_gemm_q8_0_sets_m128",
                 ] {
                     let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                }
+                if k::i8_enabled(ctx) {
+                    for name in ["eg2_quant_bf16_to_i8_g32_b", "eg2_i8_q8_0_sets_m64"] {
+                        let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                    }
                 }
             }
         }
@@ -580,6 +642,7 @@ impl AudioTower {
         let mid_bf16 = sc.mid_bf16.view(0, &[n_pos * ff])?;
         let mid_f32 = sc.mid_f32.view(0, &[n_pos * ff])?;
         let sub_v = sc.sub_f32.view(0, &[n_pos * h])?;
+        let i8_sc = sc.i8_scratch.as_ref().filter(|_| n_pos > 32);
 
         if k_mm::audio_ffn_up_silu_bf16_takes(ctx, up, down, n_pos) {
             k_mm::audio_ffn_up_silu_bf16(
@@ -596,7 +659,15 @@ impl AudioTower {
             )?;
             pass.memory_barrier()?;
         } else {
-            k::proj_sets(ctx, pass, &h_f32, &h_bf16, &[(up, &ff_mid)], n_pos)?;
+            k::proj_sets_i8(
+                ctx,
+                pass,
+                &h_f32,
+                &h_bf16,
+                &[(up, &ff_mid)],
+                n_pos,
+                i8_sc,
+            )?;
             pass.memory_barrier()?;
 
             k_mm::audio_clamp_silu_clamp(
@@ -615,7 +686,15 @@ impl AudioTower {
             pass.memory_barrier()?;
         }
 
-        k::proj_sets(ctx, pass, &mid_f32, &mid_bf16, &[(down, &sub_v)], n_pos)?;
+        k::proj_sets_i8(
+            ctx,
+            pass,
+            &mid_f32,
+            &mid_bf16,
+            &[(down, &sub_v)],
+            n_pos,
+            i8_sc,
+        )?;
         pass.memory_barrier()
     }
 
@@ -666,6 +745,7 @@ impl AudioTower {
             let batch = &chunks[idx..end];
             let multi = batch.len() > 1;
             sc.ensure_batch_capacity(ctx, cfg, total_frames, total_t1, total_pos)?;
+            sc.ensure_i8_scratch(ctx, self, total_pos)?;
 
             struct ChunkSpan {
                 mel_off: usize,
@@ -812,13 +892,15 @@ impl AudioTower {
             let sscp_out_f32 = sc.sscp_out_f32.view(0, &[total_pos * h])?;
             let sscp_out_bf16 = sc.sscp_out_bf16.view(0, &[total_pos * h])?;
             let x_v = sc.x.view(0, &[total_pos * h])?;
-            k::proj_sets(
+            let i8_sc = sc.i8_scratch.as_ref().filter(|_| total_pos > 32);
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &sscp_out_f32,
                 &sscp_out_bf16,
                 &[(&self.inp_proj, &x_v)],
                 total_pos,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -905,13 +987,14 @@ impl AudioTower {
                         l.c_q.inp_max,
                     )?;
                     pass.memory_barrier()?;
-                    k::proj_sets(
+                    k::proj_sets_i8(
                         ctx,
                         &pass,
                         &h_f32,
                         &h_bf16,
                         &[(&l.attn_q, &q_v), (&l.attn_k, &k_v), (&l.attn_v, &v_v)],
                         total_pos,
+                        i8_sc,
                     )?;
                 } else {
                     k_mm::audio_post_res(
@@ -949,13 +1032,14 @@ impl AudioTower {
                             cl.inp_max,
                         )?;
                         pass.memory_barrier()?;
-                        k::proj_sets(
+                        k::proj_sets_i8(
                             ctx,
                             &pass,
                             &h_f32,
                             &h_bf16,
                             &[(w, dst)],
                             total_pos,
+                            i8_sc,
                         )?;
                         pass.memory_barrier()?;
                     }
@@ -988,13 +1072,14 @@ impl AudioTower {
                 )?;
                 pass.memory_barrier()?;
 
-                k::proj_sets(
+                k::proj_sets_i8(
                     ctx,
                     &pass,
                     &heads_f32,
                     &heads_bf16,
                     &[(&l.attn_out, &sub_v)],
                     total_pos,
+                    i8_sc,
                 )?;
                 pass.memory_barrier()?;
 
@@ -1034,13 +1119,14 @@ impl AudioTower {
                     )?;
                     pass.memory_barrier()?;
                 } else {
-                    k::proj_sets(
+                    k::proj_sets_i8(
                         ctx,
                         &pass,
                         &h_f32,
                         &h_bf16,
                         &[(&l.conv_pw1, &glu_in)],
                         total_pos,
+                        i8_sc,
                     )?;
                     pass.memory_barrier()?;
                     k_mm::audio_clamp_glu(
@@ -1071,13 +1157,14 @@ impl AudioTower {
                     l.c_conv_pw2.inp_max,
                 )?;
                 pass.memory_barrier()?;
-                k::proj_sets(
+                k::proj_sets_i8(
                     ctx,
                     &pass,
                     &h_f32,
                     &h_bf16,
                     &[(&l.conv_pw2, &sub_v)],
                     total_pos,
+                    i8_sc,
                 )?;
                 pass.memory_barrier()?;
 
@@ -1166,13 +1253,14 @@ impl AudioTower {
                 sc.out_1536_norm_f32.view(0, &[total_pos * cfg.out_proj_dim])?;
             let emb_out_v = sc.emb_out_f32.view(0, &[total_pos * cfg.proj_dim])?;
 
-            k::proj_sets(
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &x_v,
                 &h_bf16,
                 &[(&self.out_proj, &out_1536_f32)],
                 total_pos,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -1189,13 +1277,14 @@ impl AudioTower {
             )?;
             pass.memory_barrier()?;
 
-            k::proj_sets(
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &out_1536_norm,
                 &out_1536_bf16,
                 &[(&self.mm_proj, &emb_out_v)],
                 total_pos,
+                i8_sc,
             )?;
             pass.commit_wait()?;
 

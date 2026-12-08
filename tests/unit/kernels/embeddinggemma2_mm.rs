@@ -381,6 +381,144 @@ fn vision_qkv_rope2d_bf16_matches_unfused_and_cpu() {
 }
 
 #[test]
+fn vision_qkv_rope2d_q8_0_matches_unfused_and_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(88);
+    let n_head = 12usize;
+    let d = 64usize;
+    let h = n_head * d; // 768 (matches EmbeddingGemma 2 Vision)
+    let eps = 1e-6f32;
+
+    let inv_freq: Vec<f32> =
+        (0..16).map(|i| 1.0 / 100.0f32.powf((2 * i) as f32 / 32.0)).collect();
+    let invf_t = Tensor::from_f32(&ctx, &inv_freq, &[16]).unwrap();
+
+    let random_q8_0 = |rng: &mut StdRng, values: usize| -> Vec<u8> {
+        let nb = values / GgmlType::Q8_0.block_values();
+        let bb = GgmlType::Q8_0.block_bytes();
+        let mut b: Vec<u8> = (0..nb * bb).map(|_| rng.r#gen()).collect();
+        for blk in b.chunks_exact_mut(bb) {
+            let scale = f16::from_f32(rng.gen_range(0.002..0.02));
+            blk[0..2].copy_from_slice(&scale.to_bits().to_le_bytes());
+        }
+        b
+    };
+    let r_q = random_q8_0(&mut rng, h * h);
+    let r_k = random_q8_0(&mut rng, h * h);
+    let r_v = random_q8_0(&mut rng, h * h);
+    let w_q = glm53::QWeight::from_bytes(&ctx, &r_q, GgmlType::Q8_0, h, h).unwrap();
+    let w_k = glm53::QWeight::from_bytes(&ctx, &r_k, GgmlType::Q8_0, h, h).unwrap();
+    let w_v = glm53::QWeight::from_bytes(&ctx, &r_v, GgmlType::Q8_0, h, h).unwrap();
+
+    let qn = f32s(&mut rng, d, 0.5, 1.5);
+    let kn = f32s(&mut rng, d, 0.5, 1.5);
+    let qn_t = Tensor::from_f32(&ctx, &qn, &[d]).unwrap();
+    let kn_t = Tensor::from_f32(&ctx, &kn, &[d]).unwrap();
+
+    // Test ragged tail (37), multi-tile (135), and 8-wide swizzled multi-tile (1037).
+    for m in [37usize, 135usize, 1037usize] {
+        let x_f32: Vec<f32> = f32s(&mut rng, m * h, -0.5, 0.5)
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_f32())
+            .collect();
+        let x_bf16 = bf16_tensor(&ctx, &x_f32, &[m, h]);
+        let x_f32_t = Tensor::from_f32(&ctx, &x_f32, &[m, h]).unwrap();
+        let pos_x: Vec<u32> = (0..m).map(|i| (i % 15) as u32).collect();
+        let pos_y: Vec<u32> = (0..m).map(|i| (i / 15) as u32).collect();
+        let px_t = u32_tensor(&ctx, &pos_x);
+        let py_t = u32_tensor(&ctx, &pos_y);
+
+        let q_f32 = Tensor::uninit(&ctx, &[m * h], DType::F32).unwrap();
+        let k_f32 = Tensor::uninit(&ctx, &[m * h], DType::F32).unwrap();
+        let v_f32 = Tensor::uninit(&ctx, &[m * h], DType::F32).unwrap();
+        let q_ref = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+        let k_ref = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+        let v_ref = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+        let q_fused = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+        let k_fused = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+        let v_fused = Tensor::uninit(&ctx, &[m * h], DType::F16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        embeddinggemma2::proj_sets(
+            &ctx,
+            &pass,
+            &x_f32_t,
+            &x_bf16,
+            &[(&w_q, &q_f32), (&w_k, &k_f32), (&w_v, &v_f32)],
+            m,
+        )
+        .unwrap();
+        pass.memory_barrier().unwrap();
+        vision_qkv_rope2d_64(
+            &ctx, &pass, &q_f32, &k_f32, &v_f32, &qn_t, &kn_t, &invf_t, &px_t, &py_t,
+            &q_ref, &k_ref, &v_ref, n_head, m, eps,
+        )
+        .unwrap();
+        pass.memory_barrier().unwrap();
+        vision_qkv_rope2d_q8_0(
+            &ctx, &pass, &x_bf16, &w_q, &w_k, &w_v, &qn_t, &kn_t, &invf_t, &px_t,
+            &py_t, &q_fused, &k_fused, &v_fused, n_head, m, eps,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let q_got = q_fused.to_f32().unwrap();
+        let k_got = k_fused.to_f32().unwrap();
+        let v_got = v_fused.to_f32().unwrap();
+        assert_close(&q_got, &q_ref.to_f32().unwrap(), 5e-3, 5e-3);
+        assert_close(&k_got, &k_ref.to_f32().unwrap(), 5e-3, 5e-3);
+        assert_close(&v_got, &v_ref.to_f32().unwrap(), 5e-3, 5e-3);
+
+        // Also cross-check against CPU reference on the small ragged case.
+        if m == 37 {
+            let deq_q8 = |raw: &[u8]| -> Vec<f32> {
+                let mut out = vec![0.0f32; h * h];
+                crate::gguf::dequantize(GgmlType::Q8_0, raw, &mut out).unwrap();
+                out
+            };
+            let matmul = |w: &[f32]| -> Vec<f32> {
+                let mut y = vec![0.0f32; m * h];
+                for r in 0..m {
+                    for c in 0..h {
+                        let mut sum = 0.0f32;
+                        for l in 0..h {
+                            sum += x_f32[r * h + l] * w[c * h + l];
+                        }
+                        y[r * h + c] = sum;
+                    }
+                }
+                y
+            };
+            let q_lin = matmul(&deq_q8(&r_q));
+            let k_lin = matmul(&deq_q8(&r_k));
+            let v_lin = matmul(&deq_q8(&r_v));
+            let mut cpu_q = vec![0.0f32; m * h];
+            let mut cpu_k = vec![0.0f32; m * h];
+            let mut cpu_v = vec![0.0f32; m * h];
+            for r in 0..m {
+                for hd in 0..n_head {
+                    let s = (r * n_head + hd) * d;
+                    let mut qh = eg2_rmsnorm_row(&q_lin[s..s + d], Some(&qn), eps);
+                    eg2_v_rope2d_64(&mut qh, pos_x[r], pos_y[r], 100.0);
+                    cpu_q[s..s + d].copy_from_slice(&qh);
+                    let mut kh = eg2_rmsnorm_row(&k_lin[s..s + d], Some(&kn), eps);
+                    eg2_v_rope2d_64(&mut kh, pos_x[r], pos_y[r], 100.0);
+                    cpu_k[s..s + d].copy_from_slice(&kh);
+                    let vh = eg2_rmsnorm_row(&v_lin[s..s + d], None, eps);
+                    cpu_v[s..s + d].copy_from_slice(&vh);
+                }
+            }
+            assert_close(&q_got, &cpu_q, 2e-2, 2e-2);
+            assert_close(&k_got, &cpu_k, 2e-2, 2e-2);
+            assert_close(&v_got, &cpu_v, 2e-2, 2e-2);
+        }
+    }
+}
+
+#[test]
 fn audio_sscp_norms_glu_conv_dw_rpe_attn_and_bias_match_cpu() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(33);

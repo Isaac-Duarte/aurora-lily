@@ -3,7 +3,8 @@
 
 use anyhow::{Result, ensure};
 
-use crate::kernels::{f32_bytes, u32_bytes};
+use crate::gguf::GgmlType;
+use crate::kernels::{f32_bytes, glm53, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
@@ -235,6 +236,90 @@ pub fn vision_qkv_rope2d_64(
     vision_qkv_rope2d(
         ctx, pass, q_f32, k_f32, v_f32, q_norm, k_norm, inv_freq, pos_x, pos_y, q_f16,
         k_f16, v_f16, n_head, 64, m, eps,
+    )
+}
+
+/// Vision (`gemma4v`, `head_dim = 64`): fused BF16 cooperative-matrix Q/K/V projection +
+/// per-head RMSNorm (Q/K weighted, V unweighted) + 2D axial NeoX RoPE -> F16 `[m, n_head * 64]`.
+/// Eliminates all intermediate F32 Q/K/V DRAM round-trips and the separate RoPE dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_qkv_rope2d_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    w_q: &glm53::QWeight,
+    w_k: &glm53::QWeight,
+    w_v: &glm53::QWeight,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    inv_freq: &Tensor,
+    pos_x: &Tensor,
+    pos_y: &Tensor,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    n_head: usize,
+    m: usize,
+    eps: f32,
+) -> Result<()> {
+    if m == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2_v fused qkv_rope2d_bf16 requires matrix units");
+    check_bf16(&[x_bf16], "eg2_v fused qkv x_bf16")?;
+    check_f32(&[q_norm, k_norm, inv_freq], "eg2_v fused qkv f32")?;
+    check_dtype(&[pos_x, pos_y], DType::U32, "eg2_v fused qkv pos")?;
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2_v fused qkv f16")?;
+    let k = w_q.cols;
+    let n = n_head * 64;
+    ensure!(n_head > 0 && k > 0 && k.is_multiple_of(64), "eg2_v fused qkv shape");
+    for w in [w_q, w_k, w_v] {
+        ensure!(
+            w.ty == GgmlType::Bf16 && w.cols == k && w.rows == n,
+            "eg2_v fused qkv expects BF16 [{n}, {k}], got {:?} [{}, {}]",
+            w.ty,
+            w.rows,
+            w.cols
+        );
+    }
+    ensure!(
+        x_bf16.numel() >= m * k
+            && q_norm.numel() >= 64
+            && k_norm.numel() >= 64
+            && inv_freq.numel() >= 16
+            && pos_x.numel() >= m
+            && pos_y.numel() >= m
+            && q_f16.numel() >= m * n
+            && k_f16.numel() >= m * n
+            && v_f16.numel() >= m * n
+    );
+    check_disjoint_ro(
+        &[x_bf16, &w_q.t, &w_k.t, &w_v.t, q_norm, k_norm, inv_freq, pos_x, pos_y],
+        &[q_f16, k_f16, v_f16],
+        "eg2_v fused qkv",
+    )?;
+    let p = ctx.pipeline("eg2_v_qkv_rope2d_bf16_m64", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            x_bf16.binding(),
+            w_q.t.binding(),
+            w_k.t.binding(),
+            w_v.t.binding(),
+            q_norm.binding(),
+            k_norm.binding(),
+            inv_freq.binding(),
+            pos_x.binding(),
+            pos_y.binding(),
+            q_f16.binding(),
+            k_f16.binding(),
+            v_f16.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(n_head), &u32_bytes(m), &f32_bytes(eps)],
+        Grid::Threadgroups {
+            groups: (3 * n_head, m.div_ceil(64), 1),
+            threadgroup: (64, 1, 1),
+        },
     )
 }
 
@@ -1182,6 +1267,130 @@ pub fn audio_bias_rmsnorm(
         &[x_f32.binding(), bias_f32.binding(), out_bf16.binding(), f32_ref.binding()],
         &[&u32_bytes(d), &f32_bytes(eps), &want_f32.to_le_bytes()],
         Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (128, 1, 1) },
+    )
+}
+
+/// Whether the fused BF16 `ffn_up + clamp_silu_clamp -> BF16` NAX kernel handles
+/// this `(up, down)` pair at `m` rows (eliminates the `[m, ff]` F32 intermediate).
+pub fn audio_ffn_up_silu_bf16_takes(
+    ctx: &MetalContext,
+    up: &crate::kernels::glm53::QWeight,
+    down: &crate::kernels::glm53::QWeight,
+    m: usize,
+) -> bool {
+    ctx.matrix_units()
+        && up.ty == crate::gguf::GgmlType::Bf16
+        && up.cols.is_multiple_of(64)
+        && !crate::kernels::embeddinggemma2::needs_f32(down, m, true)
+}
+
+/// Audio (`gemma4a`): fused BF16 NAX `ffn_up` GEMM +
+/// `clamp(silu(clamp(acc, out_min, out_max)), inp_min, inp_max)` -> `out_bf16 [m, ff]`.
+#[allow(clippy::too_many_arguments)]
+pub fn audio_ffn_up_silu_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    w_up: &crate::kernels::glm53::QWeight,
+    out_bf16: &Tensor,
+    m: usize,
+    out_min: f32,
+    out_max: f32,
+    inp_min: f32,
+    inp_max: f32,
+) -> Result<()> {
+    if m == 0 || w_up.rows == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2_a ffn_up_silu_bf16 requires matrix units");
+    ensure!(
+        w_up.ty == crate::gguf::GgmlType::Bf16 && w_up.cols.is_multiple_of(64),
+        "eg2_a ffn_up_silu_bf16 requires BF16 weight with K % 64 == 0"
+    );
+    check_bf16(&[x_bf16, out_bf16], "eg2_a ffn_up_silu_bf16")?;
+    let k = w_up.cols;
+    let n = w_up.rows;
+    ensure!(x_bf16.numel() >= m * k && out_bf16.numel() >= m * n);
+    check_disjoint_ro(&[x_bf16, &w_up.t], &[out_bf16], "eg2_a ffn_up_silu_bf16")?;
+    let (name, groups, tg) = if m <= 64 {
+        ("eg2_a_ffn_up_silu_bf16_m16", (n.div_ceil(32), m.div_ceil(16), 1), 32)
+    } else {
+        ("eg2_a_ffn_up_silu_bf16_m64", (n.div_ceil(64), m.div_ceil(64), 1), 64)
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[x_bf16.binding(), w_up.t.binding(), out_bf16.binding()],
+        &[
+            &u32_bytes(k),
+            &u32_bytes(n),
+            &u32_bytes(m),
+            &f32_bytes(out_min),
+            &f32_bytes(out_max),
+            &f32_bytes(inp_min),
+            &f32_bytes(inp_max),
+        ],
+        Grid::Threadgroups { groups, threadgroup: (tg, 1, 1) },
+    )
+}
+
+/// Whether the fused BF16 `conv_pw1 + clamp_glu -> F32` NAX kernel handles `pw1`.
+pub fn audio_conv_pw1_glu_bf16_takes(
+    ctx: &MetalContext,
+    pw1: &crate::kernels::glm53::QWeight,
+) -> bool {
+    ctx.matrix_units()
+        && pw1.ty == crate::gguf::GgmlType::Bf16
+        && pw1.cols.is_multiple_of(64)
+        && pw1.rows.is_multiple_of(2)
+}
+
+/// Audio (`gemma4a`): fused BF16 NAX split `conv_pw1` GEMM (`W [2*H, K]`) +
+/// clamped GLU `clamp(a) * sigmoid(clamp(b))` -> `out_f32 [m, H]`.
+#[allow(clippy::too_many_arguments)]
+pub fn audio_conv_pw1_glu_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    w_pw1: &crate::kernels::glm53::QWeight,
+    out_f32: &Tensor,
+    m: usize,
+    cmin: f32,
+    cmax: f32,
+) -> Result<()> {
+    if m == 0 || w_pw1.rows == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2_a conv_pw1_glu_bf16 requires matrix units");
+    ensure!(
+        w_pw1.ty == crate::gguf::GgmlType::Bf16
+            && w_pw1.cols.is_multiple_of(64)
+            && w_pw1.rows.is_multiple_of(2),
+        "eg2_a conv_pw1_glu_bf16 requires BF16 weight with K % 64 == 0 and even rows"
+    );
+    check_bf16(&[x_bf16], "eg2_a conv_pw1_glu_bf16 x")?;
+    check_f32(&[out_f32], "eg2_a conv_pw1_glu_bf16 out")?;
+    let k = w_pw1.cols;
+    let h = w_pw1.rows / 2;
+    ensure!(x_bf16.numel() >= m * k && out_f32.numel() >= m * h);
+    check_disjoint_ro(&[x_bf16, &w_pw1.t], &[out_f32], "eg2_a conv_pw1_glu_bf16")?;
+    let (name, groups, tg) = if m <= 64 {
+        ("eg2_a_conv_pw1_glu_bf16_m16", (h.div_ceil(16), m.div_ceil(32), 1), 32)
+    } else {
+        ("eg2_a_conv_pw1_glu_bf16_m64", (h.div_ceil(32), m.div_ceil(64), 1), 64)
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[x_bf16.binding(), w_pw1.t.binding(), out_f32.binding()],
+        &[
+            &u32_bytes(k),
+            &u32_bytes(h),
+            &u32_bytes(m),
+            &f32_bytes(cmin),
+            &f32_bytes(cmax),
+        ],
+        Grid::Threadgroups { groups, threadgroup: (tg, 1, 1) },
     )
 }
 

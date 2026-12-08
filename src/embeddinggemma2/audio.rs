@@ -521,6 +521,14 @@ impl AudioTower {
                 ] {
                     let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
                 }
+                for name in [
+                    "eg2_a_ffn_up_silu_bf16_m16",
+                    "eg2_a_ffn_up_silu_bf16_m64",
+                    "eg2_a_conv_pw1_glu_bf16_m16",
+                    "eg2_a_conv_pw1_glu_bf16_m64",
+                ] {
+                    let _ = ctx.pipeline(name, k_mm::SOURCE, MslVersion::V3_1)?;
+                }
             }
             if has_q8 {
                 for name in [
@@ -573,23 +581,39 @@ impl AudioTower {
         let mid_f32 = sc.mid_f32.view(0, &[n_pos * ff])?;
         let sub_v = sc.sub_f32.view(0, &[n_pos * h])?;
 
-        k::proj_sets(ctx, pass, &h_f32, &h_bf16, &[(up, &ff_mid)], n_pos)?;
-        pass.memory_barrier()?;
+        if k_mm::audio_ffn_up_silu_bf16_takes(ctx, up, down, n_pos) {
+            k_mm::audio_ffn_up_silu_bf16(
+                ctx,
+                pass,
+                &h_bf16,
+                up,
+                &mid_bf16,
+                n_pos,
+                c_up.out_min,
+                c_up.out_max,
+                c_down.inp_min,
+                c_down.inp_max,
+            )?;
+            pass.memory_barrier()?;
+        } else {
+            k::proj_sets(ctx, pass, &h_f32, &h_bf16, &[(up, &ff_mid)], n_pos)?;
+            pass.memory_barrier()?;
 
-        k_mm::audio_clamp_silu_clamp(
-            ctx,
-            pass,
-            &ff_mid,
-            &mid_bf16,
-            k::needs_f32(down, n_pos, mu).then_some(&mid_f32),
-            ff,
-            n_pos,
-            c_up.out_min,
-            c_up.out_max,
-            c_down.inp_min,
-            c_down.inp_max,
-        )?;
-        pass.memory_barrier()?;
+            k_mm::audio_clamp_silu_clamp(
+                ctx,
+                pass,
+                &ff_mid,
+                &mid_bf16,
+                k::needs_f32(down, n_pos, mu).then_some(&mid_f32),
+                ff,
+                n_pos,
+                c_up.out_min,
+                c_up.out_max,
+                c_down.inp_min,
+                c_down.inp_max,
+            )?;
+            pass.memory_barrier()?;
+        }
 
         k::proj_sets(ctx, pass, &mid_f32, &mid_bf16, &[(down, &sub_v)], n_pos)?;
         pass.memory_barrier()
@@ -997,26 +1021,40 @@ impl AudioTower {
                 pass.memory_barrier()?;
 
                 // Convolution module.
-                k::proj_sets(
-                    ctx,
-                    &pass,
-                    &h_f32,
-                    &h_bf16,
-                    &[(&l.conv_pw1, &glu_in)],
-                    total_pos,
-                )?;
-                pass.memory_barrier()?;
-                k_mm::audio_clamp_glu(
-                    ctx,
-                    &pass,
-                    &glu_in,
-                    &glu_out,
-                    h,
-                    total_pos,
-                    l.c_conv_pw1.out_min,
-                    l.c_conv_pw1.out_max,
-                )?;
-                pass.memory_barrier()?;
+                if k_mm::audio_conv_pw1_glu_bf16_takes(ctx, &l.conv_pw1) {
+                    k_mm::audio_conv_pw1_glu_bf16(
+                        ctx,
+                        &pass,
+                        &h_bf16,
+                        &l.conv_pw1,
+                        &glu_out,
+                        total_pos,
+                        l.c_conv_pw1.out_min,
+                        l.c_conv_pw1.out_max,
+                    )?;
+                    pass.memory_barrier()?;
+                } else {
+                    k::proj_sets(
+                        ctx,
+                        &pass,
+                        &h_f32,
+                        &h_bf16,
+                        &[(&l.conv_pw1, &glu_in)],
+                        total_pos,
+                    )?;
+                    pass.memory_barrier()?;
+                    k_mm::audio_clamp_glu(
+                        ctx,
+                        &pass,
+                        &glu_in,
+                        &glu_out,
+                        h,
+                        total_pos,
+                        l.c_conv_pw1.out_min,
+                        l.c_conv_pw1.out_max,
+                    )?;
+                    pass.memory_barrier()?;
+                }
                 k_mm::audio_conv_dw5_t_norm_silu(
                     ctx,
                     &pass,

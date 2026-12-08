@@ -465,6 +465,13 @@ impl VisionTower {
             let has_q8 = self.layers.iter().any(|l| l.q.ty == GgmlType::Q8_0)
                 || self.mm_proj.ty == GgmlType::Q8_0;
             if has_bf16 {
+                if self.cfg.head_dim == 64 {
+                    let _ = ctx.pipeline(
+                        "eg2_v_qkv_rope2d_bf16_m64",
+                        k_mm::SOURCE,
+                        MslVersion::V3_1,
+                    )?;
+                }
                 for name in [
                     "eg2_cmat_bf16_n16_sk4",
                     "eg2_gemm_bf16_sets_m16",
@@ -715,123 +722,163 @@ impl VisionTower {
             };
 
             for (il, l) in self.layers.iter().enumerate() {
-                if !l.q_clamp.inp_active()
-                    && !l.k_clamp.inp_active()
-                    && !l.v_clamp.inp_active()
-                {
-                    k::proj_sets(
+                let can_fuse_qkv_bf16 = mu
+                    && cfg.head_dim == 64
+                    && h.is_multiple_of(64)
+                    && !l.q_clamp.is_active()
+                    && !l.k_clamp.is_active()
+                    && !l.v_clamp.is_active()
+                    && l.q.ty == GgmlType::Bf16
+                    && l.k.ty == GgmlType::Bf16
+                    && l.v.ty == GgmlType::Bf16
+                    && l.q.cols == h
+                    && l.k.cols == h
+                    && l.v.cols == h
+                    && l.q.rows == h
+                    && l.k.rows == h
+                    && l.v.rows == h;
+                if can_fuse_qkv_bf16 {
+                    k_mm::vision_qkv_rope2d_bf16(
                         ctx,
                         &pass,
-                        h_f32_buf,
                         &sc.h_bf16,
-                        &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
+                        &l.q,
+                        &l.k,
+                        &l.v,
+                        &l.q_norm,
+                        &l.k_norm,
+                        &self.inv_freq_2d,
+                        &sc.pos_x,
+                        &sc.pos_y,
+                        &q_f16,
+                        &k_f16,
+                        &v_f16,
+                        cfg.n_head,
                         m,
-                    )?;
-                } else if l.q_clamp.same_inp(&l.k_clamp)
-                    && l.q_clamp.same_inp(&l.v_clamp)
-                {
-                    k_mm::clamp_f32_bf16(
-                        ctx,
-                        &pass,
-                        h_f32_buf,
-                        Some(h_f32_buf),
-                        Some(&sc.h_bf16),
-                        m * h,
-                        l.q_clamp.inp_min,
-                        l.q_clamp.inp_max,
+                        cfg.rms_eps,
                     )?;
                     pass.memory_barrier()?;
-                    k::proj_sets(
-                        ctx,
-                        &pass,
-                        h_f32_buf,
-                        &sc.h_bf16,
-                        &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
-                        m,
-                    )?;
                 } else {
-                    for (w, c, dst) in [
-                        (&l.q, l.q_clamp, &q_f32),
-                        (&l.k, l.k_clamp, &k_f32),
-                        (&l.v, l.v_clamp, &v_f32),
-                    ] {
-                        if c.inp_active() {
-                            k_mm::clamp_f32_bf16(
-                                ctx,
-                                &pass,
-                                h_f32_buf,
-                                Some(&sc.attn_out),
-                                Some(&sc.heads_bf16),
-                                m * h,
-                                c.inp_min,
-                                c.inp_max,
-                            )?;
-                            pass.memory_barrier()?;
-                            k::proj_sets(
-                                ctx,
-                                &pass,
-                                &sc.attn_out,
-                                &sc.heads_bf16,
-                                &[(w, dst)],
-                                m,
-                            )?;
-                            pass.memory_barrier()?;
-                        } else {
-                            k::proj_sets(
-                                ctx,
-                                &pass,
-                                h_f32_buf,
-                                &sc.h_bf16,
-                                &[(w, dst)],
-                                m,
-                            )?;
-                        }
-                    }
-                }
-                pass.memory_barrier()?;
-                if l.q_clamp.out_active()
-                    || l.k_clamp.out_active()
-                    || l.v_clamp.out_active()
-                {
-                    for (dst, c) in
-                        [(&q_f32, l.q_clamp), (&k_f32, l.k_clamp), (&v_f32, l.v_clamp)]
+                    if !l.q_clamp.inp_active()
+                        && !l.k_clamp.inp_active()
+                        && !l.v_clamp.inp_active()
                     {
-                        if c.out_active() {
-                            k_mm::clamp_f32_bf16(
-                                ctx,
-                                &pass,
-                                dst,
-                                Some(dst),
-                                None,
-                                m * h,
-                                c.out_min,
-                                c.out_max,
-                            )?;
+                        k::proj_sets(
+                            ctx,
+                            &pass,
+                            h_f32_buf,
+                            &sc.h_bf16,
+                            &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
+                            m,
+                        )?;
+                    } else if l.q_clamp.same_inp(&l.k_clamp)
+                        && l.q_clamp.same_inp(&l.v_clamp)
+                    {
+                        k_mm::clamp_f32_bf16(
+                            ctx,
+                            &pass,
+                            h_f32_buf,
+                            Some(h_f32_buf),
+                            Some(&sc.h_bf16),
+                            m * h,
+                            l.q_clamp.inp_min,
+                            l.q_clamp.inp_max,
+                        )?;
+                        pass.memory_barrier()?;
+                        k::proj_sets(
+                            ctx,
+                            &pass,
+                            h_f32_buf,
+                            &sc.h_bf16,
+                            &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
+                            m,
+                        )?;
+                    } else {
+                        for (w, c, dst) in [
+                            (&l.q, l.q_clamp, &q_f32),
+                            (&l.k, l.k_clamp, &k_f32),
+                            (&l.v, l.v_clamp, &v_f32),
+                        ] {
+                            if c.inp_active() {
+                                k_mm::clamp_f32_bf16(
+                                    ctx,
+                                    &pass,
+                                    h_f32_buf,
+                                    Some(&sc.attn_out),
+                                    Some(&sc.heads_bf16),
+                                    m * h,
+                                    c.inp_min,
+                                    c.inp_max,
+                                )?;
+                                pass.memory_barrier()?;
+                                k::proj_sets(
+                                    ctx,
+                                    &pass,
+                                    &sc.attn_out,
+                                    &sc.heads_bf16,
+                                    &[(w, dst)],
+                                    m,
+                                )?;
+                                pass.memory_barrier()?;
+                            } else {
+                                k::proj_sets(
+                                    ctx,
+                                    &pass,
+                                    h_f32_buf,
+                                    &sc.h_bf16,
+                                    &[(w, dst)],
+                                    m,
+                                )?;
+                            }
                         }
                     }
                     pass.memory_barrier()?;
-                }
+                    if l.q_clamp.out_active()
+                        || l.k_clamp.out_active()
+                        || l.v_clamp.out_active()
+                    {
+                        for (dst, c) in [
+                            (&q_f32, l.q_clamp),
+                            (&k_f32, l.k_clamp),
+                            (&v_f32, l.v_clamp),
+                        ] {
+                            if c.out_active() {
+                                k_mm::clamp_f32_bf16(
+                                    ctx,
+                                    &pass,
+                                    dst,
+                                    Some(dst),
+                                    None,
+                                    m * h,
+                                    c.out_min,
+                                    c.out_max,
+                                )?;
+                            }
+                        }
+                        pass.memory_barrier()?;
+                    }
 
-                k_mm::vision_qkv_rope2d(
-                    ctx,
-                    &pass,
-                    &q_f32,
-                    &k_f32,
-                    &v_f32,
-                    &l.q_norm,
-                    &l.k_norm,
-                    &self.inv_freq_2d,
-                    &sc.pos_x,
-                    &sc.pos_y,
-                    &q_f16,
-                    &k_f16,
-                    &v_f16,
-                    cfg.n_head,
-                    cfg.head_dim,
-                    m,
-                    cfg.rms_eps,
-                )?;
-                pass.memory_barrier()?;
+                    k_mm::vision_qkv_rope2d(
+                        ctx,
+                        &pass,
+                        &q_f32,
+                        &k_f32,
+                        &v_f32,
+                        &l.q_norm,
+                        &l.k_norm,
+                        &self.inv_freq_2d,
+                        &sc.pos_x,
+                        &sc.pos_y,
+                        &q_f16,
+                        &k_f16,
+                        &v_f16,
+                        cfg.n_head,
+                        cfg.head_dim,
+                        m,
+                        cfg.rms_eps,
+                    )?;
+                    pass.memory_barrier()?;
+                }
 
                 let ao_f32 =
                     k::needs_f32(&l.attn_out, m, mu) || l.attn_out_clamp.inp_active();

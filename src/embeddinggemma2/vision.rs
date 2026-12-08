@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use half::bf16;
+use rayon::prelude::*;
 
 use super::media::VisionInput;
 use super::mmproj::{ClipClamp, VisionConfig};
@@ -24,8 +25,10 @@ pub const MAX_VISION_PATCHES: usize = 16_384;
 // (2026-11-29), so that attention goes as jobs of bounded rows
 // (`k::attention_jobs`); measure the rest of a layer before raising it.
 pub const MAX_SOFT_TOKENS_WITHOUT_MATRIX_UNITS: usize = 560;
-/// Short-pass Vulkan command-buffer threshold for single small images.
+/// Short-pass Vulkan command-buffer threshold for single small images (non-MU GPUs).
 pub const VISION_SHORT_PASS_MAX_PATCHES: usize = 512;
+/// Short-pass Vulkan command-buffer threshold on GPUs with matrix units.
+pub const VISION_SHORT_PASS_MAX_PATCHES_MU: usize = 4096;
 
 /// One transformer block in `gemma4v`.
 pub struct VisionLayerW {
@@ -66,10 +69,15 @@ pub struct VisionTower {
 }
 
 /// Reusable GPU scratch workspace for vision encoding.
+///
+/// F32 fallback buffers (`patches_f32`, `h_f32`, `heads_f32`, `mid_f32`, `gate_f32`,
+/// `up_f32`, `pool_f32`) are allocated lazily only when a non-MU GPU, non-MU weight
+/// type, or active vision clamp actually reads them.
 pub struct VisionScratch {
     pub max_patches: usize,
     pub max_soft: usize,
-    patches_f32: Tensor,
+    dummy_f32: Tensor,
+    patches_f32: Option<Tensor>,
     patches_bf16: Tensor,
     pos_x: Tensor,
     pos_y: Tensor,
@@ -77,7 +85,7 @@ pub struct VisionScratch {
     pool_meta: Tensor,
     x: Tensor,
     h_bf16: Tensor,
-    h_f32: Tensor,
+    h_f32: Option<Tensor>,
     q_f32: Tensor,
     k_f32: Tensor,
     v_f32: Tensor,
@@ -85,15 +93,15 @@ pub struct VisionScratch {
     k_f16: Tensor,
     v_f16: Tensor,
     heads_bf16: Tensor,
-    heads_f32: Tensor,
+    heads_f32: Option<Tensor>,
     attn_out: Tensor,
     mid_bf16: Tensor,
-    mid_f32: Tensor,
-    gate_f32: Tensor,
-    up_f32: Tensor,
+    mid_f32: Option<Tensor>,
+    gate_f32: Option<Tensor>,
+    up_f32: Option<Tensor>,
     ffn_out: Tensor,
     pool_bf16: Tensor,
-    pool_f32: Tensor,
+    pool_f32: Option<Tensor>,
     out_emb: Tensor,
 }
 
@@ -111,7 +119,8 @@ impl VisionScratch {
         Ok(Self {
             max_patches: mp,
             max_soft: ms,
-            patches_f32: Tensor::uninit(ctx, &[mp, patch_dim], DType::F32)?,
+            dummy_f32: Tensor::uninit(ctx, &[1], DType::F32)?,
+            patches_f32: None,
             patches_bf16: Tensor::uninit(ctx, &[mp, patch_dim], DType::BF16)?,
             pos_x: Tensor::uninit(ctx, &[mp], DType::U32)?,
             pos_y: Tensor::uninit(ctx, &[mp], DType::U32)?,
@@ -119,7 +128,7 @@ impl VisionScratch {
             pool_meta: Tensor::uninit(ctx, &[4 * ms], DType::U32)?,
             x: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             h_bf16: Tensor::uninit(ctx, &[mp, h], DType::BF16)?,
-            h_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
+            h_f32: None,
             q_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             k_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             v_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
@@ -127,15 +136,15 @@ impl VisionScratch {
             k_f16: Tensor::uninit(ctx, &[mp, h], DType::F16)?,
             v_f16: Tensor::uninit(ctx, &[mp, h], DType::F16)?,
             heads_bf16: Tensor::uninit(ctx, &[mp, h], DType::BF16)?,
-            heads_f32: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
+            heads_f32: None,
             attn_out: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             mid_bf16: Tensor::uninit(ctx, &[mp, cfg.ff], DType::BF16)?,
-            mid_f32: Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?,
-            gate_f32: Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?,
-            up_f32: Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?,
+            mid_f32: None,
+            gate_f32: None,
+            up_f32: None,
             ffn_out: Tensor::uninit(ctx, &[mp, h], DType::F32)?,
             pool_bf16: Tensor::uninit(ctx, &[ms, h], DType::BF16)?,
-            pool_f32: Tensor::uninit(ctx, &[ms, h], DType::F32)?,
+            pool_f32: None,
             out_emb: Tensor::uninit(ctx, &[ms, cfg.proj_dim], DType::F32)?,
         })
     }
@@ -152,6 +161,54 @@ impl VisionScratch {
             *self = Self::new(ctx, cfg, need_p.max(self.max_patches))?;
         }
         Ok(())
+    }
+
+    fn ensure_f32_fallback(
+        &mut self,
+        ctx: &MetalContext,
+        cfg: &VisionConfig,
+    ) -> Result<()> {
+        let mp = self.max_patches;
+        let ms = self.max_soft;
+        let h = cfg.hidden;
+        let patch_dim = 3 * cfg.patch_size * cfg.patch_size;
+        if self.patches_f32.is_none() {
+            self.patches_f32 = Some(Tensor::uninit(ctx, &[mp, patch_dim], DType::F32)?);
+        }
+        if self.h_f32.is_none() {
+            self.h_f32 = Some(Tensor::uninit(ctx, &[mp, h], DType::F32)?);
+        }
+        if self.heads_f32.is_none() {
+            self.heads_f32 = Some(Tensor::uninit(ctx, &[mp, h], DType::F32)?);
+        }
+        if self.mid_f32.is_none() {
+            self.mid_f32 = Some(Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?);
+        }
+        if self.gate_f32.is_none() {
+            self.gate_f32 = Some(Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?);
+        }
+        if self.up_f32.is_none() {
+            self.up_f32 = Some(Tensor::uninit(ctx, &[mp, cfg.ff], DType::F32)?);
+        }
+        if self.pool_f32.is_none() {
+            self.pool_f32 = Some(Tensor::uninit(ctx, &[ms, h], DType::F32)?);
+        }
+        Ok(())
+    }
+}
+
+fn geglu_fused_takes(gate: &QWeight, up: &QWeight, m: usize, mu: bool) -> bool {
+    if !mu || gate.ty != up.ty || gate.row_bytes != up.row_bytes {
+        return false;
+    }
+    let k = gate.cols;
+    match gate.ty {
+        GgmlType::Bf16 => k.is_multiple_of(64),
+        GgmlType::Q8_0 => k.is_multiple_of(32),
+        GgmlType::Q4K => {
+            k.is_multiple_of(256) && m > crate::kernels::glm53::GEMV_MAX_ROWS
+        }
+        _ => false,
     }
 }
 
@@ -188,8 +245,9 @@ pub(crate) fn load_linear_as_bf16_or_qweight(
 fn inv_freq_2d(ctx: &MetalContext, head_dim: usize, rope_theta: f32) -> Result<Tensor> {
     let half = head_dim / 2;
     let pairs = head_dim / 4;
-    let freqs: Vec<f32> =
-        (0..pairs).map(|i| 1.0 / rope_theta.powf((2 * i) as f32 / half as f32)).collect();
+    let freqs: Vec<f32> = (0..pairs)
+        .map(|i| 1.0 / rope_theta.powf((2 * i) as f32 / half as f32))
+        .collect();
     Tensor::from_f32(ctx, &freqs, &[pairs])
 }
 
@@ -200,20 +258,59 @@ fn stage_u32(dst: &Tensor, words: &[u32]) -> Result<()> {
     dst.view(0, &[words.len()])?.write_bytes(bytemuck::cast_slice(words))
 }
 
-fn stage_f32_and_bf16(
-    dst_f32: &Tensor,
+fn stage_vision_patches(
+    dst_f32: Option<&Tensor>,
     dst_bf16: &Tensor,
-    data: &[f32],
-    need_f32: bool,
+    inputs: &[&VisionInput],
+    total_elems: usize,
 ) -> Result<()> {
-    if data.is_empty() {
+    if total_elems == 0 {
         return Ok(());
     }
-    let bf: Vec<u16> = data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-    dst_bf16.view(0, &[data.len()])?.write_bytes(bytemuck::cast_slice(&bf))?;
-    if need_f32 {
-        dst_f32.view(0, &[data.len()])?.write_bytes(bytemuck::cast_slice(data))?;
+    ensure!(dst_bf16.dtype() == DType::BF16 && dst_bf16.numel() >= total_elems);
+    let bf16_ptr = dst_bf16.contents_ptr();
+    ensure!((bf16_ptr as usize).is_multiple_of(2));
+    // SAFETY: GPU is idle on VisionScratch between commit_wait-synchronized chunks,
+    // pointer is 2-byte aligned, and the allocation holds at least `total_elems` u16s.
+    let dst_bf16_slice =
+        unsafe { core::slice::from_raw_parts_mut(bf16_ptr.cast::<u16>(), total_elems) };
+    let mut dst_f32_slice = match dst_f32 {
+        Some(t) => {
+            ensure!(t.dtype() == DType::F32 && t.numel() >= total_elems);
+            let ptr = t.contents_ptr();
+            ensure!((ptr as usize).is_multiple_of(4));
+            // SAFETY: GPU is idle, pointer is 4-byte aligned, and length is checked.
+            Some(unsafe {
+                core::slice::from_raw_parts_mut(ptr.cast::<f32>(), total_elems)
+            })
+        }
+        None => None,
+    };
+
+    let mut off = 0usize;
+    for &vis in inputs {
+        let src = &vis.patches;
+        let n = src.len();
+        let bf_dst = &mut dst_bf16_slice[off..off + n];
+        if n >= 131_072 {
+            bf_dst.par_chunks_mut(16_384).zip(src.par_chunks(16_384)).for_each(
+                |(d, s)| {
+                    for (out, &v) in d.iter_mut().zip(s) {
+                        *out = bf16::from_f32(v).to_bits();
+                    }
+                },
+            );
+        } else {
+            for (out, &v) in bf_dst.iter_mut().zip(src) {
+                *out = bf16::from_f32(v).to_bits();
+            }
+        }
+        if let Some(f32_dst) = dst_f32_slice.as_deref_mut() {
+            f32_dst[off..off + n].copy_from_slice(src);
+        }
+        off += n;
     }
+    ensure!(off == total_elems);
     Ok(())
 }
 
@@ -237,8 +334,7 @@ impl VisionTower {
             &mut extra_buffers,
         )?;
         let pos_embd = mapped.f32("v.position_embd.weight")?;
-        let std_bias =
-            if cfg.has_std { Some(mapped.f32("v.std_bias")?) } else { None };
+        let std_bias = if cfg.has_std { Some(mapped.f32("v.std_bias")?) } else { None };
         let std_scale =
             if cfg.has_std { Some(mapped.f32("v.std_scale")?) } else { None };
         let mm_proj = mapped.q("mm.input_projection.weight")?;
@@ -332,7 +428,8 @@ impl VisionTower {
                     || l.ffn_down_clamp.is_active()
             });
         if has_clamp {
-            let _ = ctx.pipeline("eg2_clamp_f32_bf16", k_mm::SOURCE, MslVersion::V3_1)?;
+            let _ =
+                ctx.pipeline("eg2_clamp_f32_bf16", k_mm::SOURCE, MslVersion::V3_1)?;
         }
         let attn_src = if ctx.matrix_units() { k::SOURCE_ATTN } else { k::SOURCE };
         let attn_name = match (ctx.matrix_units(), self.cfg.head_dim) {
@@ -455,7 +552,31 @@ impl VisionTower {
             let m = chunk_patches;
             sc.ensure_capacity(ctx, cfg, m, chunk_soft)?;
 
-            let mut flat_patches = Vec::with_capacity(m * patch_dim);
+            let need_f32_fallback = !mu
+                || k::needs_f32(&self.patch_proj, m, mu)
+                || k::needs_f32(&self.mm_proj, chunk_soft, mu)
+                || self.mm_proj_clamp.is_active()
+                || self.layers.iter().any(|l| {
+                    k::needs_f32(&l.q, m, mu)
+                        || k::needs_f32(&l.k, m, mu)
+                        || k::needs_f32(&l.v, m, mu)
+                        || k::needs_f32(&l.attn_out, m, mu)
+                        || k::needs_f32(&l.ffn_gate, m, mu)
+                        || k::needs_f32(&l.ffn_up, m, mu)
+                        || k::needs_f32(&l.ffn_down, m, mu)
+                        || l.q_clamp.is_active()
+                        || l.k_clamp.is_active()
+                        || l.v_clamp.is_active()
+                        || l.attn_out_clamp.is_active()
+                        || l.ffn_gate_clamp.is_active()
+                        || l.ffn_up_clamp.is_active()
+                        || l.ffn_down_clamp.is_active()
+                        || !geglu_fused_takes(&l.ffn_gate, &l.ffn_up, m, mu)
+                });
+            if need_f32_fallback {
+                sc.ensure_f32_fallback(ctx, cfg)?;
+            }
+
             let mut pos_x = Vec::with_capacity(m);
             let mut pos_y = Vec::with_capacity(m);
             let mut seq_bounds = Vec::with_capacity(2 * m);
@@ -474,7 +595,6 @@ impl VisionTower {
                     vis.grid_h,
                     vis.n_patches
                 );
-                flat_patches.extend_from_slice(&vis.patches);
                 pos_x.extend_from_slice(&vis.pos_x);
                 pos_y.extend_from_slice(&vis.pos_y);
                 let s0 = u32::try_from(patch_base)?;
@@ -497,11 +617,19 @@ impl VisionTower {
             }
 
             let patch_need_f32 = k::needs_f32(&self.patch_proj, m, mu);
-            stage_f32_and_bf16(
-                &sc.patches_f32,
+            let patches_f32_buf = sc.patches_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let h_f32_buf = sc.h_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let heads_f32_buf = sc.heads_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let mid_f32_buf = sc.mid_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let gate_f32_buf = sc.gate_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let up_f32_buf = sc.up_f32.as_ref().unwrap_or(&sc.dummy_f32);
+            let pool_f32_buf = sc.pool_f32.as_ref().unwrap_or(&sc.dummy_f32);
+
+            stage_vision_patches(
+                patch_need_f32.then_some(patches_f32_buf),
                 &sc.patches_bf16,
-                &flat_patches,
-                patch_need_f32,
+                &inputs[idx..end],
+                m * patch_dim,
             )?;
             stage_u32(&sc.pos_x, &pos_x)?;
             stage_u32(&sc.pos_y, &pos_y)?;
@@ -509,11 +637,20 @@ impl VisionTower {
             stage_u32(&sc.pool_meta, &pool_meta)?;
 
             let mut pass = ctx.begin_concurrent()?;
-            if m <= VISION_SHORT_PASS_MAX_PATCHES {
+            let short_limit = if mu {
+                VISION_SHORT_PASS_MAX_PATCHES_MU
+            } else {
+                VISION_SHORT_PASS_MAX_PATCHES
+            };
+            if m <= short_limit {
                 pass.set_short();
             }
 
-            let patches_f32 = sc.patches_f32.view(0, &[m * patch_dim])?;
+            let patches_f32 = if patch_need_f32 {
+                patches_f32_buf.view(0, &[m * patch_dim])?
+            } else {
+                sc.dummy_f32.clone()
+            };
             let patches_bf16 = sc.patches_bf16.view(0, &[m * patch_dim])?;
             let x_view = sc.x.view(0, &[m * h])?;
             k::proj_sets(
@@ -544,7 +681,7 @@ impl VisionTower {
                 &sc.pos_y,
                 &self.layers[0].ln1,
                 &sc.h_bf16,
-                l0_need_f32.then_some(&sc.h_f32),
+                l0_need_f32.then_some(h_f32_buf),
                 h,
                 cfg.pos_size,
                 m,
@@ -559,11 +696,23 @@ impl VisionTower {
             let k_f16 = sc.k_f16.view(0, &[m * h])?;
             let v_f16 = sc.v_f16.view(0, &[m * h])?;
             let heads_bf16 = sc.heads_bf16.view(0, &[m * h])?;
-            let heads_f32 = sc.heads_f32.view(0, &[m * h])?;
+            let heads_f32 = if sc.heads_f32.is_some() {
+                heads_f32_buf.view(0, &[m * h])?
+            } else {
+                sc.dummy_f32.clone()
+            };
             let attn_out_v = sc.attn_out.view(0, &[m * h])?;
             let ffn_out_v = sc.ffn_out.view(0, &[m * h])?;
-            let gate_v = sc.gate_f32.view(0, &[m * cfg.ff])?;
-            let up_v = sc.up_f32.view(0, &[m * cfg.ff])?;
+            let gate_v = if sc.gate_f32.is_some() {
+                gate_f32_buf.view(0, &[m * cfg.ff])?
+            } else {
+                sc.dummy_f32.clone()
+            };
+            let up_v = if sc.up_f32.is_some() {
+                up_f32_buf.view(0, &[m * cfg.ff])?
+            } else {
+                sc.dummy_f32.clone()
+            };
 
             for (il, l) in self.layers.iter().enumerate() {
                 if !l.q_clamp.inp_active()
@@ -573,7 +722,7 @@ impl VisionTower {
                     k::proj_sets(
                         ctx,
                         &pass,
-                        &sc.h_f32,
+                        h_f32_buf,
                         &sc.h_bf16,
                         &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
                         m,
@@ -584,8 +733,8 @@ impl VisionTower {
                     k_mm::clamp_f32_bf16(
                         ctx,
                         &pass,
-                        &sc.h_f32,
-                        Some(&sc.h_f32),
+                        h_f32_buf,
+                        Some(h_f32_buf),
                         Some(&sc.h_bf16),
                         m * h,
                         l.q_clamp.inp_min,
@@ -595,7 +744,7 @@ impl VisionTower {
                     k::proj_sets(
                         ctx,
                         &pass,
-                        &sc.h_f32,
+                        h_f32_buf,
                         &sc.h_bf16,
                         &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
                         m,
@@ -610,7 +759,7 @@ impl VisionTower {
                             k_mm::clamp_f32_bf16(
                                 ctx,
                                 &pass,
-                                &sc.h_f32,
+                                h_f32_buf,
                                 Some(&sc.attn_out),
                                 Some(&sc.heads_bf16),
                                 m * h,
@@ -631,7 +780,7 @@ impl VisionTower {
                             k::proj_sets(
                                 ctx,
                                 &pass,
-                                &sc.h_f32,
+                                h_f32_buf,
                                 &sc.h_bf16,
                                 &[(w, dst)],
                                 m,
@@ -644,11 +793,9 @@ impl VisionTower {
                     || l.k_clamp.out_active()
                     || l.v_clamp.out_active()
                 {
-                    for (dst, c) in [
-                        (&q_f32, l.q_clamp),
-                        (&k_f32, l.k_clamp),
-                        (&v_f32, l.v_clamp),
-                    ] {
+                    for (dst, c) in
+                        [(&q_f32, l.q_clamp), (&k_f32, l.k_clamp), (&v_f32, l.v_clamp)]
+                    {
                         if c.out_active() {
                             k_mm::clamp_f32_bf16(
                                 ctx,
@@ -753,7 +900,7 @@ impl VisionTower {
                     &sc.x,
                     &l.ln2,
                     &sc.h_bf16,
-                    ffn_in_f32.then_some(&sc.h_f32),
+                    ffn_in_f32.then_some(h_f32_buf),
                     h,
                     m,
                     cfg.rms_eps,
@@ -768,12 +915,12 @@ impl VisionTower {
                         &pass,
                         &l.ffn_gate,
                         &l.ffn_up,
-                        &sc.h_f32,
+                        h_f32_buf,
                         &sc.h_bf16,
                         &sc.mid_bf16,
-                        down_f32.then_some(&sc.mid_f32),
-                        &sc.gate_f32,
-                        &sc.up_f32,
+                        down_f32.then_some(mid_f32_buf),
+                        gate_f32_buf,
+                        up_f32_buf,
                         m,
                     )?;
                 } else {
@@ -782,8 +929,8 @@ impl VisionTower {
                             k_mm::clamp_f32_bf16(
                                 ctx,
                                 &pass,
-                                &sc.h_f32,
-                                Some(&sc.h_f32),
+                                h_f32_buf,
+                                Some(h_f32_buf),
                                 Some(&sc.h_bf16),
                                 m * h,
                                 l.ffn_gate_clamp.inp_min,
@@ -794,7 +941,7 @@ impl VisionTower {
                         k::proj_sets(
                             ctx,
                             &pass,
-                            &sc.h_f32,
+                            h_f32_buf,
                             &sc.h_bf16,
                             &[(&l.ffn_gate, &gate_v), (&l.ffn_up, &up_v)],
                             m,
@@ -808,7 +955,7 @@ impl VisionTower {
                                 k_mm::clamp_f32_bf16(
                                     ctx,
                                     &pass,
-                                    &sc.h_f32,
+                                    h_f32_buf,
                                     Some(&sc.attn_out),
                                     Some(&sc.heads_bf16),
                                     m * h,
@@ -829,7 +976,7 @@ impl VisionTower {
                                 k::proj_sets(
                                     ctx,
                                     &pass,
-                                    &sc.h_f32,
+                                    h_f32_buf,
                                     &sc.h_bf16,
                                     &[(w, dst)],
                                     m,
@@ -868,10 +1015,10 @@ impl VisionTower {
                     k::geglu_bf16(
                         ctx,
                         &pass,
-                        &sc.gate_f32,
-                        &sc.up_f32,
+                        gate_f32_buf,
+                        up_f32_buf,
                         &sc.mid_bf16,
-                        down_f32.then_some(&sc.mid_f32),
+                        down_f32.then_some(mid_f32_buf),
                         cfg.ff,
                         m,
                     )?;
@@ -881,8 +1028,8 @@ impl VisionTower {
                     k_mm::clamp_f32_bf16(
                         ctx,
                         &pass,
-                        &sc.mid_f32,
-                        Some(&sc.mid_f32),
+                        mid_f32_buf,
+                        Some(mid_f32_buf),
                         Some(&sc.mid_bf16),
                         m * cfg.ff,
                         l.ffn_down_clamp.inp_min,
@@ -894,7 +1041,7 @@ impl VisionTower {
                 k::proj_sets(
                     ctx,
                     &pass,
-                    &sc.mid_f32,
+                    mid_f32_buf,
                     &sc.mid_bf16,
                     &[(&l.ffn_down, &ffn_out_v)],
                     m,
@@ -930,7 +1077,7 @@ impl VisionTower {
                         &sc.x,
                         &nl.ln1,
                         &sc.h_bf16,
-                        next_f32.then_some(&sc.h_f32),
+                        next_f32.then_some(h_f32_buf),
                         h,
                         m,
                         cfg.rms_eps,
@@ -964,7 +1111,7 @@ impl VisionTower {
                 &sc.x,
                 &sc.pool_meta,
                 &sc.pool_bf16,
-                mm_f32.then_some(&sc.pool_f32),
+                mm_f32.then_some(pool_f32_buf),
                 self.std_bias.as_ref().zip(self.std_scale.as_ref()),
                 h,
                 cfg.merge_size,
@@ -973,7 +1120,11 @@ impl VisionTower {
             )?;
             pass.memory_barrier()?;
 
-            let pool_f32 = sc.pool_f32.view(0, &[chunk_soft * h])?;
+            let pool_f32 = if mm_f32 {
+                pool_f32_buf.view(0, &[chunk_soft * h])?
+            } else {
+                sc.dummy_f32.clone()
+            };
             let pool_bf16 = sc.pool_bf16.view(0, &[chunk_soft * h])?;
             let out_view = sc.out_emb.view(0, &[chunk_soft * cfg.proj_dim])?;
             if self.mm_proj_clamp.inp_active() {

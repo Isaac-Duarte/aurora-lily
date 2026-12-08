@@ -31,6 +31,18 @@ fn check_bf16(ts: &[&Tensor], name: &str) -> Result<()> {
     check_dtype(ts, DType::BF16, name)
 }
 
+fn check_disjoint_ro(reads: &[&Tensor], writes: &[&Tensor], name: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    for r in reads {
+        for w in writes {
+            crate::kernels::ensure_disjoint(r, w, name)?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (reads, writes, name);
+    Ok(())
+}
+
 fn embed_name(ty: GgmlType) -> Result<&'static str> {
     Ok(match ty {
         GgmlType::Bf16 => "eg2_embed_bf16",
@@ -69,6 +81,7 @@ pub fn embed(
     ensure!(
         tokens.numel() >= m && out_f32.numel() >= m * h && out_bf16.numel() >= m * h
     );
+    check_disjoint_ro(&[tokens, &table.t], &[out_f32, out_bf16], "eg2 embed")?;
     let p = ctx.pipeline(embed_name(table.ty)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -104,11 +117,14 @@ pub fn rmsnorm_to_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 rmsnorm out_f32")?;
         ensure!(f.numel() >= m * h);
+        check_disjoint_ro(&[x, w], &[out_bf16, f], "eg2 rmsnorm")?;
+    } else {
+        check_disjoint_ro(&[x, w], &[out_bf16], "eg2 rmsnorm")?;
     }
     ensure!(h.is_multiple_of(4) && h > 0, "eg2 rmsnorm width {h}");
     ensure!(x.numel() >= m * h && w.numel() >= h && out_bf16.numel() >= m * h);
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(x);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
     let p = ctx.pipeline("eg2_rmsnorm_to_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -144,6 +160,7 @@ pub fn ple_norm_transpose(
             && ple_out.numel() >= total
             && norm_w.numel() >= ple_dim
     );
+    check_disjoint_ro(&[ple_raw, norm_w], &[ple_out], "eg2 ple_norm_transpose")?;
     let p = ctx.pipeline("eg2_ple_norm_transpose", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -205,6 +222,11 @@ pub fn qkv_rope(
             && inv_freq.numel() >= head_dim / 2
             && positions.numel() >= m
     );
+    check_disjoint_ro(
+        &[q_f32, k_f32, v_f32, q_norm, k_norm, inv_freq, positions],
+        &[q_f16, k_f16, v_f16],
+        "eg2 qkv_rope",
+    )?;
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -780,6 +802,17 @@ pub fn post_attn(
     if let Some(f) = ffn_in_f32 {
         check_f32(&[f], "eg2 post_attn f32")?;
         ensure!(f.numel() >= m * h);
+        check_disjoint_ro(
+            &[attn_out, post_attn_norm, ffn_norm],
+            &[x, ffn_in_bf16, f],
+            "eg2 post_attn",
+        )?;
+    } else {
+        check_disjoint_ro(
+            &[attn_out, post_attn_norm, ffn_norm],
+            &[x, ffn_in_bf16],
+            "eg2 post_attn",
+        )?;
     }
     ensure!(h.is_multiple_of(4) && h > 0);
     ensure!(
@@ -832,6 +865,7 @@ pub fn post_ffn(
             && x.numel() >= m * h
             && pe_in_bf16.numel() >= m * h
     );
+    check_disjoint_ro(&[ffn_out, post_ffw_norm], &[x, pe_in_bf16], "eg2 post_ffn")?;
     let p = ctx.pipeline("eg2_post_ffn", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -874,8 +908,20 @@ pub fn layer_out(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 layer_out f32")?;
         ensure!(f.numel() >= m * h);
+        let reads = [p_out, post_norm, out_scale, next_norm];
+        if final_layer {
+            check_disjoint_ro(&reads, &[x, f], "eg2 layer_out")?;
+        } else {
+            check_disjoint_ro(&reads, &[x, out_bf16, f], "eg2 layer_out")?;
+        }
     } else if final_layer {
         anyhow::bail!("eg2 layer_out requires out_f32 when final_layer is true");
+    } else {
+        check_disjoint_ro(
+            &[p_out, post_norm, out_scale, next_norm],
+            &[x, out_bf16],
+            "eg2 layer_out",
+        )?;
     }
     ensure!(h.is_multiple_of(4) && h > 0);
     ensure!(
@@ -930,18 +976,22 @@ pub fn geglu_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 geglu_bf16 out_f32")?;
         ensure!(f.numel() >= m * ff);
+        check_disjoint_ro(&[gate, up], &[out_bf16, f], "eg2 geglu_bf16")?;
+    } else {
+        check_disjoint_ro(&[gate, up], &[out_bf16], "eg2 geglu_bf16")?;
     }
     ensure!(
         gate.numel() >= m * ff && up.numel() >= m * ff && out_bf16.numel() >= m * ff
     );
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(gate);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let gx = if ff.is_multiple_of(4) { ff / 4 } else { ff };
     let p = ctx.pipeline("eg2_geglu_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[gate.binding(), up.binding(), out_bf16.binding(), f32_ref.binding()],
         &[&u32_bytes(ff), &u32_bytes(m), &want_f32.to_le_bytes()],
-        Grid::Threads { grid: (ff, m, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (gx, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -965,6 +1015,9 @@ pub fn ple_gate_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 ple_gate_bf16 out_f32")?;
         ensure!(f.numel() >= m * ple_dim);
+        check_disjoint_ro(&[gate, inp_ple], &[out_bf16, f], "eg2 ple_gate_bf16")?;
+    } else {
+        check_disjoint_ro(&[gate, inp_ple], &[out_bf16], "eg2 ple_gate_bf16")?;
     }
     ensure!(
         gate.numel() >= m * ple_dim
@@ -972,13 +1025,14 @@ pub fn ple_gate_bf16(
             && out_bf16.numel() >= m * ple_dim
     );
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(gate);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let gx = if ple_dim.is_multiple_of(4) { ple_dim / 4 } else { ple_dim };
     let p = ctx.pipeline("eg2_ple_gate_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[gate.binding(), inp_ple.binding(), out_bf16.binding(), f32_ref.binding()],
         &[&u32_bytes(ple_dim), &u32_bytes(m), &want_f32.to_le_bytes()],
-        Grid::Threads { grid: (ple_dim, m, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (gx, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -1004,6 +1058,8 @@ pub fn mean_pool(
     ensure!(
         seq_starts.numel() > b && out_f32.numel() >= b * h && out_bf16.numel() >= b * h
     );
+    check_disjoint_ro(&[h_final, seq_starts], &[out_f32, out_bf16], "eg2 mean_pool")?;
+    let col_groups = if b < 16 && h.is_multiple_of(16) { h / 16 } else { 1 };
     let p = ctx.pipeline("eg2_mean_pool", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -1014,7 +1070,7 @@ pub fn mean_pool(
             out_bf16.binding(),
         ],
         &[&u32_bytes(h)],
-        Grid::Threadgroups { groups: (b, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (b, col_groups, 1), threadgroup: (128, 1, 1) },
     )
 }
 

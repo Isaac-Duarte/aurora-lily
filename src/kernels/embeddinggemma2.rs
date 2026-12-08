@@ -255,6 +255,59 @@ pub fn scalar_attention_job_rows(
     (rows / 8 * 8).max(8)
 }
 
+/// Matrix-unit FlashAttention kernel name and `BQ` tile height for `head_dim`.
+pub fn attention_mu_spec(head_dim: usize) -> Result<(&'static str, usize)> {
+    match head_dim {
+        64 => Ok(("eg2_attn_mu_64", 32)),
+        72 => Ok(("eg2_attn_mu_72", 32)),
+        256 => Ok(("eg2_attn_mu_256", 16)),
+        512 => Ok(("eg2_attn_mu_512", 16)),
+        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
+    }
+}
+
+/// Maximum number of query tokens per per-sequence attention tile for `(head_dim, n_head, kvh)`.
+pub fn attention_tile_tokens(
+    head_dim: usize,
+    n_head: usize,
+    kvh: usize,
+) -> Result<usize> {
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let g = n_head / kvh;
+    let (_, bq) = attention_mu_spec(head_dim)?;
+    ensure!(bq >= g, "eg2 attn BQ {bq} < G {g}");
+    Ok(bq / g)
+}
+
+/// Builds per-sequence tile descriptors `[q_start, q_end, seq_start, seq_end]`
+/// from packed sequence prefix offsets `seq_starts` (`len == batch_size + 1`).
+/// Each tile covers at most `tile_tokens` tokens of one sequence so workgroups
+/// never straddle packed sequence boundaries.
+pub fn build_attention_tiles(seq_starts: &[u32], tile_tokens: usize) -> Vec<u32> {
+    if seq_starts.len() < 2 || tile_tokens == 0 {
+        return Vec::new();
+    }
+    let total_tokens = seq_starts.last().copied().unwrap_or(0) as usize;
+    let mut tiles =
+        Vec::with_capacity(4 * (total_tokens.div_ceil(tile_tokens) + seq_starts.len()));
+    for win in seq_starts.windows(2) {
+        let s_start = win[0] as usize;
+        let s_end = win[1] as usize;
+        let mut q = s_start;
+        while q < s_end {
+            let q_end = (q + tile_tokens).min(s_end);
+            tiles.extend_from_slice(&[
+                q as u32,
+                q_end as u32,
+                s_start as u32,
+                s_end as u32,
+            ]);
+            q = q_end;
+        }
+    }
+    tiles
+}
+
 /// [`attention`] over all `m` rows, as GPU jobs that each stay inside
 /// [`SCALAR_ATTN_JOB_UNITS`] when the scalar kernel runs (no matrix units):
 /// the work before it is committed and waited for, every chunk of rows goes
@@ -277,6 +330,64 @@ pub fn attention_jobs<'c>(
     half_window: usize,
     m: usize,
 ) -> Result<ComputePass<'c>> {
+    attention_jobs_tiled(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        seq_bounds,
+        None,
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+    )
+}
+
+/// [`attention_jobs`] with optional per-sequence tile descriptors `(tiles, num_tiles)`
+/// for the matrix-unit path (falling back to `seq_bounds` on scalar / non-MU GPUs).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_jobs_tiled<'c>(
+    ctx: &'c MetalContext,
+    pass: ComputePass<'c>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    tiles: Option<(&Tensor, usize)>,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+) -> Result<ComputePass<'c>> {
+    if ctx.matrix_units()
+        && let Some((tiles_t, num_tiles)) = tiles
+    {
+        attention_tiled(
+            ctx,
+            &pass,
+            q_f16,
+            k_f16,
+            v_f16,
+            tiles_t,
+            num_tiles,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+        )?;
+        return Ok(pass);
+    }
     attention_jobs_within(
         ctx,
         pass,
@@ -365,6 +476,141 @@ pub fn attention_jobs_within<'c>(
     ctx.begin_concurrent()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attention_mu_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    meta: &Tensor,
+    tiles_count: Option<usize>,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+    kernel_override: Option<(&'static str, usize)>,
+) -> Result<()> {
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
+    check_dtype(&[meta], DType::U32, "eg2 attn meta")?;
+    check_bf16(&[out_bf16], "eg2 attn out_bf16")?;
+    if let Some(f) = out_f32 {
+        check_f32(&[f], "eg2 attn out_f32")?;
+        ensure!(f.numel() >= m * n_head * head_dim);
+    }
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let qn = m * n_head * head_dim;
+    let kvn = m * kvh * head_dim;
+    ensure!(
+        q_f16.numel() >= qn
+            && k_f16.numel() >= kvn
+            && v_f16.numel() >= kvn
+            && out_bf16.numel() >= qn
+    );
+    // Shaders read q/k/v/meta through `readonly` (`NonWritable`) buffer references.
+    crate::kernels::ensure_disjoint(q_f16, out_bf16, "eg2 attn q/out_bf16")?;
+    crate::kernels::ensure_disjoint(k_f16, out_bf16, "eg2 attn k/out_bf16")?;
+    crate::kernels::ensure_disjoint(v_f16, out_bf16, "eg2 attn v/out_bf16")?;
+    crate::kernels::ensure_disjoint(meta, out_bf16, "eg2 attn meta/out_bf16")?;
+    if let Some(f) = out_f32 {
+        crate::kernels::ensure_disjoint(q_f16, f, "eg2 attn q/out_f32")?;
+        crate::kernels::ensure_disjoint(k_f16, f, "eg2 attn k/out_f32")?;
+        crate::kernels::ensure_disjoint(v_f16, f, "eg2 attn v/out_f32")?;
+        crate::kernels::ensure_disjoint(meta, f, "eg2 attn meta/out_f32")?;
+    }
+
+    let (name, bq) = match kernel_override {
+        Some(spec) => spec,
+        None => attention_mu_spec(head_dim)?,
+    };
+    let g = n_head / kvh;
+    let (use_tiles, groups_x) = match tiles_count {
+        Some(num_tiles) => {
+            ensure!(num_tiles > 0, "eg2 attn tiled requires num_tiles > 0");
+            ensure!(meta.numel() >= 4 * num_tiles, "eg2 attn tiles buffer too small");
+            ensure!(bq >= g, "eg2 attn BQ {bq} < G {g}");
+            (1u32, num_tiles)
+        }
+        None => {
+            ensure!(meta.numel() >= 2 * m, "eg2 attn seq_bounds buffer too small");
+            let rows = m * g;
+            (0u32, rows.div_ceil(bq))
+        }
+    };
+
+    let want_f32 = u32::from(out_f32.is_some());
+    // Bind out_bf16 as the unused f32 slot so it never aliases a read-only input.
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let bindings = [
+        q_f16.binding(),
+        k_f16.binding(),
+        v_f16.binding(),
+        meta.binding(),
+        out_bf16.binding(),
+        f32_ref.binding(),
+    ];
+    let nh_b = u32_bytes(n_head);
+    let kvh_b = u32_bytes(kvh);
+    let hw_b = u32_bytes(half_window);
+    let m_b = u32_bytes(m);
+    let want_b = want_f32.to_le_bytes();
+    let tiles_b = use_tiles.to_le_bytes();
+    let params: [&[u8]; 6] = [&nh_b, &kvh_b, &hw_b, &m_b, &want_b, &tiles_b];
+
+    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups_x, kvh, 1), threadgroup: (128, 1, 1) },
+    )
+}
+
+/// Matrix-unit FlashAttention using per-sequence tile descriptors
+/// `tiles [num_tiles] uvec4(q_start, q_end, seq_start, seq_end)`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tiled(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    tiles: &Tensor,
+    num_tiles: usize,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+) -> Result<()> {
+    if m == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2 attention_tiled requires matrix units");
+    attention_mu_dispatch(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        tiles,
+        Some(num_tiles),
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+        None,
+    )
+}
+
 /// Packed variable-length bidirectional sliding-window attention (F16 Q/K/V -> BF16 or F32 heads).
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -404,62 +650,22 @@ pub fn attention(
             0..m,
         );
     }
-    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
-    check_dtype(&[seq_bounds], DType::U32, "eg2 attn bounds")?;
-    check_bf16(&[out_bf16], "eg2 attn out_bf16")?;
-    if let Some(f) = out_f32 {
-        check_f32(&[f], "eg2 attn out_f32")?;
-        ensure!(f.numel() >= m * n_head * head_dim);
-    }
-    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
-    let qn = m * n_head * head_dim;
-    let kvn = m * kvh * head_dim;
-    ensure!(
-        q_f16.numel() >= qn
-            && k_f16.numel() >= kvn
-            && v_f16.numel() >= kvn
-            && seq_bounds.numel() >= 2 * m
-            && out_bf16.numel() >= qn
-    );
-
-    let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(seq_bounds);
-    let bindings = [
-        q_f16.binding(),
-        k_f16.binding(),
-        v_f16.binding(),
-        seq_bounds.binding(),
-        out_bf16.binding(),
-        f32_ref.binding(),
-    ];
-    let hw_b = u32_bytes(half_window);
-    let params: [&[u8]; 5] = [
-        &u32_bytes(n_head),
-        &u32_bytes(kvh),
-        &hw_b,
-        &u32_bytes(m),
-        &want_f32.to_le_bytes(),
-    ];
-
-    let name = match head_dim {
-        64 => "eg2_attn_mu_64",
-        72 => "eg2_attn_mu_72",
-        256 => "eg2_attn_mu_256",
-        512 => "eg2_attn_mu_512",
-        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
-    };
-    let g = n_head / kvh;
-    let rows = m * g;
-    let bq = if head_dim <= 72 { 32 } else { 16 };
-    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p,
-        &bindings,
-        &params,
-        Grid::Threadgroups {
-            groups: (rows.div_ceil(bq), kvh, 1),
-            threadgroup: (128, 1, 1),
-        },
+    attention_mu_dispatch(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        seq_bounds,
+        None,
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+        None,
     )
 }
 

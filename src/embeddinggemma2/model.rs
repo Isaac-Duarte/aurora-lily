@@ -129,6 +129,8 @@ pub struct Scratch {
     positions: Tensor,
     seq_bounds: Tensor,
     seq_starts: Tensor,
+    attn_tiles_swa: Tensor,
+    attn_tiles_full: Tensor,
     soft_tokens: Tensor,
     soft_dst_rows: Tensor,
     x: Tensor,
@@ -183,6 +185,8 @@ impl Scratch {
             positions: Tensor::uninit(ctx, &[mt], DType::U32)?,
             seq_bounds: Tensor::uninit(ctx, &[2 * mt], DType::U32)?,
             seq_starts: Tensor::uninit(ctx, &[mb + 1], DType::U32)?,
+            attn_tiles_swa: Tensor::uninit(ctx, &[4 * mt], DType::U32)?,
+            attn_tiles_full: Tensor::uninit(ctx, &[4 * mt], DType::U32)?,
             soft_tokens: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             soft_dst_rows: Tensor::uninit(ctx, &[mt], DType::U32)?,
             x: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
@@ -408,7 +412,7 @@ impl EmbeddingGemma2Model {
             let _ = ctx.pipeline(emb_name, k::SOURCE, MslVersion::V3_1)?;
         }
         let (attn_src, s256, s512) = if ctx.matrix_units() {
-            (k::SOURCE_ATTN, "eg2_attn_mu_256", "eg2_attn_mu_512")
+            (k::SOURCE_ATTN, k::attention_mu_spec(256)?.0, k::attention_mu_spec(512)?.0)
         } else {
             (k::SOURCE, "eg2_attn_scalar_256", "eg2_attn_scalar_512")
         };
@@ -553,6 +557,39 @@ impl EmbeddingGemma2Model {
         stage_u32(&sc.positions, &batch.positions)?;
         stage_u32(&sc.seq_bounds, &batch.seq_bounds)?;
         stage_u32(&sc.seq_starts, &batch.seq_starts)?;
+        let (swa_tt, n_tiles_swa, full_tt, n_tiles_full) = if mu {
+            let mut swa_tt = 0usize;
+            let mut full_tt = 0usize;
+            for il in 0..cfg.n_layer {
+                let tt = k::attention_tile_tokens(
+                    cfg.head_dim_of(il),
+                    cfg.n_head,
+                    cfg.n_head_kv[il],
+                )?;
+                if cfg.swa[il] {
+                    swa_tt = tt;
+                } else {
+                    full_tt = tt;
+                }
+            }
+            let n_swa = if swa_tt > 0 {
+                let t = k::build_attention_tiles(&batch.seq_starts, swa_tt);
+                stage_u32(&sc.attn_tiles_swa, &t)?;
+                t.len() / 4
+            } else {
+                0
+            };
+            let n_full = if full_tt > 0 {
+                let t = k::build_attention_tiles(&batch.seq_starts, full_tt);
+                stage_u32(&sc.attn_tiles_full, &t)?;
+                t.len() / 4
+            } else {
+                0
+            };
+            (swa_tt, n_swa, full_tt, n_full)
+        } else {
+            (0, 0, 0, 0)
+        };
         let n_soft = if let Some((vals, rows)) = soft {
             ensure!(
                 vals.len() == rows.len() * cfg.hidden,
@@ -692,13 +729,26 @@ impl EmbeddingGemma2Model {
             pass.memory_barrier()?;
 
             let attn_out_needs_f32 = k::needs_f32(&l.attn_out, m, mu);
-            pass = k::attention_jobs(
+            let attn_tiles = if mu {
+                let tt = k::attention_tile_tokens(head_dim, n_head, kvh)?;
+                if cfg.swa[il] && tt == swa_tt && n_tiles_swa > 0 {
+                    Some((&sc.attn_tiles_swa, n_tiles_swa))
+                } else if !cfg.swa[il] && tt == full_tt && n_tiles_full > 0 {
+                    Some((&sc.attn_tiles_full, n_tiles_full))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            pass = k::attention_jobs_tiled(
                 ctx,
                 pass,
                 &q_f16,
                 &k_f16,
                 &v_f16,
                 &sc.seq_bounds,
+                attn_tiles,
                 &heads_bf16,
                 attn_out_needs_f32.then_some(&heads_f32),
                 n_head,

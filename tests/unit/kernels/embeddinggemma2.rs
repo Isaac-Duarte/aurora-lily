@@ -1164,3 +1164,176 @@ fn attention_jobs_split_matches_one_scalar_dispatch() {
     let (a, b) = (wb.to_f32().unwrap(), sb.to_f32().unwrap());
     assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
 }
+
+#[test]
+fn build_attention_tiles_isolates_sequences_and_covers_all_tokens() {
+    let starts = [0u32, 1, 10, 27, 38, 107];
+    for tile_tokens in [1usize, 4, 8, 16, 32, 64] {
+        let tiles = build_attention_tiles(&starts, tile_tokens);
+        assert_eq!(tiles.len() % 4, 0);
+        let n_tiles = tiles.len() / 4;
+        assert!(n_tiles <= 107);
+        let mut covered = vec![0usize; 107];
+        for t in tiles.chunks_exact(4) {
+            let (qs, qe, ss, se) =
+                (t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize);
+            assert!(qs < qe && qe - qs <= tile_tokens);
+            assert!(ss <= qs && qe <= se);
+            assert!(
+                starts.windows(2).any(|w| w[0] as usize == ss && w[1] as usize == se)
+            );
+            for c in &mut covered[qs..qe] {
+                *c += 1;
+            }
+        }
+        assert!(covered.iter().all(|&c| c == 1));
+    }
+}
+
+#[test]
+fn attention_mu_all_variants_and_tiled_mode_match_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(42);
+
+    // Packed multi-sequence layout with both short ragged sequences and an interior
+    // sequence spanning multiple BK=64 and BK=128 tiles (lengths 1, 19, 273, 69 -> M=362).
+    let starts = [0u32, 1, 20, 293, 362];
+    let m = *starts.last().unwrap() as usize;
+    let mut bounds = Vec::with_capacity(2 * m);
+    for w in starts.windows(2) {
+        for _ in w[0]..w[1] {
+            bounds.push(w[0]);
+            bounds.push(w[1]);
+        }
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+
+    let cases: &[(usize, usize, usize, usize, &str, usize)] = &[
+        (4, 4, 64, 0, "eg2_attn_mu_64", 32),
+        (4, 4, 72, 0, "eg2_attn_mu_72", 32),
+        (4, 2, 256, 96, "eg2_attn_mu_256", 16),
+        (4, 1, 512, 0, "eg2_attn_mu_512", 16),
+    ];
+
+    for &(n_head, kvh, d, hw, kernel, bq) in cases {
+        let q = f32s(&mut rng, m * n_head * d, -0.35, 0.35);
+        let k = f32s(&mut rng, m * kvh * d, -0.35, 0.35);
+        let v = f32s(&mut rng, m * kvh * d, -0.35, 0.35);
+        let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+        let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+        let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+        let cpu = eg2_attention(
+            &f16_round_vec(&q),
+            &f16_round_vec(&k),
+            &f16_round_vec(&v),
+            &bounds,
+            n_head,
+            kvh,
+            d,
+            hw,
+        );
+
+        let g = n_head / kvh;
+        let tiles = build_attention_tiles(&starts, bq / g);
+        let n_tiles = tiles.len() / 4;
+        let tiles_t = u32_tensor(&ctx, &tiles);
+
+        let ob_bounds = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of_bounds = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let ob_tiles = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of_tiles = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            None,
+            &ob_bounds,
+            Some(&of_bounds),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            None,
+            &ob_bounds,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &tiles_t,
+            Some(n_tiles),
+            &ob_tiles,
+            Some(&of_tiles),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &tiles_t,
+            Some(n_tiles),
+            &ob_tiles,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&of_bounds.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(&of_tiles.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(
+            &ob_bounds.to_f32().unwrap(),
+            &bf16_round_vec(&cpu),
+            1.5e-2,
+            1.5e-2,
+        );
+        assert_close(
+            &ob_tiles.to_f32().unwrap(),
+            &bf16_round_vec(&cpu),
+            1.5e-2,
+            1.5e-2,
+        );
+    }
+}
